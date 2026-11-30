@@ -20,6 +20,9 @@ This file starts with the first release; development before that is in the commi
   a handle is dragged" in `docs/fast-chunks.md`.
 
 ### Fixed
+- Blender: a Vector param (Duplicate Prim's Translate, Rotate, Scale and Pivot, Transform's
+  Aim Point, UV Texture's st) shows as number fields, X/Y/Z for an XYZ vector. It showed
+  as a colour swatch, clamped to 0-1, and a two- or four-long vector had no field at all.
 - Blender: hovering a chunk's button shows what it does -- the button's own tooltip, or
   which button of which chunk it is. It showed a note about how Blender dispatches clicks.
 - Blender: a network opened (or started with New) from a script -- an agent, the MCP, a
