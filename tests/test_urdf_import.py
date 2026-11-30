@@ -817,6 +817,29 @@ class TestMeshes:
         assert np.allclose(points.max(axis=0) - points.min(axis=0), (0.3, 0.2, 0.1), atol=1e-5)
         assert tuple(mesh.GetDisplayColorAttr().Get()[0]) == pytest.approx((1.0, 0.0, 0.0), abs=0.01)
 
+    def test_only_a_robot_with_a_dae_or_obj_mesh_asks_for_trimesh(self, scene, tmp_path, monkeypatch):
+        """trimesh and pycollada were requirements, so every URDF Import asked to install
+        them, though a robot of STLs reads neither. They are optional now, asked for by the
+        cook of a robot that has a mesh only trimesh reads."""
+        asked = []
+        monkeypatch.setattr(urdf_import, "trimesh", None)
+        monkeypatch.setattr(urdf_import.chunk, "require_packages",
+                            lambda node, packages: asked.append(list(packages)) or False)
+        stl = tmp_path / "tri.stl"
+        stl.write_bytes(b"binary".ljust(80, b" ") + struct.pack("<I", 1)
+                        + struct.pack("<12f", 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0) + struct.pack("<H", 0))
+        _import(scene, _mesh_robot(stl.as_posix()), tmp_path)
+        assert asked == [], "a robot of STLs needs neither"
+
+        (tmp_path / "part.obj").write_text(OBJ_CUBE)
+        _import(scene, _mesh_robot("part.obj"), tmp_path)
+        # Each cook asks; a "no" is remembered by the dependency manager, which is stubbed out.
+        assert asked and all(a == ["trimesh>=4", "pycollada>=0.8"] for a in asked), asked
+
+        reqs = urdf_import.config()
+        assert "trimesh>=4" not in reqs.requirements
+        assert reqs.optional_requirements == ["trimesh>=4", "pycollada>=0.8"]
+
     def test_an_unfound_mesh_warns_and_authors_an_empty_placeholder(self, scene, tmp_path, caplog):
         stage, _ = scene
         _import(scene, _mesh_robot("package://nowhere/meshes/gone.dae"), tmp_path)

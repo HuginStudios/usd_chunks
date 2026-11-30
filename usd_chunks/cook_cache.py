@@ -600,10 +600,17 @@ def _packages(module) -> tuple:
     Keyed on the requirements too, so a config() that adds a package mid-session is counted,
     and on the name rather than the module, so no module object is held for good.
     """
-    key = (module.module_name, tuple(module.config.requirements or ()))
-    if key not in _PACKAGES:
-        _PACKAGES[key] = tuple(sorted(module.installed_packages().items()))
-    return _PACKAGES[key]
+    key = (module.module_name, tuple(module.declared_requirements()))
+    if key in _PACKAGES:
+        return _PACKAGES[key]
+    installed = module.installed_packages()
+    packages = tuple(sorted(installed.items()))
+    # Kept only once every optional package is in. One a cook installs mid-session
+    # (chunk.require_packages) changes the result -- a DAE robot gets its meshes -- and
+    # remembering the key from before it would read back the result made without it.
+    if module.optional_requirements_installed(installed):
+        _PACKAGES[key] = packages
+    return packages
 
 
 @functools.cache

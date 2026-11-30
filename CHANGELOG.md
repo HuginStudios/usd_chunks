@@ -11,6 +11,10 @@ This file starts with the first release; development before that is in the commi
 
 ### Added
 
+- `optional_requirements` in a chunk's `config()`: packages only some cooks need. They are
+  not installed when the chunk loads; the cook that needs them calls
+  `chunk.require_packages(node, [...])`, which asks (or installs) as a missing requirement
+  does. See "Packages only some cooks need" in `docs/chunk-requirements.md`.
 - MaterialX Shader has File Colour Space on a node that reads a texture file (image,
   tiledimage): the colour space the file is read in, `srgb_texture` for a colour map or
   `raw` for a normal or roughness map, written as the file input's colorSpace.
@@ -20,6 +24,8 @@ This file starts with the first release; development before that is in the commi
   a handle is dragged" in `docs/fast-chunks.md`.
 
 ### Fixed
+- URDF Import asks to install trimesh and pycollada only for a robot with a DAE, OBJ or glTF
+  mesh. Adding it asked for both every time, though a robot of STL meshes reads neither.
 - Blender: a chunk added with Shift+A lands under the mouse and follows it until you click,
   as Blender's own Add does (Esc leaves it where it landed). The first chunk added to a new
   network landed away from the mouse.

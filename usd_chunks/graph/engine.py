@@ -477,7 +477,9 @@ def node_help(chunk) -> NodeHelp | None:
         return None
     description = chunk_registry.clean_description(cfg.description)
     needs = tuple((label, ", ".join(items)) for label, items in (
-        ("Requirements", cfg.requirements), ("Required modules", cfg.required_modules)) if items)
+        ("Requirements", cfg.requirements),
+        ("Optional", getattr(cfg, "optional_requirements", None) or []),
+        ("Required modules", cfg.required_modules)) if items)
     if not description and not needs:
         return None
     source = " / ".join(s for s in (cfg.category, cfg.module) if s)
