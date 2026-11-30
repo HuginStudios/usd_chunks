@@ -264,6 +264,11 @@ def _edge_key(edge) -> tuple:
             edge.dst_node_path, _port_name(edge.dst_attr_path))
 
 
+#: What a node dropped on an exec wire does: "MERGE" (A and X -> Merge -> B) or "INSERT"
+#: (A -> X -> B, Blender's own drop). The add-on preference Node Dropped on a Wire sets it.
+drop_on_wire = "MERGE"
+
+
 def _merge_dropped_on_wire(view, tree):
     """A node dropped on an exec wire joins it through a Merge, as in the Qt graph.
 
@@ -278,7 +283,11 @@ def _merge_dropped_on_wire(view, tree):
         None when the change is not a node dropped on a wire (update() carries on as
         usual); True when it was merged; False when merge_into_wire refused (a loop, say),
         with Blender's two links taken back out and the wire left as it was in USD.
+        None too with drop_on_wire "INSERT": Blender's A -> X -> B then goes to USD as
+        it is, through update()'s ordinary cut and connect.
     """
+    if drop_on_wire == "INSERT":
+        return None
     present = {_link_key(link): link for link in tree.links}
     edges = {_edge_key(edge): edge for edge in view.edges}
     gone = [edge for key, edge in edges.items() if key not in present]

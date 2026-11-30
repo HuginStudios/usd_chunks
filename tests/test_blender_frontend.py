@@ -601,6 +601,18 @@ def test_a_node_dropped_on_a_wire_joins_it_through_a_merge(loose, monkeypatch):
     assert [src for name, src in sorted(slots)][0] == ["X"], "X takes the strongest slot"
 
 
+def test_a_node_dropped_on_a_wire_goes_in_it_when_the_preference_says_insert(loose, monkeypatch):
+    """Merge suits a node that adds a branch; a node that works on what comes down the
+    wire (Isaac Train after a course, a Transform) belongs IN it: Ref -> X -> Move, what
+    Blender's own drop does. The add-on preference Node Dropped on a Wire picks Insert."""
+    view = loose
+    monkeypatch.setattr(bg, "drop_on_wire", "INSERT", raising=False)
+    _drop_on_wire(view, monkeypatch)
+    assert _sources(view.prims[_node(view, "Move").name]) == ["X"]
+    assert _sources(view.prims[_node(view, "X").name]) == ["Ref"]
+    assert not any(chunk_stage.is_merge_prim(p) for p in view.stage.Traverse()), "no Merge made"
+
+
 def test_a_merged_drop_survives_another_update_before_the_reload(loose, monkeypatch):
     """Blender may call update() again before the deferred reload; with the model stale it
     saw Ref -> Move missing from the tree and cut Move's input, Merge and all."""
