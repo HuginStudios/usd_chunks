@@ -118,6 +118,8 @@ Rules, all from `docs/writing-a-chunk.md`:
   is what an agent picks a chunk by. Also give it a
   `category`, and an `icon` from `usd_chunks/resources/icons/node/` (file name without
   `.svg`). Third-party packages go in `requirements=["numpy>=2,<3"]` with a version range.
+  A package only some inputs need goes in `optional_requirements`, and the cook asks for it
+  with `chunk.require_packages(node, [...])` (docs/chunk-requirements.md).
 - **Writing files** (export, render) goes in `commit(node)`, not `execute`.
 - **Many prims or points:** use `sdf_authoring.Writer` inside one `Sdf.ChangeBlock`, and
   numpy for the maths (`docs/fast-chunks.md`). A bake that takes seconds goes through

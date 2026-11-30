@@ -63,6 +63,40 @@ Opening someone else's network never adds packages without your yes.
 `USD_CHUNK_AUTO_INSTALL` changes the default: `1` installs without asking, `0` never installs
 and only warns.
 
+## Packages only some cooks need
+
+Some packages are needed only for some inputs. URDF Import reads STL meshes itself, but a
+DAE, OBJ or glTF mesh goes through trimesh and pycollada. Declared as `requirements`, they
+would be asked for whenever someone adds the chunk, even for a robot of STLs. Declare them
+as `optional_requirements` instead, and ask for them in the cook that needs them:
+
+```python
+try:  # only for DAE, OBJ and glTF meshes
+    import trimesh
+except ImportError:
+    trimesh = None
+
+
+def execute(node):
+    global trimesh
+    if needs_trimesh(robot) and trimesh is None and chunk.require_packages(node, ["trimesh>=4"]):
+        trimesh = importlib.import_module("trimesh")
+    ...
+
+
+def config():
+    return chunk.DefaultConfig(
+        requirements=["numpy>=2,<3"],
+        optional_requirements=["trimesh>=4", "pycollada>=0.8"],
+    )
+```
+
+`chunk.require_packages(node, packages)` asks the same question a missing requirement does,
+naming the chunk, and returns True once they are all installed. Blender installs in the
+background and answers False for now, then cooks the chunk again when the install is done.
+On a worker thread it does not ask, it only says whether they are installed. Optional
+requirements count as declared for `usdchunks deps` and a run's manifest.
+
 ## Declare a range, not a bare name
 
 Write each requirement with a version range, such as `numpy>=2,<3`. A bare `numpy` still

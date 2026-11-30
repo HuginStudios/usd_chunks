@@ -11,6 +11,10 @@ This file starts with the first release; development before that is in the commi
 
 ### Added
 
+- `optional_requirements` in a chunk's `config()`: packages only some cooks need. They are
+  not installed when the chunk loads; the cook that needs them calls
+  `chunk.require_packages(node, [...])`, which asks (or installs) as a missing requirement
+  does. See "Packages only some cooks need" in `docs/chunk-requirements.md`.
 - Blender: Frame Stage, in the 3D view's View menu and the USDChunks Stage panel, fits the
   view to the USD stage the add-on draws: the picked prims (Ctrl+Click), or all of it when
   none are picked. Home and Frame Selected see only Blender's own objects, so a stage could
@@ -24,6 +28,8 @@ This file starts with the first release; development before that is in the commi
   a handle is dragged" in `docs/fast-chunks.md`.
 
 ### Fixed
+- URDF Import asks to install trimesh and pycollada only for a robot with a DAE, OBJ or glTF
+  mesh. Adding it asked for both every time, though a robot of STL meshes reads neither.
 - Blender: a chunk added with Shift+A lands under the mouse and follows it until you click,
   as Blender's own Add does (Esc leaves it where it landed). The first chunk added to a new
   network landed away from the mouse.
