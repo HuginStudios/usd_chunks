@@ -1799,6 +1799,41 @@ def test_a_centimetre_stage_is_scaled_to_blenders_units():
     assert tuple(vp.to_blender(stage, (100, 0, 0))) == pytest.approx((1, 0, 0))
 
 
+def test_frame_stage_fits_the_view_to_the_stage_or_the_picked_prims():
+    """Home and numpad period frame Blender's own objects. The stage the Hydra view draws
+    is not one, so a 19 cm robot on a 10 m course could not be framed at all. Frame Stage
+    fits the view to the picked prims, or to the whole stage when none are picked."""
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.y)
+    UsdGeom.SetStageMetersPerUnit(stage, 0.01)
+    robot = UsdGeom.Cube.Define(stage, "/World/robot")
+    robot.CreateSizeAttr(20.0)  # 20 cm, standing on the ground 5 m along X
+    robot.AddTranslateOp().Set(Gf.Vec3d(500.0, 10.0, 0.0))
+    far = UsdGeom.Cube.Define(stage, "/World/far")
+    far.CreateSizeAttr(2.0)
+    far.AddTranslateOp().Set(Gf.Vec3d(-500.0, 1.0, 0.0))
+
+    lo, hi = vp.stage_bounds(stage)  # Blender's world: Z up, metres
+    assert tuple(lo) == pytest.approx((-5.01, -0.1, 0.0), abs=1e-6) and tuple(hi) == pytest.approx((5.1, 0.1, 0.2), abs=1e-6)
+
+    bg.set_picked_prim_paths(["/World/robot", "/World/gone"])
+    try:
+        assert vp.frame_targets(stage) == ["/World/robot"], "a pick that is gone is skipped"
+    finally:
+        bg.set_picked_prim_paths([])
+    assert vp.frame_targets(stage) == []
+    lo, hi = vp.stage_bounds(stage, ["/World/robot"])
+    assert tuple(lo) == pytest.approx((4.9, -0.1, 0.0), abs=1e-6) and tuple(hi) == pytest.approx((5.1, 0.1, 0.2), abs=1e-6)
+
+    rv3d = SimpleNamespace(view_location=None, view_distance=50.0)
+    vp.frame_bounds(rv3d, lens=50.0, aspect=16 / 9, lo=lo, hi=hi)
+    assert tuple(rv3d.view_location) == pytest.approx((5.0, 0.0, 0.1), abs=1e-6)
+    radius = (hi - lo).length / 2.0
+    assert radius < rv3d.view_distance < 4.0 * radius, "close enough to see it, all of it in view"
+
+    assert vp.stage_bounds(Usd.Stage.CreateInMemory()) is None, "nothing to frame"
+
+
 def test_release_hands_back_the_camera_the_mirror_replaced(cam_state):
     scene = bpy.context.scene
     own = bpy.data.objects.new("own_cam", bpy.data.cameras.new("own_cam"))

@@ -280,6 +280,58 @@ def pick_by_bounds(stage, origin, direction, time=None) -> str | None:
     return best_path
 
 
+#: What Blender's viewport lens is measured against: a 36 mm sensor, doubled for a view
+#: that is not a camera's (a 50 mm viewport sees about 72 degrees across).
+_VIEW_SENSOR = 72.0
+
+
+def stage_bounds(stage, paths=(), time=None):
+    """(lowest, highest) corner of what `paths` hold, the whole stage when none, in
+    Blender's world; None when there is nothing to frame.
+
+    Visible geometry only (BBoxCache skips invisible prims), at the frame shown.
+    """
+    if stage is None:
+        return None
+    time = current_time() if time is None else time
+    cache = UsdGeom.BBoxCache(time, [UsdGeom.Tokens.default_, UsdGeom.Tokens.proxy,
+                                     UsdGeom.Tokens.render], useExtentsHint=True)
+    prims = [stage.GetPrimAtPath(p) for p in paths] if paths else [stage.GetPseudoRoot()]
+    total = Gf.Range3d()
+    for prim in prims:
+        if prim and prim.IsValid():
+            total = Gf.Range3d.GetUnion(total, cache.ComputeWorldBound(prim).ComputeAlignedRange())
+    if total.IsEmpty():
+        return None
+    to_world = stage_to_blender(stage)
+    corners = [to_world @ Vector(tuple(total.GetCorner(i))) for i in range(8)]
+    return (Vector([min(c[k] for c in corners) for k in range(3)]),
+            Vector([max(c[k] for c in corners) for k in range(3)]))
+
+
+def frame_targets(stage) -> list:
+    """The picked prims still on the stage: what Frame Stage frames. None picked, all of it."""
+    return [p for p in bg.get_picked_prim_paths()
+            if p and stage.GetPrimAtPath(p).IsValid()]
+
+
+def frame_bounds(rv3d, lens: float, aspect: float, lo, hi) -> None:
+    """Centre the view on the box from `lo` to `hi`, backed off until all of it is in view.
+
+    The box's bounding sphere is fitted to the narrower side of the view; the lens covers
+    the wider one. An orthographic view sizes itself from the same distance.
+    """
+    centre = (Vector(lo) + Vector(hi)) / 2.0
+    radius = max((Vector(hi) - Vector(lo)).length / 2.0, 1e-4)
+    half = math.atan(_VIEW_SENSOR / (2.0 * lens))
+    if aspect > 1.0:
+        half = math.atan(math.tan(half) / aspect)
+    elif 0.0 < aspect < 1.0:
+        half = math.atan(math.tan(half) * aspect)
+    rv3d.view_location = centre
+    rv3d.view_distance = radius / math.sin(half)
+
+
 #: A click this close to a light's marker, in pixels, picks the light. A light has no
 #: surface for Hydra's pick or the bounds pick to hit, so its marker is what is clicked.
 LIGHT_PICK_RADIUS = 12.0
@@ -678,6 +730,38 @@ class USDCHUNKS_OT_pick_prim(bpy.types.Operator):
         return {"PASS_THROUGH"}
 
 
+class USDCHUNKS_OT_frame_stage(bpy.types.Operator):
+    """Frame the USD stage in the view: the picked prims, or all of it when none are picked"""
+
+    bl_idname = "usd_chunks.frame_stage"
+    bl_label = "Frame Stage"
+
+    @classmethod
+    def poll(cls, context):
+        return active_stage() is not None and getattr(context, "region_data", None) is not None
+
+    def execute(self, context):
+        stage = active_stage()
+        bounds = stage_bounds(stage, frame_targets(stage))
+        if bounds is None:
+            self.report({"INFO"}, "nothing on the stage to frame")
+            return {"CANCELLED"}
+        rv3d, region = context.region_data, context.region
+        if rv3d.view_perspective == "CAMERA":
+            # Looking through a camera, the view cannot move; leave it, as Frame All does.
+            rv3d.view_perspective = "PERSP"
+        frame_bounds(rv3d, context.space_data.lens, region.width / max(region.height, 1), *bounds)
+        context.area.tag_redraw()
+        return {"FINISHED"}
+
+
+def _draw_view_menu(self, context) -> None:
+    """Frame Stage under Blender's own Frame All and Frame Selected in View."""
+    if active_stage() is not None:
+        self.layout.separator()
+        self.layout.operator(USDCHUNKS_OT_frame_stage.bl_idname, icon="ZOOM_ALL")
+
+
 class USDCHUNKS_OT_toggle_picking(bpy.types.Operator):
     """Ctrl+Click viewport picking on/off, without disabling the Hydra view itself."""
 
@@ -770,6 +854,7 @@ class USDCHUNKS_PT_hydra_view(bpy.types.Panel):
                         text="Turn Off" if on else "Turn On",
                         icon="HIDE_OFF" if on else "HIDE_ON",
                         depress=on)
+        layout.operator(USDCHUNKS_OT_frame_stage.bl_idname, icon="ZOOM_ALL")
 
         layout.label(text="Shading")
         row = layout.row(align=True)
@@ -803,7 +888,7 @@ class USDCHUNKS_PT_hydra_view(bpy.types.Panel):
 
 _CLASSES = (USDCHUNKS_OT_toggle_hydra_view, USDCHUNKS_OT_set_draw_mode,
             USDCHUNKS_OT_toggle_lighting, USDCHUNKS_OT_pick_prim,
-            USDCHUNKS_OT_toggle_picking, USDCHUNKS_OT_set_renderer,
+            USDCHUNKS_OT_toggle_picking, USDCHUNKS_OT_frame_stage, USDCHUNKS_OT_set_renderer,
             USDCHUNKS_MT_renderer, USDCHUNKS_PT_hydra_view)
 
 
@@ -831,6 +916,7 @@ def register() -> None:
         except ValueError:  # already registered by a previous run of this script
             pass
     _register_keymap()
+    bpy.types.VIEW3D_MT_view.append(_draw_view_menu)
     # ON by default: showing the live stage is the whole point of this module. It costs
     # nothing until a network is open, since _draw returns immediately with no stage.
     enable_hydra_view()
@@ -840,6 +926,7 @@ def register() -> None:
 
 
 def unregister() -> None:
+    bpy.types.VIEW3D_MT_view.remove(_draw_view_menu)
     if _on_frame_change in bpy.app.handlers.frame_change_post:
         bpy.app.handlers.frame_change_post.remove(_on_frame_change)
     disable_hydra_view()
