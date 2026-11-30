@@ -396,6 +396,20 @@ def socket_drawn_params(node) -> set:
     return names
 
 
+def wired_params(node) -> set:
+    """Param names whose input socket has a wire, a Vector's components included."""
+    names: set = set()
+    for socket in node.inputs:
+        param = socket_param(socket, node) if socket.is_linked else None
+        if param is None:
+            continue
+        if hasattr(param, "get_type"):
+            names.add(chunk_blender.prop_key(param))
+        else:
+            names.update(chunk_blender.prop_key(p) for p in chunk_blender.iter_drawable(param))
+    return names
+
+
 def sync_socket_visibility(node) -> None:
     """Hide the sockets of hidden params, so the node shrinks to what the chunk shows.
 
@@ -529,7 +543,9 @@ class _ChunkNodeMixin:
         button came first and its fields after, away from the buttons that use them.
         """
         chunk = self._draw_state(layout)
-        chunk_blender.draw_params(self, layout, chunk, panels=True)
+        # Not a wired param: its wire holds the value, as the node shows (and Blender's
+        # sidebar skips a linked input too). A field here would fight the wire.
+        chunk_blender.draw_params(self, layout, chunk, skip=wired_params(self), panels=True)
 
     def _draw_state(self, layout):
         """Why the chunk is missing, failed or stale, and its help; returns the chunk."""

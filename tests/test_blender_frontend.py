@@ -982,6 +982,18 @@ def test_the_sidebar_lists_params_in_the_chunks_order_with_its_groups(view):
     node.inputs["tx"].draw(sidebar, socket, node, "X")
     assert socket.calls == [], "drawn once, by the body, not again on its socket"
 
+    # A wired param has no field: the wire holds its value, as on the node.
+    ref = _node(view, "Ref")
+    out = next(s for s in ref.outputs if s.port_type == chunk_graph.PORT_STRING)
+    view.tree.links.new(out, node.inputs["primpath_location"])
+    view.tree.update()
+    node = _node(view, "Move")
+    assert node.inputs["primpath_location"].is_linked
+    layout = _Layout()
+    node.draw_buttons_ext(sidebar, layout)
+    fields = [c[1] for c in layout.calls if c[0] == "prop"]
+    assert "primpath_location" not in fields and "tx" in fields, fields
+
 
 def test_a_label_param_is_drawn_as_its_text_not_a_field(view):
     """A Label is a read-only line (the House's "8.5 x 4.7 m · Hip roof" readout, a status).
