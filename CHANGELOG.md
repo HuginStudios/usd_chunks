@@ -25,6 +25,11 @@ This file starts with the first release; development before that is in the commi
   Adjust Last Operation (which undoes and redoes), went back to before the open and the
   whole network was gone: Blender pushes no undo step for a scripted operator call, so
   Open and New Chunk Network now push their own.
+- Duplicate Prim's copies are in the scene when the destination is under a new folder
+  (`/World/cones/left`): the folder was left undefined, so the copies were too, and no
+  renderer, physics engine or child list saw them. Copies of a typeless prim (the folder a Mesh
+  chunk makes above its shape) are now placed one offset apart; their offsets were ignored, so
+  every copy stood on the source.
 - A script can wire one MaterialX node's output into another's input with an expression
   naming the output: `base_color=f"@{cc.name}.out@"` puts a Color Correct between a
   texture and a Standard Surface. It warned "Expression ref not found", since outputs are
@@ -85,8 +90,15 @@ This file starts with the first release; development before that is in the commi
   they are drawn. Each hull carried the instancer's own transform, so under a moved or
   rotated instancer (the Open Chess Set's pawns) the instances fell through what they should
   land on, or spun off it.
+- URDF Import reads robots whose names keep xacro arguments, as many ROS 2 descriptions do
+  (`${namespace}base_footprint` in the TurtleBot3's). The import failed: USD cannot name a prim
+  with `$` or braces.
 ### Added
 
+- URDF Import brings in robots with DAE, OBJ, glTF and PLY meshes (a UR5, a Franka Panda),
+  converted as STL is, with the file's own colour. They came in as joints with no geometry.
+  `package://` mesh paths are found from a `.urdf` in its package's `urdf/` folder, as ROS
+  finds them. Needs `trimesh` and `pycollada`; a robot of STL meshes needs neither.
 - Render: **Show Dome Light** shows a dome light's sky behind the scene, as usdrecord's
   `--enableDomeLightVisibility`. Off by default: the dome lights the scene and the background
   stays black, as before.
@@ -161,6 +173,11 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- **Breaking:** URDF Import gives every moving joint a motor (UsdPhysics.DriveAPI), so a robot
+  opens in Isaac Sim and Isaac Lab ready to drive: a position drive holding the rest pose on a
+  joint with limits, a velocity drive on a wheel. In the RBD Solver an imported robot now holds
+  its pose instead of hanging limp. Turn off Joint Drives > Drives for the old passive joints;
+  Stiffness, Damping and Wheel Damping set the motors.
 - Particle Solver: an animated mesh collides by its own surface, moving with the part of it the
   material touches, where it was one sphere round its bounds. An excavator's bucket now
   scoops, carries and tips its load. An instancer (the RBD Solver's bake) is still a sphere an

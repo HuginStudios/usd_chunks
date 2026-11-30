@@ -560,7 +560,9 @@ class TestAuthoring:
         stage, _ = scene
         _import(scene, TWO_LINK.replace('effort="10" velocity="2"', 'effort="0" velocity="0"'), tmp_path)
         joint = stage.GetPrimAtPath("/World/robot/upper/joint_shoulder")
-        assert not joint.GetAttribute("drive:angular:physics:maxForce")
+        # Not written: the drive keeps DriveAPI's own maxForce, which is no limit at all.
+        max_force = joint.GetAttribute("drive:angular:physics:maxForce")
+        assert not max_force.HasAuthoredValue() and max_force.Get() == math.inf
         assert not joint.GetAttribute("physxJoint:maxJointVelocity")
 
     def test_scale_is_applied_to_lengths(self, scene, tmp_path):
@@ -675,3 +677,160 @@ class TestMaterials:
             stage.GetPrimAtPath("/World/robot/base/visual_0")
         ).GetDisplayColorAttr().Get()
         assert tuple(colour[0]) == pytest.approx((1.0, 0.82, 0.12), abs=1e-4)
+
+
+WHEELED = """
+<robot name="cart">
+  <link name="chassis">
+    <inertial><mass value="2.0"/><inertia ixx="0.01" iyy="0.01" izz="0.01"/></inertial>
+    <collision><geometry><box size="0.3 0.2 0.1"/></geometry></collision>
+  </link>
+  <link name="wheel">
+    <inertial><mass value="0.2"/><inertia ixx="0.001" iyy="0.001" izz="0.001"/></inertial>
+    <collision><geometry><cylinder radius="0.05" length="0.02"/></geometry></collision>
+  </link>
+  <joint name="wheel_joint" type="continuous">
+    <parent link="chassis"/><child link="wheel"/>
+    <origin xyz="0 0.12 0"/><axis xyz="0 1 0"/>
+  </joint>
+</robot>
+"""
+
+
+class TestDrives:
+    """Every moving joint gets a motor (UsdPhysics.DriveAPI), as Isaac Sim drives a robot."""
+
+    def test_a_joint_with_limits_gets_a_position_drive_holding_its_rest_pose(self, scene, tmp_path):
+        stage, _ = scene
+        _import(scene, TWO_LINK.replace('<dynamics damping="0.7" friction="0.05"/>', ""), tmp_path)
+        joint = stage.GetPrimAtPath("/World/robot/upper/joint_shoulder")
+        assert "PhysicsDriveAPI:angular" in joint.GetAppliedSchemas()
+        drive = UsdPhysics.DriveAPI(joint, "angular")
+        assert drive.GetStiffnessAttr().Get() == pytest.approx(100.0)
+        assert drive.GetDampingAttr().Get() == pytest.approx(10.0)
+        assert drive.GetTargetPositionAttr().Get() == pytest.approx(0.0)
+
+    def test_the_urdfs_own_damping_is_kept(self, scene, tmp_path):
+        stage, _ = scene
+        _import(scene, TWO_LINK, tmp_path)  # <dynamics damping="0.7">
+        drive = UsdPhysics.DriveAPI(stage.GetPrimAtPath("/World/robot/upper/joint_shoulder"), "angular")
+        assert drive.GetDampingAttr().Get() == pytest.approx(0.7)
+
+    def test_gains_follow_the_stages_units(self, scene, tmp_path):
+        """Angular gains are torque per degree: scale squared in a centimetre stage."""
+        stage, _ = scene
+        _import(scene, TWO_LINK, tmp_path, scale=100.0)
+        drive = UsdPhysics.DriveAPI(stage.GetPrimAtPath("/World/robot/upper/joint_shoulder"), "angular")
+        assert drive.GetStiffnessAttr().Get() == pytest.approx(100.0 * 100.0 ** 2)
+
+    def test_a_wheel_gets_a_velocity_drive_and_rolls_freely(self, scene, tmp_path):
+        stage, _ = scene
+        _import(scene, WHEELED, tmp_path)
+        drive = UsdPhysics.DriveAPI(stage.GetPrimAtPath("/World/robot/wheel/joint_wheel_joint"), "angular")
+        assert drive.GetStiffnessAttr().Get() == 0.0
+        assert drive.GetDampingAttr().Get() == pytest.approx(100.0)
+        assert drive.GetTargetVelocityAttr().Get() == 0.0
+        assert not drive.GetTargetPositionAttr().HasAuthoredValue()
+
+    def test_drives_off_leaves_the_joints_passive(self, scene, tmp_path):
+        stage, _ = scene
+        _import(scene, TWO_LINK, tmp_path, drives=False)
+        joint = stage.GetPrimAtPath("/World/robot/upper/joint_shoulder")
+        assert not any(s.startswith("PhysicsDriveAPI") for s in joint.GetAppliedSchemas())
+
+
+OBJ_CUBE = "\n".join(
+    [f"v {x} {y} {z}" for x in (-0.1, 0.1) for y in (-0.1, 0.1) for z in (-0.1, 0.1)]
+    + ["f 1 2 4 3", "f 5 7 8 6", "f 1 5 6 2", "f 3 4 8 7", "f 1 3 7 5", "f 2 6 8 4"])
+
+
+def _collada_box(size, rgb):
+    """A Collada 1.4.1 box (12 triangles) with one diffuse-coloured material."""
+    hx, hy, hz = (s / 2 for s in size)
+    points = [(x, y, z) for x in (-hx, hx) for y in (-hy, hy) for z in (-hz, hz)]
+    quads = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+    tris = [i for a, b, c, d in quads for i in (a, b, c, a, c, d)]
+    floats = " ".join(f"{v:g}" for p in points for v in p)
+    colour = " ".join(f"{c:g}" for c in rgb)
+    return f"""<?xml version="1.0" encoding="utf-8"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+  <asset><unit meter="1"/><up_axis>Z_UP</up_axis></asset>
+  <library_effects><effect id="fx"><profile_COMMON><technique sid="t"><phong>
+    <diffuse><color>{colour} 1</color></diffuse></phong></technique></profile_COMMON></effect></library_effects>
+  <library_materials><material id="mat"><instance_effect url="#fx"/></material></library_materials>
+  <library_geometries><geometry id="g"><mesh>
+    <source id="p"><float_array id="pa" count="24">{floats}</float_array>
+      <technique_common><accessor source="#pa" count="8" stride="3">
+        <param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>
+      </accessor></technique_common></source>
+    <vertices id="v"><input semantic="POSITION" source="#p"/></vertices>
+    <triangles material="m" count="12"><input semantic="VERTEX" source="#v" offset="0"/>
+      <p>{" ".join(map(str, tris))}</p></triangles>
+  </mesh></geometry></library_geometries>
+  <library_visual_scenes><visual_scene id="s"><node id="n">
+    <instance_geometry url="#g"><bind_material><technique_common>
+      <instance_material symbol="m" target="#mat"/></technique_common></bind_material></instance_geometry>
+  </node></visual_scene></library_visual_scenes>
+  <scene><instance_visual_scene url="#s"/></scene>
+</COLLADA>
+"""
+
+
+def _mesh_robot(filename):
+    return f"""
+<robot name="part">
+  <link name="body">
+    <visual><geometry><mesh filename="{filename}"/></geometry></visual>
+  </link>
+</robot>
+"""
+
+
+class TestMeshes:
+    """Meshes USD cannot open are converted, and package:// paths are found as ROS finds them."""
+
+    def _visual(self, stage):
+        mesh = UsdGeom.Mesh(stage.GetPrimAtPath("/World/robot/body/visual_0"))
+        return mesh, np.array(mesh.GetPointsAttr().Get() or [])
+
+    def test_a_package_mesh_is_found_from_a_urdf_in_the_packages_urdf_folder(self, scene, tmp_path):
+        """package://my_pkg/meshes/part.obj, with the .urdf in my_pkg/urdf/: walk up to my_pkg."""
+        pytest.importorskip("trimesh")
+        stage, _ = scene
+        urdf_dir = tmp_path / "my_pkg" / "urdf"
+        (tmp_path / "my_pkg" / "meshes").mkdir(parents=True)
+        urdf_dir.mkdir()
+        (tmp_path / "my_pkg" / "meshes" / "part.obj").write_text(OBJ_CUBE)
+        _import(scene, _mesh_robot("package://my_pkg/meshes/part.obj"), urdf_dir)
+        mesh, points = self._visual(stage)
+        assert mesh and len(points) == 8
+        assert np.allclose(points.max(axis=0) - points.min(axis=0), 0.2)
+
+    def test_a_dae_mesh_is_converted_with_its_colour(self, scene, tmp_path):
+        pytest.importorskip("trimesh")
+        pytest.importorskip("collada")
+        stage, _ = scene
+        # Written by hand, as robot DAEs are: trimesh's own DAE export writes every colour black.
+        (tmp_path / "box.dae").write_text(_collada_box((0.3, 0.2, 0.1), (1.0, 0.0, 0.0)))
+        _import(scene, _mesh_robot("box.dae"), tmp_path)
+        mesh, points = self._visual(stage)
+        assert np.allclose(points.max(axis=0) - points.min(axis=0), (0.3, 0.2, 0.1), atol=1e-5)
+        assert tuple(mesh.GetDisplayColorAttr().Get()[0]) == pytest.approx((1.0, 0.0, 0.0), abs=0.01)
+
+    def test_an_unfound_mesh_warns_and_authors_an_empty_placeholder(self, scene, tmp_path, caplog):
+        stage, _ = scene
+        _import(scene, _mesh_robot("package://nowhere/meshes/gone.dae"), tmp_path)
+        assert "cannot resolve mesh" in caplog.text
+        assert not stage.GetPrimAtPath("/World/robot/body/visual_0").IsA(UsdGeom.Mesh)
+
+
+def test_unexpanded_xacro_arguments_in_names_are_dropped(scene, tmp_path):
+    """ROS 2 descriptions (the TurtleBot3's) keep ${namespace} in link and joint names;
+    USD cannot name a prim so, and the import used to fail outright."""
+    stage, _ = scene
+    _import(scene, WHEELED.replace('name="chassis"', 'name="${namespace}chassis"')
+            .replace('link="chassis"', 'link="${namespace}chassis"')
+            .replace('name="wheel_joint"', 'name="${namespace}wheel_joint"'), tmp_path)
+    assert stage.GetPrimAtPath("/World/robot/chassis")
+    joint = stage.GetPrimAtPath("/World/robot/wheel/joint_wheel_joint")
+    assert joint and UsdPhysics.Joint(joint).GetBody0Rel().GetTargets() == [Sdf.Path("/World/robot/chassis")]
