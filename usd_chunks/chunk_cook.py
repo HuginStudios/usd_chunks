@@ -698,7 +698,13 @@ def cook(chunk, layer_of: Callable, stamp: Callable) -> bool:
     # this specific chunk, same "not in the local LayerStack" raise as the muted
     # case. load_chunks's own later, correctly-ordered explicit .execute() call
     # (after every chunk's layer is properly registered) still runs normally.
-    not_yet_in_stack = bool(stage and ctx and not layer_arcs.is_editable(stage, ctx))
+    # Asked last, once every other guard has let the chunk through: a layer outside the
+    # local stack is looked for through every reference and payload on the stage, and a
+    # muted layer is never local. Chunks a view switch blocked and muted -- the chain
+    # around a group a script made -- were each looked for that way at every flush, the
+    # most of a lazy Scene's export.
+    def not_yet_in_stack() -> bool:
+        return bool(stage and ctx and not layer_arcs.is_editable(stage, ctx))
     # A blocked chunk (view-driven: not in the active view's tree -- e.g. connected to
     # an inactive view) must never run its module, whatever triggered the solve. recook
     # unblocks the active view's tree before executing it, so cooking is unaffected.
@@ -715,8 +721,8 @@ def cook(chunk, layer_of: Callable, stamp: Callable) -> bool:
     if not (execute is not None and stage is not None
             and not getattr(chunk, '_executing', False)
             and not getattr(chunk, '_deleting', False)
-            and not muted and not not_yet_in_stack and not chunk.is_blocked()
-            and not below_failed(chunk)):
+            and not muted and not chunk.is_blocked()
+            and not below_failed(chunk) and not not_yet_in_stack()):
         return False
     if (blocker := blocked_above(chunk)) is not None:
         _mark_not_cooked(chunk, blocker)
