@@ -429,13 +429,20 @@ class ChunkDependencyManager(metaclass=RegistrySingleton):
 
     def initialize(self):
         """Put the dependency directory on sys.path and in PYTHONPATH for subprocesses."""
-        self._cache = defaultdict(set)
+        before = getattr(self, "package_dir", "")
         # One folder per Python version. usdview, Blender and a CLI venv run different
         # interpreters against the same USD_CHUNK_DEPENDENCY_DIR, and a compiled wheel
         # (numpy, mujoco) pip-installed for one cannot be imported by another -- while
         # `pip list --path` would still report it as installed to all of them.
         self.package_dir = ""
         self.package_dir = self.target_dir()
+        # Kept across the initialize() that every stage reload runs: `_listed` stays True,
+        # so nothing would list the packages again, and an emptied cache read numpy as
+        # missing on opening the next network -- Blender asked to install the numpy it
+        # ships. Started afresh, listing included, only for another folder.
+        if not hasattr(self, "_cache") or self.package_dir != before:
+            self._cache = defaultdict(set)
+            type(self)._listed = False
 
         if self.package_dir and _no_packages_in(self.package_dir):
             try:
@@ -490,7 +497,12 @@ class ChunkDependencyManager(metaclass=RegistrySingleton):
     def _load_cache(self):
         # Loads the cache from disk. An unreadable or old-format file reads as empty and
         # update_cache rebuilds from `pip list` -- see chunk_cache.read_package_cache.
-        self._cache = defaultdict(set, chunk_cache.read_package_cache(self._env_cache_file()))
+        # Into what this process already knows (initialize keeps it), not over it.
+        cache = getattr(self, "_cache", None)
+        if cache is None:
+            cache = self._cache = defaultdict(set)
+        for name, versions in chunk_cache.read_package_cache(self._env_cache_file()).items():
+            cache[name] |= set(versions)
 
     @staticmethod
     def package_info(package):
