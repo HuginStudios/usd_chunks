@@ -20,6 +20,9 @@ This file starts with the first release; development before that is in the commi
   a handle is dragged" in `docs/fast-chunks.md`.
 
 ### Fixed
+- Blender: the node editor's sidebar (Node > Properties) lists a chunk's params in the
+  chunk's own order, each group a folding panel with its name. It listed every button
+  first and the fields after, away from the buttons that use them, with no group headers.
 - Blender: hovering a chunk's button shows what it does -- the button's own tooltip, or
   which button of which chunk it is. It showed a note about how Blender dispatches clicks.
 - Blender: a network opened (or started with New) from a script -- an agent, the MCP, a

@@ -697,8 +697,8 @@ def draw_param(node, layout, param, text: str | None = None) -> bool:
     return drawn
 
 
-def draw_params(node, layout, chunk, skip=()) -> None:
-    """Draw one chunk's params into a node body.
+def draw_params(node, layout, chunk, skip=(), panels: bool = False) -> None:
+    """Draw one chunk's params into a node body, or with `panels`, into the sidebar.
 
     Buttons become operators carrying (node, param) rather than a bound callback: Blender
     dispatches a click to an operator class by name, so there is nowhere to hang a closure.
@@ -706,13 +706,16 @@ def draw_params(node, layout, chunk, skip=()) -> None:
     `skip` names params drawn elsewhere -- in practice, on their own input socket. Blender
     draws outputs, then this, then inputs, and a socket can draw its param inline; a param
     left in both places would appear twice.
+
+    `panels` draws each labelled Group as a folding panel with its label as the header,
+    as Qt's params tab does: the sidebar has the room a node body does not.
     """
     if chunk is None:
         layout.label(text="<no chunk>", icon="ERROR")
         return
 
     sync_lofted(node, chunk)
-    _draw_container(node, layout, chunk, skip)
+    _draw_container(node, layout, chunk, skip, panels=panels)
 
     # Lofted params the chunk gained after this class was registered. Drawn after the
     # declared ones because that is the order they were added in.
@@ -723,13 +726,15 @@ def draw_params(node, layout, chunk, skip=()) -> None:
         layout.prop(node, f'["{key}"]', text=key)
 
 
-def _draw_container(node, layout, container, skip, _depth: int = 0) -> None:
+def _draw_container(node, layout, container, skip, _depth: int = 0, panels: bool = False) -> None:
     """Draw a container's params in author order, recursing into groups.
 
     A ListGroup is the one container with a shape of its own: a header with the row
     count and +/- (Qt's list has the same pair), then one box per row. Everything else
     flattens -- a plain Group is a hidden/shown unit here, not a visual one, since a
     node body cannot nest panels and most of its params draw on their sockets anyway.
+    With `panels` (the sidebar) a labelled Group is a folding panel, folded at first if
+    the chunk starts it collapsed.
     """
     if _depth > 4:
         return
@@ -737,11 +742,18 @@ def _draw_container(node, layout, container, skip, _depth: int = 0) -> None:
         if param.has_state(ChunkFlags.State.HIDDEN):
             continue
         if isinstance(param, core.ChunkListGroupBase):
-            _draw_list(node, layout, param, skip, _depth)
+            _draw_list(node, layout, param, skip, _depth, panels)
             continue
         if not hasattr(param, "get_type"):
             if hasattr(param, "get_my_params"):
-                _draw_container(node, layout, param, skip, _depth + 1)
+                body = layout
+                if panels and param.has_flag(ChunkFlags.GroupFlags.LABELED):
+                    header, body = layout.panel(
+                        f"USDCHUNKS_{param.name}",
+                        default_closed=param.has_state(ChunkFlags.State.COLLAPSED))
+                    header.label(text=param.label or param.name)
+                if body is not None:
+                    _draw_container(node, body, param, skip, _depth + 1, panels)
             continue
         t = param.get_type()
         if PT.SEPARATOR in t:
@@ -757,7 +769,7 @@ def _draw_container(node, layout, container, skip, _depth: int = 0) -> None:
         draw_param(node, layout.row(), param, text=None)
 
 
-def _draw_list(node, layout, list_group, skip, _depth: int) -> None:
+def _draw_list(node, layout, list_group, skip, _depth: int, panels: bool = False) -> None:
     header = layout.row(align=True)
     header.label(text=f"{list_group.label or list_group.name} ({list_group.size})")
     for delta, icon in ((-1, "REMOVE"), (1, "ADD")):
@@ -767,7 +779,7 @@ def _draw_list(node, layout, list_group, skip, _depth: int) -> None:
         op.delta = delta
     for row in list_group.get_my_params():
         box = layout.box()
-        _draw_container(node, box, row, skip, _depth + 1)
+        _draw_container(node, box, row, skip, _depth + 1, panels)
 
 
 class BlenderParamWidget(chunk_widget_api.ChunkParamWidgetBase):
