@@ -9,12 +9,36 @@ This file starts with the first release; development before that is in the commi
 
 ## [Unreleased]
 
-### Fixed
+### Added
 
+- `chunk.preview_cook(node)`: True while a handle is dragged in the scene, so a slow chunk
+  below it (an IK bake over every frame) can cook a cheaper preview that keeps up with the
+  mouse. The framework cooks it again, in full, when the drag ends. See "Cook a preview while
+  a handle is dragged" in `docs/fast-chunks.md`.
+
+### Fixed
 - A script can wire one MaterialX node's output into another's input with an expression
   naming the output: `base_color=f"@{cc.name}.out@"` puts a Color Correct between a
   texture and a Standard Surface. It warned "Expression ref not found", since outputs are
   ports and not params, and the surface kept its plain value.
+- `scene.create.<chunk>(None, ...)` starts a chain, as leaving the input out does, instead of
+  failing with `'NoneType' object has no attribute 'get_dag_node'`.
+- A list param's rows set from a script (`rows=[{"min": (0, 1, 0)}]`) give a vector its values; they
+  were silently left at their defaults.
+
+- Setting a vector param (a script's `.value = (x, y, z)`, a translate handle's drag) cooks
+  what it drives once, not once per component plus once more.
+- Editing a MaterialX Shader's vector input (a float3 such as a multiply's `in2`) in a
+  reopened network stuck only partly: its first changed component went back to the saved
+  value, by script or in the UI. Vectors a chunk makes at load are now bound to their saved
+  value as the load restores them.
+- A vector param's wire that waits for a chunk further down the file no longer warns
+  while the file loads; it is retried, as a scalar's is, and warns if still missing.
+- In usdview, the current frame reached chunks as a `Usd.TimeCode` instead of a number.
+- Pose Articulation and the RBD Solver read an articulation with a closed loop whose closing
+  joint has `physics:excludeFromArticulation` set (a four-bar linkage, a closed chain) as the
+  open chain it closes. Before, the closing joint gave a link a second parent, and with no
+  root left the mechanism was skipped.
 - A text field in the Params tab, such as a ChunkGroup's Description, can be made taller:
   drag the bar under it. It stayed at the few lines its param asked for, so a long
   description was read through a slot.
@@ -51,6 +75,11 @@ This file starts with the first release; development before that is in the commi
   land on, or spun off it.
 ### Added
 
+- Particle Solver: soil. Sand's **Stand Height** (m) is what holds it together, as the tallest
+  wall it stands unsupported: 0 is dry sand, as before; about a metre is damp soil, whose cut
+  walls stand and whose scoop comes up as a lump and breaks into clods. And a **Render As**
+  of **Instanced Grains**: each particle one of a few lumpy shapes, at its own size, turn and
+  shade, so the material reads as soil or gravel rather than as balls.
 - Auto quick save in usdview, off until you tick **Chunks > Auto Quick Save**. Then an edited
   network is copied every 2 minutes into your own user folder (never beside the shot), one
   file per session named by date and time, and offered back (Recover or Discard) when you
@@ -117,6 +146,10 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- Particle Solver: an animated mesh collides by its own surface, moving with the part of it the
+  material touches, where it was one sphere round its bounds. An excavator's bucket now
+  scoops, carries and tips its load. An instancer (the RBD Solver's bake) is still a sphere an
+  instance, and a mesh past 60,000 triangles one sphere.
 - **Breaking:** URDF Import reads `<limit effort velocity>`: effort becomes the joint drive's
   `maxForce` (N m, or N on a prismatic joint, in the stage's units) and velocity PhysX's
   `physxJoint:maxJointVelocity` (degrees a second). RBD Solver applies the max force, so a
