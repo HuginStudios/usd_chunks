@@ -18,7 +18,8 @@ directly, and a disagreement is a real bug rather than an opinion.
       <limit velocity/>          ->      physxJoint:maxJointVelocity     (degrees/s)
       <dynamics damping/>        ->      drive:angular:physics:damping
 
-Requires: pxr (OpenUSD), usd_chunks, numpy (bulk STL parsing).
+Requires: pxr (OpenUSD), usd_chunks, numpy (bulk STL parsing); trimesh and pycollada for
+DAE, OBJ and glTF meshes.
 """
 
 from __future__ import annotations
@@ -34,6 +35,11 @@ from pxr import Gf, Sdf, Tf, Usd, UsdGeom, UsdPhysics, UsdShade, Vt
 
 from usd_chunks import chunk, chunk_utils
 from usd_chunks.chunk_flags import ChunkFlags
+
+try:  # DAE, OBJ and glTF meshes; STL has its own reader, so a robot of STLs needs neither
+    import trimesh
+except ImportError:
+    trimesh = None
 
 logger = logging.getLogger(__name__)
 
@@ -191,20 +197,25 @@ def _author_geometry(stage, parent_path, element, index, kind, mesh_root, scale,
         extra_scale = None
     elif (mesh := geometry.find("mesh")) is not None:
         resolved = _resolve_mesh(mesh.get("filename", ""), mesh_root)
-        if resolved and resolved.lower().endswith(".stl"):
-            # Converted rather than referenced: USD cannot open an STL, so a reference to
-            # one composes to nothing and the robot arrives as physics with no geometry.
-            triangulated = read_stl(resolved)
+        extension = os.path.splitext(resolved)[1].lower() if resolved else ""
+        if extension == ".stl" or extension in _CONVERTED_MESHES:
+            # Converted rather than referenced: USD cannot open an STL, a DAE or an OBJ, so a
+            # reference to one composes to nothing and the robot arrives as physics with no
+            # geometry. STL has its own fast reader; the others go through trimesh.
+            triangulated = read_stl(resolved) if extension == ".stl" else read_mesh(resolved)
             if triangulated is None:
                 logger.warning("cannot read %s", resolved)
                 prim = UsdGeom.Xform.Define(stage, path)
             else:
-                points, counts, indices = triangulated
+                points, counts, indices = triangulated[:3]
                 usd_mesh = UsdGeom.Mesh.Define(stage, path)
                 usd_mesh.CreatePointsAttr(points)
                 usd_mesh.CreateFaceVertexCountsAttr(counts)
                 usd_mesh.CreateFaceVertexIndicesAttr(indices)
                 usd_mesh.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+                if len(triangulated) > 3 and triangulated[3] is not None:
+                    # The file's own colour; a URDF material, bound below, overrides it.
+                    usd_mesh.CreateDisplayColorAttr([triangulated[3]])
                 prim = usd_mesh
         elif resolved:
             prim = UsdGeom.Xform.Define(stage, path)
@@ -293,6 +304,41 @@ def read_stl(path):
     return points, counts, indices
 
 
+#: Mesh formats USD cannot open that trimesh reads: converted like STL. Robots ship visual
+#: meshes as DAE (UR, Franka) or OBJ as often as STL.
+_CONVERTED_MESHES = (".dae", ".obj", ".glb", ".gltf", ".ply", ".off")
+
+
+def read_mesh(path):
+    """A DAE, OBJ, glTF or PLY mesh as (points, faceVertexCounts, faceVertexIndices, colour),
+    or None. The colour is the file's main material colour as a Gf.Vec3f, or None.
+
+    Through trimesh (and pycollada for DAE), with the file's own node transforms and units
+    applied and every part merged into one mesh, as a URDF <mesh> is one shape.
+    """
+    if trimesh is None:
+        logger.warning("cannot read %s: trimesh is not installed (pip install trimesh pycollada)", path)
+        return None
+    try:
+        mesh = trimesh.load(path, force="mesh", process=False)
+    except Exception as e:  # noqa: BLE001 -- a bad mesh file is a warning, not a failed import
+        logger.warning("cannot read %s: %s", path, e)
+        return None
+    if mesh is None or not len(getattr(mesh, "faces", [])):
+        return None
+    faces = np.asarray(mesh.faces, dtype=np.int32)
+    points = Vt.Vec3fArray.FromNumpy(np.asarray(mesh.vertices, dtype=np.float32))
+    counts = Vt.IntArray.FromNumpy(np.full(len(faces), 3, dtype=np.int32))
+    indices = Vt.IntArray.FromNumpy(faces.reshape(-1))
+    colour = None
+    visual = getattr(mesh, "visual", None)
+    material = getattr(visual, "material", None)
+    rgba = getattr(material, "main_color", None) if material is not None else getattr(visual, "main_color", None)
+    if rgba is not None and len(rgba) >= 3:
+        colour = Gf.Vec3f(*[float(c) / 255.0 for c in rgba[:3]])
+    return points, counts, indices, colour
+
+
 def _bind_material(stage, prim, element, materials, looks_path):
     """Bind the <visual>'s material, by name or inline.
 
@@ -334,9 +380,11 @@ def _resolve_mesh(filename, mesh_root):
         return ""
     path = filename
     candidates = [path]
+    package = ""
     if path.startswith("package://"):
         path = path[len("package://"):]
         candidates = ([path.split("/", 1)[1], path] if "/" in path else [path])
+        package = path.split("/", 1)[0] if "/" in path else ""
     for candidate in candidates:
         if os.path.isabs(candidate) and os.path.exists(candidate):
             return candidate
@@ -344,6 +392,21 @@ def _resolve_mesh(filename, mesh_root):
         resolved = os.path.join(mesh_root, candidate) if mesh_root else candidate
         if os.path.exists(resolved):
             return resolved
+    # Not beside the .urdf: a ROS package keeps it in urdf/ and its meshes in a sibling, so
+    # walk up from Mesh Root to the folder the package is named after -- or a folder holding
+    # it -- as ROS would find the package (package://example-robot-data/robots/ur.../x.dae
+    # from robots/ur_description/urdf/).
+    if package and mesh_root:
+        folder = os.path.abspath(mesh_root)
+        while True:
+            if os.path.basename(folder) == package and os.path.exists(found := os.path.join(folder, candidates[0])):
+                return found
+            if os.path.exists(found := os.path.join(folder, path)):
+                return found
+            parent = os.path.dirname(folder)
+            if parent == folder:
+                break
+            folder = parent
     return ""
 
 
@@ -377,13 +440,16 @@ def _author_inertial(prim, link, scale):
         mass_api.CreatePrincipalAxesAttr(Gf.Quatf(principal))
 
 
-def _author_joint(stage, joint, parent_path, child_path, scale):
+def _author_joint(stage, joint, parent_path, child_path, scale, drives=None):
     """A URDF <joint> as the USD joint rbd_solver reads back.
 
     body0 is the parent and body1 the child, and the joint frame is placed with
     localPos0/localRot0 -- URDF's origin is the joint expressed in the *parent*. On the
     child side the joint frame is the child's own origin, so localPos1 is zero and
     localRot1 carries only the axis rotation.
+
+    drives: {"stiffness", "damping", "wheel_damping"} to give each moving joint a motor
+    (see _author_drive), or None for none.
     """
     kind = joint.get("type", "fixed")
     schema = _JOINT_TYPES.get(kind)
@@ -437,15 +503,47 @@ def _author_joint(stage, joint, parent_path, child_path, scale):
         _author_effort_velocity(prim, limit, kind, scale)
 
     dynamics = joint.find("dynamics")
+    urdf_damping = None
     if dynamics is not None:
         prefix = "drive:angular:physics:" if kind != "prismatic" else "drive:linear:physics:"
         if (damping := dynamics.get("damping")) is not None:
-            prim.CreateAttribute(prefix + "damping", Sdf.ValueTypeNames.Float).Set(float(damping))
+            urdf_damping = float(damping)
+            prim.CreateAttribute(prefix + "damping", Sdf.ValueTypeNames.Float).Set(urdf_damping)
         if (friction := dynamics.get("friction")) is not None:
             prim.CreateAttribute(
                 "physxJoint:jointFriction", Sdf.ValueTypeNames.Float
             ).Set(float(friction))
+    if drives:
+        _author_drive(prim, kind, scale, drives, urdf_damping)
     return prim
+
+
+def _author_drive(prim: Usd.Prim, kind: str, scale: float, drives: dict, urdf_damping) -> None:
+    """A motor on a moving joint: UsdPhysics.DriveAPI applied, as Isaac Sim and Isaac Lab drive
+    a robot by it. Without one a joint has no actuator and the robot hangs limp.
+
+    A joint with limits (revolute, prismatic) gets a position drive holding its rest pose:
+    stiffness and damping, targetPosition 0 -- Pose Articulation moves the target to a pose.
+    A continuous joint is a wheel: a velocity drive, stiffness 0 and damping only, so it
+    rolls freely until a controller sets targetVelocity.
+
+    Angular gains are per degree and scale with torque (scale^2 for stage units); linear
+    gains are force per length, which a uniform scale leaves unchanged. The URDF's own
+    <dynamics damping>, when above zero, is kept over the default damping.
+    """
+    angular = kind != "prismatic"
+    drive = UsdPhysics.DriveAPI.Apply(prim, "angular" if angular else "linear")
+    drive.CreateTypeAttr(UsdPhysics.Tokens.force)
+    gain = scale * scale if angular else 1.0
+    if kind == "continuous":
+        drive.CreateStiffnessAttr(0.0)
+        drive.CreateDampingAttr(float(drives["wheel_damping"]) * gain)
+        drive.CreateTargetVelocityAttr(0.0)
+        return
+    drive.CreateStiffnessAttr(float(drives["stiffness"]) * gain)
+    damping = urdf_damping if urdf_damping else float(drives["damping"])
+    drive.CreateDampingAttr(damping * (gain if not urdf_damping else 1.0))
+    drive.CreateTargetPositionAttr(0.0)
 
 
 def _author_effort_velocity(prim: Usd.Prim, limit, kind: str, scale: float) -> None:
@@ -563,6 +661,10 @@ def execute(node):
     want_visual = bool(node.get_param("import_visual").value)
     want_collision = bool(node.get_param("import_collision").value)
     fixed_base = bool(node.get_param("fixed_base").value)
+    drives = ({"stiffness": float(node.get_param("drive_stiffness").value),
+               "damping": float(node.get_param("drive_damping").value),
+               "wheel_damping": float(node.get_param("wheel_damping").value)}
+              if node.get_param("drives").value else None)
 
     stage = node.get_stage()
     layer = node.get_edit_context()
@@ -675,7 +777,7 @@ def execute(node):
             # Nesting is the weld, so a nested link gets no joint: a fixed joint to a prim
             # that is not a body would fix the parent to the world instead.
             if joint is not None and not nest:
-                _author_joint(stage, joint, parent_prim_path, path, scale)
+                _author_joint(stage, joint, parent_prim_path, path, scale, drives)
                 counts["joints"] += 1
 
             for child_joint, child_name in robot["children"].get(link_name, []):
@@ -747,6 +849,29 @@ def main():
             "for something that walks or drives: its base is free.",
         ),
     ])
+    drives = chunk.Group("drives_grp", "Joint Drives",
+                         flags=ChunkFlags.GroupFlags.LABELED | ChunkFlags.GroupFlags.COLLAPSABLE)
+    drives.add_params([
+        chunk.Checkbox(
+            "drives", "Drives", default_value=True,
+            tooltip="A motor (UsdPhysics.DriveAPI) on every moving joint, as Isaac Sim and Isaac "
+            "Lab drive a robot: a position drive holding the pose on a joint with limits, a "
+            "velocity drive on a wheel (continuous joint). Off, the joints are passive and the "
+            "robot hangs."),
+        chunk.Slider(
+            "drive_stiffness", "Stiffness", default_value=100.0, min_value=0.0, max_value=100000.0,
+            tooltip="How hard a position drive pulls to its target: N m per degree (N per metre "
+            "for a sliding joint), in metres; scaled with Scale."),
+        chunk.Slider(
+            "drive_damping", "Damping", default_value=10.0, min_value=0.0, max_value=10000.0,
+            tooltip="How much a position drive resists speed, per degree per second. A URDF "
+            "<dynamics damping> above zero is kept instead."),
+        chunk.Slider(
+            "wheel_damping", "Wheel Damping", default_value=100.0, min_value=0.0, max_value=100000.0,
+            tooltip="A wheel's velocity drive: how hard it holds the commanded speed (0 rolls "
+            "freely until a controller sets targetVelocity)."),
+    ])
+    chunk_api.add_param(drives)
     return chunk_api
 
 
@@ -754,7 +879,7 @@ def config():
     return chunk.DefaultConfig(
         category=chunk.StandardCategory.RIGS,
         icon="bone",
-        requirements=["numpy>=2,<3"],
+        requirements=["numpy>=2,<3", "trimesh>=4", "pycollada>=0.8"],
         cache_cook=True,
         description="""
         Imports a URDF robot as UsdPhysics links, joints and colliders, ready to simulate.
