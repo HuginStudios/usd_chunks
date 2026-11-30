@@ -2451,6 +2451,15 @@ class ChunkUsdAttributeSupport(AttributesBase):
         if self._param_attr_path:
             self._author_driven_connections()
 
+    def release_usd_attr(self, attr: Usd.Property) -> None:
+        """Stop driving attr (the undo of connect_usd_attr): this param no longer writes its value
+        there. The connection already authored stays in the chunk's layer until its next cook,
+        which starts that layer afresh."""
+        path = str(attr.GetPath())
+        if path in self._driven_attr_paths:
+            self._driven_attr_paths.remove(path)
+        self._driven_var_selections.pop(path, None)
+
     def _author_driven_connections(self) -> None:
         """Connect every driven real attribute to this param's storage attribute.
 

@@ -535,6 +535,25 @@ def _author_color_space(node, attr) -> None:
         attr.ClearColorSpace()
 
 
+def _at_default(value, default) -> bool:
+    """Whether a param's value is its input's definition default (None: no default to be at)."""
+    default = shader_defs._coerce_default(default)
+    if default is None or value is None:
+        return False
+    if isinstance(default, tuple) or isinstance(value, (tuple, list)):
+        try:
+            value, default = tuple(value), tuple(default)
+        except TypeError:
+            return False
+        return len(value) == len(default) and all(_at_default(v, d) for v, d in zip(value, default))
+    if isinstance(default, float) or isinstance(value, float):
+        try:
+            return abs(float(value) - float(default)) <= 1e-9
+        except (TypeError, ValueError):
+            return False
+    return value == default
+
+
 def _author_shader(node, stage, sdef, prim_path, shader_path) -> None:
     """Define the shader (and, for a terminal, its Material and bindings) at `shader_path`.
 
@@ -558,14 +577,28 @@ def _author_shader(node, stage, sdef, prim_path, shader_path) -> None:
             continue
 
         inp = shader.CreateInput(prop.name, sdf_type)
-        try:
-            inp.Set(param.value)
-        except Exception:  # noqa: BLE001 - param value this input type cannot hold
-            pass
+        # A value still at its definition's default is left unauthored, so each renderer applies
+        # the definition's own default. Some defaults aren't values at all: a normal or tangent
+        # input defaults to the geometry's (MaterialX defaultgeomprop), and Sdr reports no
+        # default for it, so its param holds its type's zero -- authored, that zero normal
+        # shades every surface black in Aurora. Such an input is at its default while the
+        # param still holds the value it was built with.
+        default = prop.default if prop.default is not None else getattr(param, "default_value", None)
+        at_default = _at_default(param.value, default)
+        if not at_default:
+            try:
+                inp.Set(param.value)
+            except Exception:  # noqa: BLE001 - param value this input type cannot hold
+                pass
         if prop.sdf_type == "asset":
             _author_color_space(node, inp.GetAttr())
 
-        param.connect_usd_attr(inp.GetAttr())
+        # Driving the input from the param writes the param's value onto it: only for a value
+        # that isn't the default (and no longer for one set back to it).
+        if at_default:
+            param.release_usd_attr(inp.GetAttr())
+        else:
+            param.connect_usd_attr(inp.GetAttr())
         if prop.connectable:
             # The bare param name, not its group-namespaced path. Two different attrs
             # carry these: the graph authors connections on inputs:<param.name> (its ports
