@@ -31,6 +31,9 @@ This file starts with the first release; development before that is in the commi
   a handle is dragged" in `docs/fast-chunks.md`.
 
 ### Fixed
+- A colour or vector in a list row is saved with the file. A Wedge's Colour row lost its Min
+  and Max Colour on save (the rows' arrays knew only numbers, text and booleans), so a
+  `usdchunks sweep` sampled the whole colour cube instead of the range it was given.
 - URDF Import asks to install trimesh and pycollada only for a robot with a DAE, OBJ or glTF
   mesh. Adding it asked for both every time, though a robot of STL meshes reads neither.
 - Blender: a chunk added with Shift+A lands under the mouse and follows it until you click,
