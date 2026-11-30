@@ -454,6 +454,34 @@ def test_adding_from_the_menu_puts_a_node_in_the_tree(view):
     assert len(view.tree.nodes) == before + 1
 
 
+def test_adding_from_the_menu_places_the_chunk_at_the_mouse(view, monkeypatch):
+    """Shift+A put the chunk at the editor's Add cursor, which only Blender's own Add
+    operators move, so it landed wherever that last was: off in a corner, to be found and
+    dragged over. Like Blender's Add, it now lands under the mouse and follows it."""
+    bg.build_add_menu()
+    index = next(i for i, e in enumerate(bg._menu_entries) if e.module.module_name == "transform")
+    made, moved = [], []
+    monkeypatch.setattr(view, "create_chunk", lambda _entry, x, y: made.append((x, y)))
+    monkeypatch.setattr(bg, "active_view", lambda: view)
+    monkeypatch.setattr(bg, "_follow_mouse", lambda: moved.append(True), raising=False)
+    view.status = ""
+
+    class Space:
+        cursor_location = (900.0, 900.0)  # where Blender's own Add last left it
+
+        def cursor_location_from_region(self, x, y):
+            self.cursor_location = (x * 2.0, y * 3.0)  # stands in for the View2D
+
+    context = SimpleNamespace(space_data=Space(), region=SimpleNamespace(type="WINDOW"),
+                              area=SimpleNamespace(width=1000, height=800))
+    event = SimpleNamespace(mouse_region_x=300, mouse_region_y=200)
+    op = SimpleNamespace(entry_index=index, report=lambda *_a: None)
+    op.execute = lambda ctx: bg.USDCHUNKS_OT_add_node.execute(op, ctx)
+    assert bg.USDCHUNKS_OT_add_node.invoke(op, context, event) == {"FINISHED"}
+    assert made == [(600.0 / bg._SCALE, 600.0 / bg._SCALE)]
+    assert moved == [True], "then follows the mouse until a click"
+
+
 def test_the_editor_is_named_like_blenders_own():
     """It sits in the editor-type dropdown next to Geometry Node Editor, so it reads like
     one of them rather than like a module name."""

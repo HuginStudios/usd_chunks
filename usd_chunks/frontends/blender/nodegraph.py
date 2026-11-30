@@ -2172,8 +2172,34 @@ def _draw_entries(layout, node: dict, prefix: tuple) -> None:
         layout.operator(USDCHUNKS_OT_add_node.bl_idname, text=label).entry_index = index
 
 
+def _store_mouse_cursor(context, event) -> None:
+    """Move the editor's Add cursor to the mouse, as Blender's own Add operators do.
+
+    Kept a little inside the editor's edges, so a node added at the rim is not half out
+    of view. From the sidebar there is no mouse in the graph: the middle of the view.
+    """
+    space = context.space_data
+    if context.region.type != "WINDOW":
+        tree = getattr(space, "edit_tree", None)
+        if tree is not None:
+            space.cursor_location = tree.view_center
+        return
+    pad_x, pad_y = int(context.area.width / 10), int(context.area.height / 10)
+    x = min(max(pad_x, event.mouse_region_x), context.area.width - pad_x)
+    y = min(max(pad_y, event.mouse_region_y), context.area.height - pad_y)
+    space.cursor_location_from_region(x, y)
+
+
+def _follow_mouse() -> None:
+    """Move the new (selected) node with the mouse until a click, as Blender's Add does."""
+    try:
+        bpy.ops.node.translate_attach("INVOKE_DEFAULT")
+    except RuntimeError:  # no node editor under the operator (a script, a test)
+        logger.debug("could not start moving the new node", exc_info=True)
+
+
 class USDCHUNKS_OT_add_node(bpy.types.Operator):
-    """Create a chunk from the Add menu, at the Add cursor."""
+    """Create a chunk from the Add menu, at the mouse"""
 
     bl_idname = "usd_chunks.add_node"
     bl_label = "Add Chunk"
@@ -2184,6 +2210,16 @@ class USDCHUNKS_OT_add_node(bpy.types.Operator):
     @classmethod
     def poll(cls, context):
         return getattr(getattr(context, "space_data", None), "tree_type", "") == TREE_ID
+
+    def invoke(self, context, event):
+        """From the menu: at the mouse, then following it until a click. The Add cursor
+        is only moved by Blender's own Add operators, so without this a chunk landed
+        wherever that last was."""
+        _store_mouse_cursor(context, event)
+        result = self.execute(context)
+        if "FINISHED" in result:
+            _follow_mouse()
+        return result
 
     def execute(self, context):
         view = active_view()
