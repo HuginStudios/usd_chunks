@@ -22,6 +22,15 @@ This file starts with the first release; development before that is in the commi
 - A list param's rows set from a script (`rows=[{"min": (0, 1, 0)}]`) give a vector its values; they
   were silently left at their defaults.
 
+- Setting a vector param (a script's `.value = (x, y, z)`, a translate handle's drag) cooks
+  what it drives once, not once per component plus once more.
+- Editing a MaterialX Shader's vector input (a float3 such as a multiply's `in2`) in a
+  reopened network stuck only partly: its first changed component went back to the saved
+  value, by script or in the UI. Vectors a chunk makes at load are now bound to their saved
+  value as the load restores them.
+- A vector param's wire that waits for a chunk further down the file no longer warns
+  while the file loads; it is retried, as a scalar's is, and warns if still missing.
+- In usdview, the current frame reached chunks as a `Usd.TimeCode` instead of a number.
 - Pose Articulation and the RBD Solver read an articulation with a closed loop whose closing
   joint has `physics:excludeFromArticulation` set (a four-bar linkage, a closed chain) as the
   open chain it closes. Before, the closing joint gave a link a second parent, and with no
