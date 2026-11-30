@@ -20,6 +20,11 @@ This file starts with the first release; development before that is in the commi
   a handle is dragged" in `docs/fast-chunks.md`.
 
 ### Fixed
+- Blender: a network opened (or started with New) from a script -- an agent, the MCP, a
+  startup script -- survives undo. The first Ctrl+Z after an edit, or changing a value in
+  Adjust Last Operation (which undoes and redoes), went back to before the open and the
+  whole network was gone: Blender pushes no undo step for a scripted operator call, so
+  Open and New Chunk Network now push their own.
 - Duplicate Prim's copies are in the scene when the destination is under a new folder
   (`/World/cones/left`): the folder was left undefined, so the copies were too, and no
   renderer, physics engine or child list saw them. Copies of a typeless prim (the folder a Mesh
