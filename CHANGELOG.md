@@ -9,12 +9,30 @@ This file starts with the first release; development before that is in the commi
 
 ## [Unreleased]
 
+### Added
+
+- `chunk.preview_cook(node)`: True while a handle is dragged in the scene, so a slow chunk
+  below it (an IK bake over every frame) can cook a cheaper preview that keeps up with the
+  mouse. The framework cooks it again, in full, when the drag ends. See "Cook a preview while
+  a handle is dragged" in `docs/fast-chunks.md`.
+
 ### Fixed
+- `scene.create.<chunk>(None, ...)` starts a chain, as leaving the input out does, instead of
+  failing with `'NoneType' object has no attribute 'get_dag_node'`.
+- A list param's rows set from a script (`rows=[{"min": (0, 1, 0)}]`) give a vector its values; they
+  were silently left at their defaults.
 
 - Render: render products named for a frame (`frame.####.exr`, `frame.{frame}.exr`) get one
   file a frame. FrameRecorder writes a product to its name as it stands, so a frame range
   wrote every frame over one file called `frame.####.exr` -- while Render's Output listed
   `frame.0001.exr`, `frame.0002.exr`, ... as written.
+- Pose Articulation and the RBD Solver read an articulation with a closed loop whose closing
+  joint has `physics:excludeFromArticulation` set (a four-bar linkage, a closed chain) as the
+  open chain it closes. Before, the closing joint gave a link a second parent, and with no
+  root left the mechanism was skipped.
+- A text field in the Params tab, such as a ChunkGroup's Description, can be made taller:
+  drag the bar under it. It stayed at the few lines its param asked for, so a long
+  description was read through a slot.
 - usdview's free camera follows a change to the stage's up axis, such as one a Stage Settings
   chunk makes. It kept tumbling around the axis it read when the file opened, so a scene
   turned Z-up still orbited around Y until it was opened again. The camera keeps its place
@@ -51,6 +69,11 @@ This file starts with the first release; development before that is in the commi
 - Render: **Show Dome Light** shows a dome light's sky behind the scene, as usdrecord's
   `--enableDomeLightVisibility`. Off by default: the dome lights the scene and the background
   stays black, as before.
+- Particle Solver: soil. Sand's **Stand Height** (m) is what holds it together, as the tallest
+  wall it stands unsupported: 0 is dry sand, as before; about a metre is damp soil, whose cut
+  walls stand and whose scoop comes up as a lump and breaks into clods. And a **Render As**
+  of **Instanced Grains**: each particle one of a few lumpy shapes, at its own size, turn and
+  shade, so the material reads as soil or gravel rather than as balls.
 - Auto quick save in usdview, off until you tick **Chunks > Auto Quick Save**. Then an edited
   network is copied every 2 minutes into your own user folder (never beside the shot), one
   file per session named by date and time, and offered back (Recover or Discard) when you
@@ -117,6 +140,10 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- Particle Solver: an animated mesh collides by its own surface, moving with the part of it the
+  material touches, where it was one sphere round its bounds. An excavator's bucket now
+  scoops, carries and tips its load. An instancer (the RBD Solver's bake) is still a sphere an
+  instance, and a mesh past 60,000 triangles one sphere.
 - **Breaking:** URDF Import reads `<limit effort velocity>`: effort becomes the joint drive's
   `maxForce` (N m, or N on a prismatic joint, in the stage's units) and velocity PhysX's
   `physxJoint:maxJointVelocity` (degrees a second). RBD Solver applies the max force, so a
