@@ -975,6 +975,53 @@ class _Layout:
         self.calls.append(("operator", idname))
         return type("Op", (), {})()
 
+    def separator(self, **_kw):
+        self.calls.append(("separator",))
+
+    def panel(self, idname, default_closed=False):
+        """(header, body), body None while folded, as UILayout.panel returns."""
+        self.calls.append(("panel", idname))
+        return self, None if default_closed else self
+
+
+def test_the_sidebar_lists_params_in_the_chunks_order_with_its_groups(view):
+    """Blender's sidebar (Node > Properties) draws the node body, then each input socket.
+    The body has the buttons and the sockets the fields, so every button came first and
+    the fields after, away from the ones they use, and a chunk's groups had no header.
+    draw_buttons_ext, which the sidebar draws instead, lists them as the chunk does."""
+    node = _node(view, "Move")
+    view.chunks[node.chunk_path].get_param("pivot_grp").unset_state(ChunkFlags.State.COLLAPSED)
+    region = type("Region", (), {"type": "UI"})()
+    sidebar = type("Context", (), {"region": region})()
+
+    layout = _Layout()
+    node.draw_buttons_ext(sidebar, layout)
+    calls = layout.calls
+    fields = [c[1] for c in calls if c[0] == "prop"]
+    assert fields[:4] == ["primpath_location", "tx", "ty", "tz"], fields
+    assert "rx" not in fields, "a folded group's fields stay folded"
+    assert ("panel", "USDCHUNKS_translate_grp") in calls
+    assert calls[calls.index(("panel", "USDCHUNKS_translate_grp")) + 1] == ("label", "Translate")
+    button = calls.index(("operator", "usd_chunks.param_button"))
+    assert calls.index(("panel", "USDCHUNKS_pivot_grp")) < button
+    assert button > max(i for i, c in enumerate(calls) if c[0] == "prop" and c[1] == "tz")
+
+    socket = _Layout()
+    node.inputs["tx"].draw(sidebar, socket, node, "X")
+    assert socket.calls == [], "drawn once, by the body, not again on its socket"
+
+    # A wired param has no field: the wire holds its value, as on the node.
+    ref = _node(view, "Ref")
+    out = next(s for s in ref.outputs if s.port_type == chunk_graph.PORT_STRING)
+    view.tree.links.new(out, node.inputs["primpath_location"])
+    view.tree.update()
+    node = _node(view, "Move")
+    assert node.inputs["primpath_location"].is_linked
+    layout = _Layout()
+    node.draw_buttons_ext(sidebar, layout)
+    fields = [c[1] for c in layout.calls if c[0] == "prop"]
+    assert "primpath_location" not in fields and "tx" in fields, fields
+
 
 def test_a_label_param_is_drawn_as_its_text_not_a_field(view):
     """A Label is a read-only line (the House's "8.5 x 4.7 m · Hip roof" readout, a status).
