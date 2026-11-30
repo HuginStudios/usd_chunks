@@ -400,3 +400,18 @@ def test_reload_keeps_the_name_the_file_gave_the_chunk(env, tmp_path):
 
     names = {c.name for c in _all_chunks(reloaded_scene.get_chunks())}
     assert "CarPaint" in names, f"the saved name must survive the load, got {names}"
+
+
+def test_inputs_at_their_default_are_left_unauthored(env):
+    """A surface's normal defaults to the geometry's normal, which Sdr reports as (0, 0, 0):
+    authored, that zero normal shades everything black (Aurora). Inputs still at their
+    definition default stay unauthored; a changed one is authored."""
+    stage, _, _, module = env
+    surf = _create(env, SURFACE)
+    surf.get_param("base_color").value = (0.2, 0.4, 0.6)
+    _cook(stage, surf, module)
+    shader = UsdShade.Shader(stage.GetPrimAtPath(f"{surf.get_param('prim_path').value}/shader"))
+    for name in ("normal", "coat_normal", "tangent", "base"):
+        inp = shader.GetInput(name)
+        assert inp is None or not inp.GetAttr().HasAuthoredValue(), name
+    assert tuple(shader.GetInput("base_color").Get()) == pytest.approx((0.2, 0.4, 0.6))
