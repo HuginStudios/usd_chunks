@@ -1607,6 +1607,21 @@ class BlenderGraphView:
         if any(p.IsPrimPath() and p.HasPrefix(self.context) for p in resynced):
             self._request_reload()
 
+    def _follow_new_work(self) -> None:
+        """Open the group chunks made outside the editor landed in, as create_chunk does.
+
+        A script (an agent, the MCP) adding to a brand-new network: add_chunk routes the
+        chunks into the scene's default chunkgroup, while the editor still shows the empty
+        top level -- one "<no chunk>" group node and none of the work. Only from an EMPTY
+        top level, before the rebuild (see create_chunk for why before): a user who
+        stepped out to see the group as a node stays where they are.
+        """
+        if self.context != chunk_graph.CHUNKS_ROOT or self.prims or self.stage is None:
+            return
+        landed = chunk_graph.default_context(self.stage)
+        if landed != self.context:
+            self.context = landed
+
     def _request_reload(self) -> None:
         self._reload_pending = True
         self._schedule_flush()
@@ -1641,6 +1656,7 @@ class BlenderGraphView:
         """
         self._flush_scheduled = False
         if self._reload_pending:
+            self._follow_new_work()
             self.reload()
             return
         dirty, self._dirty = self._dirty, set()

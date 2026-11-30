@@ -1796,6 +1796,35 @@ def test_a_scripted_open_or_new_is_an_undo_step(tmp_path, addon_on, monkeypatch)
     assert pushed == ["Open Chunk Network", "New Chunk Network"]
 
 
+def test_a_scripts_first_chunks_open_their_group(addon_on):
+    """A script (an agent, the MCP) adding chunks to a new network: the editor stayed at the
+    top level, where the network's group showed as one "<no chunk>" node and none of the
+    work. It follows them into the group they landed in, as Shift+A does."""
+    tree = bpy.data.node_groups.new("scripted", bg.TREE_ID)
+    addon._open_stage(addon.new_network_stage(), tree=tree)
+    view = addon.get_view()
+    assert view.context == bg.chunk_graph.CHUNKS_ROOT
+    made = view.scene.add("prim", primpath_location="/World/a")
+    view.flush()
+    assert view.context == chunk_stage.get_chunk_prim_path(made).rsplit("/", 1)[0]
+    assert made in [n.get_chunk() for n in view.tree.nodes]
+
+
+def test_a_top_level_stepped_out_to_stays_when_a_script_adds(addon_on):
+    """Only an empty top level follows: a user who stepped out of the group to see it as a
+    node is not pulled back in by the next chunk a script adds."""
+    tree = bpy.data.node_groups.new("stepped", bg.TREE_ID)
+    addon._open_stage(addon.new_network_stage(), tree=tree)
+    view = addon.get_view()
+    view.scene.add("prim", primpath_location="/World/a")
+    view.flush()
+    view.context = bg.chunk_graph.CHUNKS_ROOT
+    view.reload()
+    view.scene.add("prim", primpath_location="/World/b")
+    view.flush()
+    assert view.context == bg.chunk_graph.CHUNKS_ROOT
+
+
 def test_a_new_network_saves_to_a_file_it_never_had(tmp_path, addon_on):
     """Save on a network started with New called Save() on an anonymous layer."""
     tree = bpy.data.node_groups.new("fresh", bg.TREE_ID)
@@ -2061,6 +2090,28 @@ def test_a_new_import_applies_the_subdivision_modifier(view, imported):
     made = [c for c in view.scene.get_chunks()
             if c is not node and c.get_config().module == "blender_import"]
     assert [c.get_param("subdivision").value for c in made] == ["Apply"], "a new one applies it"
+
+
+def test_a_new_import_takes_nothing_until_a_collection_is_picked(view, imported):
+    """A new Blender Import imported the whole scene the moment it was added, and hid the
+    camera and the light with it. A new one starts on None: nothing imported, nothing
+    hidden. A saved import keeps the whole scene it was made with."""
+    node, obj, _material, mod = imported
+    entry = next(e for e in chunk_graph.menu_entries() if e.module.module_name == "blender_import")
+    view.create_chunk(entry, 0.0, 0.0)
+    made = next(c for c in view.scene.get_chunks()
+                if c is not node and c.get_config().module == "blender_import")
+
+    assert made.get_param("collection").value != mod.WHOLE_SCENE, "the whole scene, at once"
+    assert made.get_param("collection").value == mod.NOTHING
+    assert mod._objects(made) == [] and mod.host_sources(made) == []
+    made.get_param("primpath_location").value = "/new_import"
+    mod.execute(made)
+    assert "def " not in made.get_edit_context().ExportToString()
+    assert mod.menu_items(made, "collection")[:2] == [mod.NOTHING, mod.WHOLE_SCENE]
+
+    assert node.get_param("collection").value == mod.WHOLE_SCENE, "a saved import's value"
+    assert obj.name in [o.name for o in mod._objects(node)]
 
 
 def test_only_what_the_import_reads_changes_its_fingerprint(imported):
