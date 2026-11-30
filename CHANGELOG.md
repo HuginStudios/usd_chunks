@@ -11,6 +11,10 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- Pose Articulation and the RBD Solver read an articulation with a closed loop whose closing
+  joint has `physics:excludeFromArticulation` set (a four-bar linkage, a closed chain) as the
+  open chain it closes. Before, the closing joint gave a link a second parent, and with no
+  root left the mechanism was skipped.
 - A text field in the Params tab, such as a ChunkGroup's Description, can be made taller:
   drag the bar under it. It stayed at the few lines its param asked for, so a long
   description was read through a slot.
