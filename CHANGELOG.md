@@ -11,6 +11,10 @@ This file starts with the first release; development before that is in the commi
 
 ### Added
 
+- Blender: Frame Stage, in the 3D view's View menu and the USDChunks Stage panel, fits the
+  view to the USD stage the add-on draws: the picked prims (Ctrl+Click), or all of it when
+  none are picked. Home and Frame Selected see only Blender's own objects, so a stage could
+  not be framed.
 - MaterialX Shader has File Colour Space on a node that reads a texture file (image,
   tiledimage): the colour space the file is read in, `srgb_texture` for a colour map or
   `raw` for a normal or roughness map, written as the file input's colorSpace.
