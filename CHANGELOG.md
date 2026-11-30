@@ -20,6 +20,11 @@ This file starts with the first release; development before that is in the commi
   a handle is dragged" in `docs/fast-chunks.md`.
 
 ### Fixed
+- Duplicate Prim's copies are in the scene when the destination is under a new folder
+  (`/World/cones/left`): the folder was left undefined, so the copies were too, and no
+  renderer, physics engine or child list saw them. Copies of a typeless prim (the folder a Mesh
+  chunk makes above its shape) are now placed one offset apart; their offsets were ignored, so
+  every copy stood on the source.
 - A script can wire one MaterialX node's output into another's input with an expression
   naming the output: `base_color=f"@{cc.name}.out@"` puts a Color Correct between a
   texture and a Standard Surface. It warned "Expression ref not found", since outputs are

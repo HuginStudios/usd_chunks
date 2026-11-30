@@ -92,6 +92,10 @@ def _duplicate(stage: Usd.Stage, owner, source: Usd.Prim, dest_path: str) -> Non
                        "instancing it saves nothing. A PointInstancer (Scatter Points) suits leaf "
                        "prims.", source.GetPath())
     writer = sdf_authoring.Writer(stage)
+    # Copies under a folder nothing defines would be written under an `over` of it (the Sdf
+    # writer makes missing parents overs, where Stage.DefinePrim would define them): they
+    # exist but are not defined, so no renderer, solver or GetChildren sees them.
+    _define_missing_ancestors(stage, writer, Sdf.Path(dest_path).GetParentPath())
     if copies == 1:
         if as_instances:
             with Sdf.ChangeBlock():
@@ -102,7 +106,8 @@ def _duplicate(stage: Usd.Stage, owner, source: Usd.Prim, dest_path: str) -> Non
     local = UsdGeom.Xformable(source).GetLocalTransformation() if source.IsA(UsdGeom.Xformable) else Gf.Matrix4d(1)
     step, width = _step_matrix(owner), max(2, len(str(copies - 1)))
     with Sdf.ChangeBlock():
-        if not stage.GetPrimAtPath(dest_path):
+        dest = stage.GetPrimAtPath(dest_path)
+        if not (dest and dest.IsDefined()):
             writer.define(dest_path, "Xform")
         placed = Gf.Matrix4d(local)
         for i in range(copies):
@@ -111,8 +116,22 @@ def _duplicate(stage: Usd.Stage, owner, source: Usd.Prim, dest_path: str) -> Non
                 _instance_spec(writer, source, path)
             else:
                 _copy_spec(writer, source, path)
-            _set_matrix(writer.layer.GetPrimAtPath(writer.spec_path(path)), placed)
+            spec = writer.layer.GetPrimAtPath(writer.spec_path(path))
+            if not source.GetTypeName():
+                # A typeless prim's xformOps are ignored: a copy of a bare folder (the one a
+                # Mesh chunk makes above its shape) would stand on the source, every copy alike.
+                spec.typeName = "Xform"
+            _set_matrix(spec, placed)
             placed = placed * step
+
+
+def _define_missing_ancestors(stage: Usd.Stage, writer: sdf_authoring.Writer, path: Sdf.Path) -> None:
+    """A typeless `def` in this layer for each prim on path, root down, that nothing defines yet:
+    what Stage.DefinePrim gives the ancestors of a prim it defines."""
+    for prefix in path.GetPrefixes():
+        prim = stage.GetPrimAtPath(prefix)
+        if not (prim and prim.IsDefined()):
+            writer.define(prefix)
 
 
 def _instance_spec(writer: sdf_authoring.Writer, source: Usd.Prim, dest_path: str) -> None:

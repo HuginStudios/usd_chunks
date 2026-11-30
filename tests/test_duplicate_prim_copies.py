@@ -85,3 +85,32 @@ def test_an_empty_destination_still_gets_a_suggestion() -> None:
         twin = scene.create.duplicate_prim(step, source_prim="/World/step")
         scene.set_output(twin)
         assert twin.get_param("dest_path").value == "/World/step_copy"
+
+
+def test_copies_under_a_folder_nothing_defines_are_defined() -> None:
+    """A destination under a new folder (/World/rows/left): the copies were written under an
+    `over` of /World/rows, so they existed but were not defined -- no renderer, physics or
+    GetChildren saw them, and a cone course came out empty."""
+    with Scene() as scene:
+        step = scene.create.cube(prim_path="/World/step")
+        scene.set_output(scene.create.duplicate_prim(step, source_prim="/World/step", dest_path="/World/rows/left",
+                                                     copies=3, copy_translate=(1.0, 0.0, 0.0)))
+        stage = scene.get_stage()
+        assert stage.GetPrimAtPath("/World/rows").IsDefined()
+        assert [p.GetName() for p in stage.GetPrimAtPath("/World/rows/left").GetChildren()] == [
+            "step_00", "step_01", "step_02"]
+        assert all(stage.GetPrimAtPath(f"/World/rows/left/step_0{i}").IsDefined() for i in range(3))
+
+
+def test_copies_of_a_typeless_folder_are_placed() -> None:
+    """A typeless source (the folder a Mesh chunk made above its shape): each copy's offset was
+    written as an xformOp on a typeless prim, which USD ignores, so every copy stood on one spot."""
+    with Scene() as scene:
+        cone = scene.create.cube(prim_path="/World/proto/shape")
+        scene.set_output(scene.create.duplicate_prim(cone, source_prim="/World/proto", dest_path="/World/row",
+                                                     copies=3, copy_translate=(1.0, 0.0, 0.0)))
+        stage = scene.get_stage()
+        assert stage.GetPrimAtPath("/World/proto").GetTypeName() == ""  # the case this is about
+        xs = [UsdGeom.Xformable(stage.GetPrimAtPath(f"/World/row/proto_0{i}")).ComputeLocalToWorldTransform(0)
+              .ExtractTranslation()[0] for i in range(3)]
+        assert xs == pytest.approx([0.0, 1.0, 2.0])
