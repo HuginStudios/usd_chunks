@@ -11,6 +11,11 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- Duplicate Prim's copies are in the scene when the destination is under a new folder
+  (`/World/cones/left`): the folder was left undefined, so the copies were too, and no
+  renderer, physics engine or child list saw them. Copies of a typeless prim (the folder a Mesh
+  chunk makes above its shape) are now placed one offset apart; their offsets were ignored, so
+  every copy stood on the source.
 - A text field in the Params tab, such as a ChunkGroup's Description, can be made taller:
   drag the bar under it. It stayed at the few lines its param asked for, so a long
   description was read through a slot.
