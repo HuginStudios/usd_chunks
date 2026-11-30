@@ -52,6 +52,10 @@ logger = logging.getLogger(__name__)
 #: The collection menu's entry for "everything in the scene".
 WHOLE_SCENE = "Scene Collection"
 
+#: The collection menu's entry for "nothing yet", where a new import starts: the whole
+#: scene at once would bring in (and hide) the camera and the lights too.
+NOTHING = "None"
+
 #: The Subdivision menu, onto Blender's USD exporter's export_subdivision. As USD
 #: subdivision is what an import saved before the menu existed was made with; config's
 #: new_values gives every import made from now on Apply.
@@ -97,8 +101,14 @@ def _collection(node):
     return bpy.data.collections.get(name) or False
 
 
+def _picks_nothing(node) -> bool:
+    return node.get_param("collection").value == NOTHING
+
+
 def _objects(node):
     """The objects the export takes, or None when the named collection is gone."""
+    if _picks_nothing(node):
+        return []
     collection = _collection(node)
     if collection is False:
         return None
@@ -240,7 +250,7 @@ def menu_items(node, param_name):
     """The scene's collections, asked for as the menu opens (chunk.Menu.refresh_items)."""
     if param_name != "collection" or bpy is None:
         return None
-    return [WHOLE_SCENE] + sorted(c.name for c in bpy.data.collections)
+    return [NOTHING, WHOLE_SCENE] + sorted(c.name for c in bpy.data.collections)
 
 
 def host_sources(node):
@@ -316,7 +326,7 @@ def execute(node):
         return
     stage = node.get_stage()
     layer = node.get_edit_context()
-    if stage is None or layer is None:
+    if stage is None or layer is None or _picks_nothing(node):
         return
     if _collection(node) is False:
         logger.warning("%s: no collection named %r", node.name, node.get_param("collection").value)
@@ -348,9 +358,10 @@ def main():
     chunk_api = chunk.Chunk("Blender Import")
     chunk_api.add_params([
         chunk.Menu(
-            "collection", "Collection", menu_items=[WHOLE_SCENE], default_value=WHOLE_SCENE,
+            "collection", "Collection", menu_items=[NOTHING, WHOLE_SCENE], default_value=WHOLE_SCENE,
             flags=ChunkFlags.ParamFlags.LABELED,
-            tooltip="What to import: one collection, children included, or the whole scene.",
+            tooltip="What to import: one collection, children included, or the whole scene. "
+            "A new import starts on None: nothing until you pick one.",
         ),
         chunk.LineEdit(
             "primpath_location", "Insert to location", default_value="/blender",
@@ -403,9 +414,10 @@ def config():
         # Always cached, never a checkbox: an unchanged import reads back on reopen
         # rather than running Blender's exporter again.
         cache_always=True,
-        # What Blender shows: a new import applies Subdivision Surface modifiers. Saved
-        # imports keep the cage and scheme they were made with.
-        new_values={"subdivision": "Apply"},  # SUBDIVISION_APPLY: config() runs on its own
+        # A new import starts on None (NOTHING) and applies Subdivision Surface modifiers
+        # (SUBDIVISION_APPLY); saved imports keep what they were made with. Literals:
+        # config() runs on its own.
+        new_values={"collection": "None", "subdivision": "Apply"},
         description="""
         Imports Blender objects into the stage -- one collection or the whole scene --
         the way Houdini's SOP Import brings SOPs into LOPs.
@@ -421,6 +433,7 @@ def config():
         scheme for the renderer to subdivide.
 
         Live by default: editing what the collection holds re-imports it; anything else
-        Blender does is ignored.
+        Blender does is ignored. A new import starts on Collection None and imports
+        nothing until you pick a collection (or Scene Collection for everything).
         """,
     )
