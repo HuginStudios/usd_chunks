@@ -20,6 +20,9 @@ This file starts with the first release; development before that is in the commi
   a handle is dragged" in `docs/fast-chunks.md`.
 
 ### Fixed
+- Blender: a chunk added with Shift+A lands under the mouse and follows it until you click,
+  as Blender's own Add does (Esc leaves it where it landed). The first chunk added to a new
+  network landed away from the mouse.
 - Blender: chunks a script adds to a new network (an agent, the MCP, the Scene API) show as
   nodes. The editor stayed at the top level, where the network's group was one "<no chunk>"
   node and none of the work; it now opens the group, as Shift+A does.
