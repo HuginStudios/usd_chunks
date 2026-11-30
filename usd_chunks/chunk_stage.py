@@ -1786,7 +1786,7 @@ class ChunkStageSync(metaclass=RegistrySingleton):
         if attr_sender.name == "value":
             owner = attr_sender.get_owner()
             if owner is not None and self._records_param_writes(owner):
-                self._sync_list_proxy_to_usd(owner)
+                self._sync_list_proxy_soon(owner)
                 if isinstance(owner, core.ChunkParamBase):
                     chunk = owner.get_chunk()
                     if chunk and id(chunk) in self._chunk_prim_paths:
@@ -2102,6 +2102,29 @@ class ChunkStageSync(metaclass=RegistrySingleton):
         for param in bound:
             if (new_path := paths.get(getattr(param, "_param_attr_path", None))) is not None:
                 param._param_attr_path = new_path
+
+    def _sync_list_proxy_soon(self, proxy_param) -> None:
+        """Write a ListGroup row's array now, or inside a change block once, when it ends.
+
+        Each write is the whole array, so filling N rows field by field wrote N arrays per
+        field: a Wedge's 14 rows, set in a change block, were most of a generator's build.
+        Kept per list and field, the last write asked for runs before the block cooks.
+        """
+        owner = proxy_param.get_owner()
+        group = owner.get_owner() if owner is not None else None
+        list_group = group.get_owner() if group is not None else None
+        if chunk_cook.is_batching() and isinstance(list_group, core.ChunkListGroupBase):
+            name = proxy_param.name
+
+            def write() -> None:
+                # The first row, found when it runs: the row that asked may be gone by then.
+                first = list_group.get_indexed_param(name, 0) if list_group.size else None
+                if first is not None:
+                    self._sync_list_proxy_to_usd(first)
+
+            if chunk_cook.defer_to_batch_end(("list_array", id(list_group), name), write):
+                return
+        self._sync_list_proxy_to_usd(proxy_param)
 
     def _sync_list_proxy_to_usd(self, proxy_param) -> None:
         """Write the full array for a ListGroup template param when any proxy value changes."""
