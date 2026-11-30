@@ -1170,6 +1170,19 @@ def top_level_imports(module_file) -> set:
     return roots
 
 
+def declared_requirements(module) -> list[str]:
+    """Every package a module declares: its requirements, then its optional ones.
+
+    Args:
+        module: The chunk module.
+
+    Returns:
+        The requirement strings.
+    """
+    config = module.config
+    return [*(config.requirements or []), *(getattr(config, "optional_requirements", None) or [])]
+
+
 def undeclared_imports(module: ChunkModule, sibling_modules=()) -> list:
     """Third-party imports a chunk makes without declaring them in config().
 
@@ -1191,7 +1204,7 @@ def undeclared_imports(module: ChunkModule, sibling_modules=()) -> list:
     # and every import it covers would read as undeclared.
     declared = {
         _normalise_package(split_requirement(r)[0])
-        for r in (module.config.requirements or [])
+        for r in declared_requirements(module)
     }
     declared.update(_normalise_package(m) for m in (module.config.required_modules or []))
 
@@ -1268,7 +1281,7 @@ def unconstrained_requirements(module: ChunkModule) -> list:
     Returns:
         The unconstrained requirement strings.
     """
-    return [r for r in (module.config.requirements or []) if not split_requirement(r)[1]]
+    return [r for r in declared_requirements(module) if not split_requirement(r)[1]]
 
 
 #: Back-compat alias: this used to mean "declared without an exact ==version".
@@ -1294,7 +1307,7 @@ def conflicting_requirements(modules) -> dict:
 
     wanted: dict = defaultdict(list)
     for module in modules:
-        for requirement in module.config.requirements or []:
+        for requirement in declared_requirements(module):
             name, specifier = split_requirement(requirement)
             if specifier:
                 wanted[_normalise_package(name)].append((module.module_name, specifier))
@@ -1605,8 +1618,24 @@ class ChunkModule:
         logger.info("loaded module: %s. Load took %s seconds", self.module_name, end - start)
         return res
 
+    def declared_requirements(self) -> list[str]:
+        """Its requirements, then its optional ones (the module-level declared_requirements)."""
+        return declared_requirements(self)
+
+    def optional_requirements_installed(self, installed=None) -> bool:
+        """Whether every optional requirement is installed.
+
+        Args:
+            installed: installed_packages(), when the caller has it already.
+        """
+        optional = {split_requirement(r)[0]
+                    for r in getattr(self.config, "optional_requirements", None) or []}
+        if not optional:
+            return True
+        return optional <= set(self.installed_packages() if installed is None else installed)
+
     def installed_packages(self) -> dict[str, str]:
-        """The installed version of each package config.requirements names.
+        """The installed version of each package the config declares, optional ones included.
 
         A package unpacked into a folder on PYTHONPATH, as the usdview bundles do it, has no
         install record to read a version from; if it is imported, its __version__ stands in.
@@ -1615,7 +1644,7 @@ class ChunkModule:
             {package: installed version}; a package with no version to find is left out.
         """
         packages = {}
-        for requirement in self.config.requirements or []:
+        for requirement in declared_requirements(self):
             name, _ = split_requirement(requirement)
             if name in packages:
                 continue

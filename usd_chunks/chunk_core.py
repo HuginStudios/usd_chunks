@@ -4467,6 +4467,12 @@ class ChunkConfig(AttributesBase):
     # module is skipped as quietly as a load_for_plugin miss.
     hosts: list[str] = attrs.field(factory=list)
     requirements: list[str] = attrs.field(factory=list)
+    # Packages only some cooks need: URDF Import's DAE and OBJ reader, for a robot that has
+    # DAE or OBJ meshes. Not installed when the module loads, as `requirements` are; a cook
+    # that needs them asks with chunk.require_packages, under the same rules (the host's
+    # question, USD_CHUNK_AUTO_INSTALL). They count as declared, for `usdchunks deps` and a
+    # recipe's manifest, like `requirements`.
+    optional_requirements: list[str] = attrs.field(factory=list)
     required_modules: list[str] = attrs.field(factory=list)
     module: str = attrs.field(default="")
     interactive: bool = attrs.field(default=False)

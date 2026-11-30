@@ -19,11 +19,12 @@ directly, and a disagreement is a real bug rather than an opinion.
       <dynamics damping/>        ->      drive:angular:physics:damping
 
 Requires: pxr (OpenUSD), usd_chunks, numpy (bulk STL parsing); trimesh and pycollada for
-DAE, OBJ and glTF meshes.
+DAE, OBJ and glTF meshes, asked for only when a robot has one (optional_requirements).
 """
 
 from __future__ import annotations
 
+import importlib
 import logging
 import math
 import os
@@ -318,6 +319,32 @@ def read_stl(path):
 #: Mesh formats USD cannot open that trimesh reads: converted like STL. Robots ship visual
 #: meshes as DAE (UR, Franka) or OBJ as often as STL.
 _CONVERTED_MESHES = (".dae", ".obj", ".glb", ".gltf", ".ply", ".off")
+
+#: What reading one of those takes: config()'s optional_requirements, spelled out there too
+#: since config() runs on its own. Asked for only when a robot has such a mesh, so a robot
+#: of STLs installs neither.
+_MESH_PACKAGES = ("trimesh>=4", "pycollada>=0.8")
+
+
+def needs_trimesh(robot) -> bool:
+    """Whether any of the robot's meshes is one trimesh reads (not an STL)."""
+    return any(os.path.splitext(mesh.get("filename", ""))[1].lower() in _CONVERTED_MESHES
+               for link in robot["links"].values() for mesh in link.iter("mesh"))
+
+
+def _ensure_trimesh(node) -> None:
+    """Import trimesh for this cook, asking to install it (and pycollada) first if missing.
+
+    Declined, or installing in the background, the meshes it would read are left as
+    placeholders and say so; Blender cooks the chunk again once the install is done.
+    """
+    global trimesh
+    if trimesh is not None or not chunk.require_packages(node, _MESH_PACKAGES):
+        return
+    try:
+        trimesh = importlib.import_module("trimesh")
+    except ImportError:
+        logger.warning("trimesh is installed but does not import; DAE and OBJ meshes are skipped")
 
 
 def read_mesh(path):
@@ -689,6 +716,9 @@ def execute(node):
         except ET.ParseError as exc:
             logger.warning("%s is not readable URDF: %s", file_path, exc)
             return
+        if want_visual or want_collision:
+            if needs_trimesh(robot):
+                _ensure_trimesh(node)
 
         root = UsdGeom.Xform.Define(stage, Sdf.Path(root_path))
         looks_path = root.GetPath().AppendChild("Looks")
@@ -890,7 +920,9 @@ def config():
     return chunk.DefaultConfig(
         category=chunk.StandardCategory.RIGS,
         icon="bone",
-        requirements=["numpy>=2,<3", "trimesh>=4", "pycollada>=0.8"],
+        requirements=["numpy>=2,<3"],
+        # Only for DAE, OBJ and glTF meshes (_MESH_PACKAGES), asked for when a robot has one.
+        optional_requirements=["trimesh>=4", "pycollada>=0.8"],
         cache_cook=True,
         description="""
         Imports a URDF robot as UsdPhysics links, joints and colliders, ready to simulate.

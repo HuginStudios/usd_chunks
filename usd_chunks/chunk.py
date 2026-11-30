@@ -51,6 +51,7 @@ from __future__ import annotations
 import itertools
 import logging
 import re
+import threading
 
 from attr import Attribute as Attribute
 from attrs import field, validators
@@ -85,7 +86,8 @@ from usd_chunks.chunk_core import (
     preview_cook as preview_cook,
 )
 
-from usd_chunks.chunk_registry import ChunkRegistry, ChunkLayerManager
+from usd_chunks.chunk_registry import ChunkDependencyManager, ChunkRegistry, ChunkLayerManager
+from usd_chunks.chunk_registry import installed_version, split_requirement
 from usd_chunks import asset_paths, chunk_cook, chunk_utils
 from usd_chunks.chunk_attributes import AttributeMetadata, CopyMode, SendMode
 
@@ -1113,6 +1115,35 @@ def get_scene() -> SceneSender | None:
     """
     if reg := get_chunk_registry():
         return reg.scene
+
+
+def require_packages(node, packages: Sequence[str]) -> bool:
+    """Make sure the packages a cook needs now are installed; whether they all are.
+
+    For a module's `optional_requirements`: packages only some cooks need, which are not
+    installed when the chunk loads. Asked for here as `requirements` are when a chunk
+    loads -- the host's question, or USD_CHUNK_AUTO_INSTALL -- naming the node's module. A
+    host that installs in the background (Blender) answers False now and cooks the
+    chunk again once they are in. A "no" stands until restart.
+
+    Only asked from the main thread: a cook on a worker thread would open the host's
+    dialog off it. There it only says whether they are installed.
+
+    Args:
+        node: The chunk whose cook needs them.
+        packages: Requirement strings, as in config(), e.g. "trimesh>=4".
+
+    Returns:
+        True when every package is installed; then import it in the cook.
+    """
+    packages = list(packages)
+    if threading.current_thread() is not threading.main_thread():
+        return all(installed_version(split_requirement(p)[0]) is not None for p in packages)
+    module = node.get_chunk_module() if node is not None else None
+    deps = ChunkDependencyManager()
+    if not deps.initialized:
+        deps.initialize()
+    return not deps.install_packages(packages, module.module_name if module is not None else "")
 
 
 def get_layer_manager() -> ChunkLayerManager | None:
