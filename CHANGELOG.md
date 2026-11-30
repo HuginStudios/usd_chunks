@@ -11,6 +11,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Added
 
+- Blender: the add-on preference Node Dropped on a Wire. Merge (the default, as before) joins
+  the node beside the wire's chunk through a Merge; Insert puts it in the wire, A -> node -> B,
+  as Blender's own nodes do, for a node that works on what comes down the wire.
 - `optional_requirements` in a chunk's `config()`: packages only some cooks need. They are
   not installed when the chunk loads; the cook that needs them calls
   `chunk.require_packages(node, [...])`, which asks (or installs) as a missing requirement

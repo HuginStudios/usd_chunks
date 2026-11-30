@@ -1372,6 +1372,11 @@ def _addon_prefs():
     return entry.preferences if entry is not None else None
 
 
+def _on_drop_on_wire_changed(prefs, _context=None) -> None:
+    """Hand the Node Dropped on a Wire preference to the node editor, which reads it."""
+    bg.drop_on_wire = prefs.drop_on_wire
+
+
 def _register_chunk_folders() -> list[str]:
     """Put the Chunk Folders preference on USD_CHUNK_DIRS, and their chunks in the Add menu.
 
@@ -1535,8 +1540,22 @@ class USDCHUNKS_AP_preferences(bpy.types.AddonPreferences):
         update=_on_folders_changed,
     )
 
+    drop_on_wire: bpy.props.EnumProperty(
+        name="Node Dropped on a Wire",
+        description="What a node dropped on a wire between two chunks does",
+        items=[
+            ("MERGE", "Merge", "Join it beside the wire's chunk through a Merge: A and the "
+             "node -> Merge -> B. For a node that adds something of its own"),
+            ("INSERT", "Insert", "Put it in the wire: A -> node -> B, as Blender's own nodes "
+             "do. For a node that works on what comes down the wire"),
+        ],
+        default="MERGE",
+        update=_on_drop_on_wire_changed,
+    )
+
     def draw(self, _context):
         layout = self.layout
+        layout.prop(self, "drop_on_wire")
         row = layout.row(align=True)
         row.prop(self, "chunk_folders")
         row.operator(USDCHUNKS_OT_add_chunk_folder.bl_idname, text="", icon="NEWFOLDER")
@@ -1741,6 +1760,8 @@ def register() -> None:
         bpy.app.handlers.undo_post.append(_on_undo)
     if _on_undo not in bpy.app.handlers.redo_post:
         bpy.app.handlers.redo_post.append(_on_undo)
+    if (prefs := _addon_prefs()) is not None:
+        _on_drop_on_wire_changed(prefs)
     # Before any network opens: the registry scans USD_CHUNK_DIRS when it starts.
     try:
         _register_chunk_folders()
