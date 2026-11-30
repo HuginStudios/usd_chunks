@@ -209,6 +209,34 @@ def test_params_nested_in_a_vector_are_reached(view):
     assert {"tx", "ty", "tz"} <= set(names)
 
 
+def test_a_vector_is_number_fields_not_a_colour(view):
+    """A Vector of Sliders has the type VECTOR|INT|FLOAT|1, which holds every bit of
+    COLOR_PICKER (VECTOR|1), so a subset test made it a colour: Duplicate Prim's Translate
+    and Transform's Aim Point drew as swatches, clamped to 0-1, and a two- or four-long
+    vector (UV Texture's st, Fallback) had no field at all."""
+    node = _node(view, "Move")
+    prop = type(node).bl_rna.properties["aim_point"]
+    assert (prop.type, prop.subtype, prop.array_length) == ("FLOAT", "XYZ", 3)
+    node.aim_point = (2.0, -3.0, 150.0)
+    aim = view.chunks[node.chunk_path].get_param("aim_point")
+    assert aim.value == pytest.approx((2.0, -3.0, 150.0))
+    aim.value = (4.0, 5.0, -6.0)
+    chunk_blender.sync_to_node(node, view.chunks[node.chunk_path])
+    assert tuple(node.aim_point) == pytest.approx((4.0, 5.0, -6.0))
+
+    four = chunk_blender.property_for(chunk.Vector(
+        "fallback", "Fallback", param=chunk.Slider(min_value=0.0, max_value=1.0), length=4,
+        suffixes="rgba", default_value=(0.0, 0.0, 0.0, 1.0)))
+    assert four.function is bpy.props.FloatVectorProperty
+    assert (four.keywords["size"], four.keywords["subtype"]) == (4, "NONE")
+    assert (four.keywords["min"], four.keywords["max"]) == (0.0, 1.0)
+    whole = chunk_blender.property_for(chunk.Vector(
+        "cells", "Cells", param=chunk.Slider(is_int=True), length=2, default_value=(1, 1)))
+    assert whole.function is bpy.props.IntVectorProperty and whole.keywords["size"] == 2
+    colour = chunk_blender.property_for(chunk.ColorPicker("tint", "Tint"))
+    assert colour.keywords["subtype"] == "COLOR", "a real colour stays a swatch"
+
+
 # ---------------------------------------------------------------------------
 # the contract verbs
 # ---------------------------------------------------------------------------

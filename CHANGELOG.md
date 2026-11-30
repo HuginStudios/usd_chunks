@@ -20,6 +20,9 @@ This file starts with the first release; development before that is in the commi
   a handle is dragged" in `docs/fast-chunks.md`.
 
 ### Fixed
+- Blender: a Vector param (Duplicate Prim's Translate, Rotate, Scale and Pivot, Transform's
+  Aim Point, UV Texture's st) shows as number fields, X/Y/Z for an XYZ vector. It showed
+  as a colour swatch, clamped to 0-1, and a two- or four-long vector had no field at all.
 - Blender: a new Blender Import imports nothing until you pick a collection. It started on
   Scene Collection, so adding it imported the whole scene at once and hid the camera and
   the lights in Blender with it. Saved imports keep the collection they had.
