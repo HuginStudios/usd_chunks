@@ -25,6 +25,10 @@ This file starts with the first release; development before that is in the commi
 - A list param's rows set from a script (`rows=[{"min": (0, 1, 0)}]`) give a vector its values; they
   were silently left at their defaults.
 
+- Render: render products named for a frame (`frame.####.exr`, `frame.{frame}.exr`) get one
+  file a frame. FrameRecorder writes a product to its name as it stands, so a frame range
+  wrote every frame over one file called `frame.####.exr` -- while Render's Output listed
+  `frame.0001.exr`, `frame.0002.exr`, ... as written.
 - Setting a vector param (a script's `.value = (x, y, z)`, a translate handle's drag) cooks
   what it drives once, not once per component plus once more.
 - Editing a MaterialX Shader's vector input (a float3 such as a multiply's `in2`) in a
@@ -74,6 +78,9 @@ This file starts with the first release; development before that is in the commi
   land on, or spun off it.
 ### Added
 
+- Render: **Show Dome Light** shows a dome light's sky behind the scene, as usdrecord's
+  `--enableDomeLightVisibility`. Off by default: the dome lights the scene and the background
+  stays black, as before.
 - Particle Solver: soil. Sand's **Stand Height** (m) is what holds it together, as the tallest
   wall it stands unsupported: 0 is dry sand, as before; about a metre is damp soil, whose cut
   walls stand and whose scoop comes up as a lump and breaks into clods. And a **Render As**
