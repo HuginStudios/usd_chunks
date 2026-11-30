@@ -576,11 +576,12 @@ def missing_chunk_types(stage) -> dict:
 
 
 class USDCHUNKS_OT_param_button(bpy.types.Operator):
-    """Click a chunk's Button param.
+    """Run this action of the chunk"""
 
-    An operator rather than a callback because Blender dispatches a click by operator name;
-    there is nowhere in `layout.operator` to hang a bound method.
-    """
+    # Clicks a chunk's Button param. An operator rather than a callback because Blender
+    # dispatches a click by operator name; there is nowhere in `layout.operator` to hang a
+    # bound method. The docstring above is the fallback tooltip, so it is written for the
+    # user: `description` normally replaces it with the button's own.
 
     bl_idname = "usd_chunks.param_button"
     bl_label = "Chunk Action"
@@ -589,11 +590,24 @@ class USDCHUNKS_OT_param_button(bpy.types.Operator):
     node_path: bpy.props.StringProperty()
     param_name: bpy.props.StringProperty()
 
-    def execute(self, context):
+    @staticmethod
+    def _param(context, node_path: str, param_name: str):
         tree = getattr(context.space_data, "edit_tree", None)
-        node = tree.nodes.get(self.node_path) if tree else None
+        node = tree.nodes.get(node_path) if tree else None
         chunk = node.get_chunk() if node else None
-        param = chunk_blender.resolve_key(chunk, self.param_name) if chunk else None
+        param = chunk_blender.resolve_key(chunk, param_name) if chunk else None
+        return chunk, param
+
+    @classmethod
+    def description(cls, context, properties):
+        # The hover tooltip: the button's own, else which button of which chunk this is.
+        chunk, param = cls._param(context, properties.node_path, properties.param_name)
+        if param is None:
+            return cls.__doc__
+        return param.tooltip or f"{param.label or param.name} ({chunk.get_label()})"
+
+    def execute(self, context):
+        _chunk, param = self._param(context, self.node_path, self.param_name)
         if param is None:
             self.report({"WARNING"}, f"no such param: {self.param_name}")
             return {"CANCELLED"}
