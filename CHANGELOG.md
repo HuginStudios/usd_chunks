@@ -22,6 +22,11 @@ This file starts with the first release; development before that is in the commi
 ### Fixed
 - Blender: hovering a chunk's button shows what it does -- the button's own tooltip, or
   which button of which chunk it is. It showed a note about how Blender dispatches clicks.
+- Blender: a network opened (or started with New) from a script -- an agent, the MCP, a
+  startup script -- survives undo. The first Ctrl+Z after an edit, or changing a value in
+  Adjust Last Operation (which undoes and redoes), went back to before the open and the
+  whole network was gone: Blender pushes no undo step for a scripted operator call, so
+  Open and New Chunk Network now push their own.
 - Duplicate Prim's copies are in the scene when the destination is under a new folder
   (`/World/cones/left`): the folder was left undefined, so the copies were too, and no
   renderer, physics engine or child list saw them. Copies of a typeless prim (the folder a Mesh

@@ -1752,6 +1752,22 @@ def addon_on():
     addon.unregister()
 
 
+def test_a_scripted_open_or_new_is_an_undo_step(tmp_path, addon_on, monkeypatch):
+    """Open and New Chunk Network called from a script (an agent, the MCP, a startup script)
+    push an undo step themselves: Blender pushes none for a scripted bpy.ops call. Without
+    one the first Ctrl+Z after an edit -- or changing a value in Adjust Last Operation,
+    which undoes and redoes -- went back to before the open: the tree lost its network
+    path and the add-on rebuilt it empty, every chunk gone."""
+    pushed = []
+    monkeypatch.setattr(addon, "_push_undo_step", pushed.append, raising=False)
+    path = tmp_path / "net.usda"
+    Usd.Stage.CreateNew(str(path)).Save()
+    assert bpy.ops.usd_chunks.open_network(filepath=str(path)) == {"FINISHED"}
+    assert pushed == ["Open Chunk Network"]
+    assert bpy.ops.usd_chunks.new_network() == {"FINISHED"}
+    assert pushed == ["Open Chunk Network", "New Chunk Network"]
+
+
 def test_a_new_network_saves_to_a_file_it_never_had(tmp_path, addon_on):
     """Save on a network started with New called Save() on an anonymous layer."""
     tree = bpy.data.node_groups.new("fresh", bg.TREE_ID)
