@@ -45,7 +45,15 @@ This file starts with the first release; development before that is in the commi
   they are drawn. Each hull carried the instancer's own transform, so under a moved or
   rotated instancer (the Open Chess Set's pawns) the instances fell through what they should
   land on, or spun off it.
+- URDF Import reads robots whose names keep xacro arguments, as many ROS 2 descriptions do
+  (`${namespace}base_footprint` in the TurtleBot3's). The import failed: USD cannot name a prim
+  with `$` or braces.
 ### Added
+
+- URDF Import brings in robots with DAE, OBJ, glTF and PLY meshes (a UR5, a Franka Panda),
+  converted as STL is, with the file's own colour. They came in as joints with no geometry.
+  `package://` mesh paths are found from a `.urdf` in its package's `urdf/` folder, as ROS
+  finds them. Needs `trimesh` and `pycollada`; a robot of STL meshes needs neither.
 
 - Auto quick save in usdview, off until you tick **Chunks > Auto Quick Save**. Then an edited
   network is copied every 2 minutes into your own user folder (never beside the shot), one
@@ -112,6 +120,12 @@ This file starts with the first release; development before that is in the commi
   out and back up, like a hook or a loop. Curl is 0 by default, so tendrils hang as before.
 
 ### Changed
+
+- **Breaking:** URDF Import gives every moving joint a motor (UsdPhysics.DriveAPI), so a robot
+  opens in Isaac Sim and Isaac Lab ready to drive: a position drive holding the rest pose on a
+  joint with limits, a velocity drive on a wheel. In the RBD Solver an imported robot now holds
+  its pose instead of hanging limp. Turn off Joint Drives > Drives for the old passive joints;
+  Stiffness, Damping and Wheel Damping set the motors.
 
 - **Breaking:** URDF Import reads `<limit effort velocity>`: effort becomes the joint drive's
   `maxForce` (N m, or N on a prismatic joint, in the stage's units) and velocity PhysX's
