@@ -20,6 +20,11 @@ This file starts with the first release; development before that is in the commi
   a handle is dragged" in `docs/fast-chunks.md`.
 
 ### Fixed
+- Blender: a network opened (or started with New) from a script -- an agent, the MCP, a
+  startup script -- survives undo. The first Ctrl+Z after an edit, or changing a value in
+  Adjust Last Operation (which undoes and redoes), went back to before the open and the
+  whole network was gone: Blender pushes no undo step for a scripted operator call, so
+  Open and New Chunk Network now push their own.
 - A script can wire one MaterialX node's output into another's input with an expression
   naming the output: `base_color=f"@{cc.name}.out@"` puts a Color Correct between a
   texture and a Standard Surface. It warned "Expression ref not found", since outputs are
