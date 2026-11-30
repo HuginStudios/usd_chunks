@@ -15,6 +15,23 @@ This file starts with the first release; development before that is in the commi
   joint has `physics:excludeFromArticulation` set (a four-bar linkage, a closed chain) as the
   open chain it closes. Before, the closing joint gave a link a second parent, and with no
   root left the mechanism was skipped.
+- A text field in the Params tab, such as a ChunkGroup's Description, can be made taller:
+  drag the bar under it. It stayed at the few lines its param asked for, so a long
+  description was read through a slot.
+- usdview's free camera follows a change to the stage's up axis, such as one a Stage Settings
+  chunk makes. It kept tumbling around the axis it read when the file opened, so a scene
+  turned Z-up still orbited around Y until it was opened again. The camera keeps its place
+  and stands upright on the new axis.
+- A chunk that stops writing a prim (a Move Points whose group came out empty, a chunk turned
+  to do nothing) no longer cooks every chunk below it again. The parent overs that went with
+  the prim (`over World`) counted as a change to `/World`, above everything; in a 109-chunk
+  modelling network one such edit cooked 66 chunks in 1.2 s, now the 20 that read it in 0.35 s.
+- `usdchunks run net.usda Chunk.active=false` leaves that chunk out of the run, as `D` does in the
+  graph (a disabled chunk is saved as `active = false`). It printed `Param not found` and cooked
+  the chunk anyway. `Chunk.active=true` brings back a chunk saved disabled.
+- A param takes a numpy number (`np.float64`, `np.int64`, `np.bool_`) as the plain number it
+  holds. A value worked out in a script with numpy raised `ValueError: Value of 4.43 is not
+  supported ... numpy.float64`, so every one had to be cast to `float` first.
 - A prim-path param holding text that isn't a prim path no longer freezes usdview. Wiring
   Edge Field's Primvar output ("edges") into Scatter Points' Painted Points hung the cook,
   and so did any plain word in a path param that a chunk looks prims up by (Camera's Aim
