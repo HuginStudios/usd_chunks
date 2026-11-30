@@ -210,6 +210,34 @@ def test_params_nested_in_a_vector_are_reached(view):
     assert {"tx", "ty", "tz"} <= set(names)
 
 
+def test_a_vector_is_number_fields_not_a_colour(view):
+    """A Vector of Sliders has the type VECTOR|INT|FLOAT|1, which holds every bit of
+    COLOR_PICKER (VECTOR|1), so a subset test made it a colour: Duplicate Prim's Translate
+    and Transform's Aim Point drew as swatches, clamped to 0-1, and a two- or four-long
+    vector (UV Texture's st, Fallback) had no field at all."""
+    node = _node(view, "Move")
+    prop = type(node).bl_rna.properties["aim_point"]
+    assert (prop.type, prop.subtype, prop.array_length) == ("FLOAT", "XYZ", 3)
+    node.aim_point = (2.0, -3.0, 150.0)
+    aim = view.chunks[node.chunk_path].get_param("aim_point")
+    assert aim.value == pytest.approx((2.0, -3.0, 150.0))
+    aim.value = (4.0, 5.0, -6.0)
+    chunk_blender.sync_to_node(node, view.chunks[node.chunk_path])
+    assert tuple(node.aim_point) == pytest.approx((4.0, 5.0, -6.0))
+
+    four = chunk_blender.property_for(chunk.Vector(
+        "fallback", "Fallback", param=chunk.Slider(min_value=0.0, max_value=1.0), length=4,
+        suffixes="rgba", default_value=(0.0, 0.0, 0.0, 1.0)))
+    assert four.function is bpy.props.FloatVectorProperty
+    assert (four.keywords["size"], four.keywords["subtype"]) == (4, "NONE")
+    assert (four.keywords["min"], four.keywords["max"]) == (0.0, 1.0)
+    whole = chunk_blender.property_for(chunk.Vector(
+        "cells", "Cells", param=chunk.Slider(is_int=True), length=2, default_value=(1, 1)))
+    assert whole.function is bpy.props.IntVectorProperty and whole.keywords["size"] == 2
+    colour = chunk_blender.property_for(chunk.ColorPicker("tint", "Tint"))
+    assert colour.keywords["subtype"] == "COLOR", "a real colour stays a swatch"
+
+
 # ---------------------------------------------------------------------------
 # the contract verbs
 # ---------------------------------------------------------------------------
@@ -975,6 +1003,53 @@ class _Layout:
     def operator(self, idname, **_kw):
         self.calls.append(("operator", idname))
         return type("Op", (), {})()
+
+    def separator(self, **_kw):
+        self.calls.append(("separator",))
+
+    def panel(self, idname, default_closed=False):
+        """(header, body), body None while folded, as UILayout.panel returns."""
+        self.calls.append(("panel", idname))
+        return self, None if default_closed else self
+
+
+def test_the_sidebar_lists_params_in_the_chunks_order_with_its_groups(view):
+    """Blender's sidebar (Node > Properties) draws the node body, then each input socket.
+    The body has the buttons and the sockets the fields, so every button came first and
+    the fields after, away from the ones they use, and a chunk's groups had no header.
+    draw_buttons_ext, which the sidebar draws instead, lists them as the chunk does."""
+    node = _node(view, "Move")
+    view.chunks[node.chunk_path].get_param("pivot_grp").unset_state(ChunkFlags.State.COLLAPSED)
+    region = type("Region", (), {"type": "UI"})()
+    sidebar = type("Context", (), {"region": region})()
+
+    layout = _Layout()
+    node.draw_buttons_ext(sidebar, layout)
+    calls = layout.calls
+    fields = [c[1] for c in calls if c[0] == "prop"]
+    assert fields[:4] == ["primpath_location", "tx", "ty", "tz"], fields
+    assert "rx" not in fields, "a folded group's fields stay folded"
+    assert ("panel", "USDCHUNKS_translate_grp") in calls
+    assert calls[calls.index(("panel", "USDCHUNKS_translate_grp")) + 1] == ("label", "Translate")
+    button = calls.index(("operator", "usd_chunks.param_button"))
+    assert calls.index(("panel", "USDCHUNKS_pivot_grp")) < button
+    assert button > max(i for i, c in enumerate(calls) if c[0] == "prop" and c[1] == "tz")
+
+    socket = _Layout()
+    node.inputs["tx"].draw(sidebar, socket, node, "X")
+    assert socket.calls == [], "drawn once, by the body, not again on its socket"
+
+    # A wired param has no field: the wire holds its value, as on the node.
+    ref = _node(view, "Ref")
+    out = next(s for s in ref.outputs if s.port_type == chunk_graph.PORT_STRING)
+    view.tree.links.new(out, node.inputs["primpath_location"])
+    view.tree.update()
+    node = _node(view, "Move")
+    assert node.inputs["primpath_location"].is_linked
+    layout = _Layout()
+    node.draw_buttons_ext(sidebar, layout)
+    fields = [c[1] for c in layout.calls if c[0] == "prop"]
+    assert "primpath_location" not in fields and "tx" in fields, fields
 
 
 def test_a_label_param_is_drawn_as_its_text_not_a_field(view):
@@ -2091,6 +2166,28 @@ def test_a_new_import_applies_the_subdivision_modifier(view, imported):
     made = [c for c in view.scene.get_chunks()
             if c is not node and c.get_config().module == "blender_import"]
     assert [c.get_param("subdivision").value for c in made] == ["Apply"], "a new one applies it"
+
+
+def test_a_new_import_takes_nothing_until_a_collection_is_picked(view, imported):
+    """A new Blender Import imported the whole scene the moment it was added, and hid the
+    camera and the light with it. A new one starts on None: nothing imported, nothing
+    hidden. A saved import keeps the whole scene it was made with."""
+    node, obj, _material, mod = imported
+    entry = next(e for e in chunk_graph.menu_entries() if e.module.module_name == "blender_import")
+    view.create_chunk(entry, 0.0, 0.0)
+    made = next(c for c in view.scene.get_chunks()
+                if c is not node and c.get_config().module == "blender_import")
+
+    assert made.get_param("collection").value != mod.WHOLE_SCENE, "the whole scene, at once"
+    assert made.get_param("collection").value == mod.NOTHING
+    assert mod._objects(made) == [] and mod.host_sources(made) == []
+    made.get_param("primpath_location").value = "/new_import"
+    mod.execute(made)
+    assert "def " not in made.get_edit_context().ExportToString()
+    assert mod.menu_items(made, "collection")[:2] == [mod.NOTHING, mod.WHOLE_SCENE]
+
+    assert node.get_param("collection").value == mod.WHOLE_SCENE, "a saved import's value"
+    assert obj.name in [o.name for o in mod._objects(node)]
 
 
 def test_only_what_the_import_reads_changes_its_fingerprint(imported):

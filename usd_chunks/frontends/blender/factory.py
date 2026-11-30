@@ -74,6 +74,12 @@ def _as_param_value(param, value):
     """
     if isinstance(value, str) and value.startswith("//") and PT.FILE in param.get_type():
         return bpy.path.abspath(value)
+    if PT.VECTOR in param.get_type() and not isinstance(value, (str, tuple)):
+        # A vector or colour field gives a bpy_prop_array; the param holds a tuple.
+        try:
+            return tuple(value)
+        except TypeError:
+            return value
     return value
 
 
@@ -328,6 +334,43 @@ def is_hidden(param) -> bool:
     return False
 
 
+def is_colour(param) -> bool:
+    """Whether `param` is a colour, drawn as a swatch.
+
+    Compared with ==, as chunk_stage and the graph engine do: a Vector of Sliders is
+    VECTOR|INT|FLOAT|1, which holds every bit of COLOR_PICKER (VECTOR|1). Tested as a
+    subset, Duplicate Prim's Translate drew as a red swatch, clamped to 0-1.
+    """
+    return param.get_type() == PT.COLOR_PICKER
+
+
+def is_vector(param) -> bool:
+    """Whether `param` is a Vector of numbers, drawn as a column of fields."""
+    return PT.VECTOR in param.get_type() and not is_colour(param)
+
+
+def _vector_property(param, label, tip, upd):
+    """A Vector's components as one array property, or None when they are not numbers.
+
+    Int or float as the component is; the component's min and max bound every field. An
+    XYZ vector gets Blender's X/Y/Z captions.
+    """
+    part = getattr(param, "param", None)
+    size = getattr(param, "length", 0)
+    if part is None or not 1 < size <= 32:  # 32: the longest array Blender holds
+        return None
+    pt = part.get_type()
+    if PT.INT in pt and (PT.FLOAT not in pt or getattr(part, "is_int", False)):
+        make, cast = bpy.props.IntVectorProperty, int
+    elif PT.FLOAT in pt:
+        make, cast = bpy.props.FloatVectorProperty, float
+    else:
+        return None
+    suffixes = "".join(getattr(param, "suffixes", None) or ()).upper()
+    return make(name=label, description=tip, size=size, update=upd,
+                subtype="XYZ" if suffixes == "XYZ" else "NONE", **_range(part, cast))
+
+
 def property_for(param):
     """The Blender RNA property that backs one chunk param, or None if it is not a value.
 
@@ -350,10 +393,15 @@ def property_for(param):
     if PT.BUTTON in t or PT.SEPARATOR in t or t == PT.NONE:
         return None
 
-    if PT.COLOR_PICKER in t:
+    if is_colour(param):
         return bpy.props.FloatVectorProperty(
             name=label, description=tip, subtype="COLOR", size=3,
             min=0.0, max=1.0, default=(0.5, 0.5, 0.5), update=upd)
+
+    # Before the scalar tests: a Vector carries its components' type too (a Vector of
+    # Sliders is VECTOR|INT|FLOAT|1), which made it one bare number field.
+    if PT.VECTOR in t:
+        return _vector_property(param, label, tip, upd)
 
     if PT.STRING_MENU in t:
         return bpy.props.EnumProperty(
@@ -538,7 +586,7 @@ def sync_to_node(node, chunk) -> None:
                 # the module docstring describes only works if this is the layer that
                 # seeds layer 2.
                 node[key] = value
-                if PT.COLOR_PICKER in param.get_type():
+                if is_colour(param):
                     # A swatch, not three bare numbers: what a declared colour draws as.
                     node.id_properties_ui(key).update(subtype="COLOR", min=0.0, max=1.0)
                 elif PT.FILE in param.get_type():
@@ -652,6 +700,10 @@ def draw_param(node, layout, param, text: str | None = None) -> bool:
     # scrolling hundreds of entries (a material library) is no way to find one.
     searchable = len(getattr(param, "menu_items", None) or ()) > SEARCH_FROM
     row = layout.row(align=True) if pinnable or searchable else layout
+    if is_vector(param):
+        # A column, the way Blender draws a vector socket: in a node's narrow row the
+        # three fields squeezed side by side.
+        row = layout.column(align=True)
     drawn = False
     key = prop_key(param)
     if key == param.name and declares(node, key) and getattr(param, "item_images", None) is not None:
@@ -697,8 +749,8 @@ def draw_param(node, layout, param, text: str | None = None) -> bool:
     return drawn
 
 
-def draw_params(node, layout, chunk, skip=()) -> None:
-    """Draw one chunk's params into a node body.
+def draw_params(node, layout, chunk, skip=(), panels: bool = False) -> None:
+    """Draw one chunk's params into a node body, or with `panels`, into the sidebar.
 
     Buttons become operators carrying (node, param) rather than a bound callback: Blender
     dispatches a click to an operator class by name, so there is nowhere to hang a closure.
@@ -706,13 +758,16 @@ def draw_params(node, layout, chunk, skip=()) -> None:
     `skip` names params drawn elsewhere -- in practice, on their own input socket. Blender
     draws outputs, then this, then inputs, and a socket can draw its param inline; a param
     left in both places would appear twice.
+
+    `panels` draws each labelled Group as a folding panel with its label as the header,
+    as Qt's params tab does: the sidebar has the room a node body does not.
     """
     if chunk is None:
         layout.label(text="<no chunk>", icon="ERROR")
         return
 
     sync_lofted(node, chunk)
-    _draw_container(node, layout, chunk, skip)
+    _draw_container(node, layout, chunk, skip, panels=panels)
 
     # Lofted params the chunk gained after this class was registered. Drawn after the
     # declared ones because that is the order they were added in.
@@ -723,13 +778,15 @@ def draw_params(node, layout, chunk, skip=()) -> None:
         layout.prop(node, f'["{key}"]', text=key)
 
 
-def _draw_container(node, layout, container, skip, _depth: int = 0) -> None:
+def _draw_container(node, layout, container, skip, _depth: int = 0, panels: bool = False) -> None:
     """Draw a container's params in author order, recursing into groups.
 
     A ListGroup is the one container with a shape of its own: a header with the row
     count and +/- (Qt's list has the same pair), then one box per row. Everything else
     flattens -- a plain Group is a hidden/shown unit here, not a visual one, since a
     node body cannot nest panels and most of its params draw on their sockets anyway.
+    With `panels` (the sidebar) a labelled Group is a folding panel, folded at first if
+    the chunk starts it collapsed.
     """
     if _depth > 4:
         return
@@ -737,11 +794,18 @@ def _draw_container(node, layout, container, skip, _depth: int = 0) -> None:
         if param.has_state(ChunkFlags.State.HIDDEN):
             continue
         if isinstance(param, core.ChunkListGroupBase):
-            _draw_list(node, layout, param, skip, _depth)
+            _draw_list(node, layout, param, skip, _depth, panels)
             continue
         if not hasattr(param, "get_type"):
             if hasattr(param, "get_my_params"):
-                _draw_container(node, layout, param, skip, _depth + 1)
+                body = layout
+                if panels and param.has_flag(ChunkFlags.GroupFlags.LABELED):
+                    header, body = layout.panel(
+                        f"USDCHUNKS_{param.name}",
+                        default_closed=param.has_state(ChunkFlags.State.COLLAPSED))
+                    header.label(text=param.label or param.name)
+                if body is not None:
+                    _draw_container(node, body, param, skip, _depth + 1, panels)
             continue
         t = param.get_type()
         if PT.SEPARATOR in t:
@@ -757,7 +821,7 @@ def _draw_container(node, layout, container, skip, _depth: int = 0) -> None:
         draw_param(node, layout.row(), param, text=None)
 
 
-def _draw_list(node, layout, list_group, skip, _depth: int) -> None:
+def _draw_list(node, layout, list_group, skip, _depth: int, panels: bool = False) -> None:
     header = layout.row(align=True)
     header.label(text=f"{list_group.label or list_group.name} ({list_group.size})")
     for delta, icon in ((-1, "REMOVE"), (1, "ADD")):
@@ -767,7 +831,7 @@ def _draw_list(node, layout, list_group, skip, _depth: int) -> None:
         op.delta = delta
     for row in list_group.get_my_params():
         box = layout.box()
-        _draw_container(node, box, row, skip, _depth + 1)
+        _draw_container(node, box, row, skip, _depth + 1, panels)
 
 
 class BlenderParamWidget(chunk_widget_api.ChunkParamWidgetBase):

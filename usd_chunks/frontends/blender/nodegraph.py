@@ -396,6 +396,20 @@ def socket_drawn_params(node) -> set:
     return names
 
 
+def wired_params(node) -> set:
+    """Param names whose input socket has a wire, a Vector's components included."""
+    names: set = set()
+    for socket in node.inputs:
+        param = socket_param(socket, node) if socket.is_linked else None
+        if param is None:
+            continue
+        if hasattr(param, "get_type"):
+            names.add(chunk_blender.prop_key(param))
+        else:
+            names.update(chunk_blender.prop_key(p) for p in chunk_blender.iter_drawable(param))
+    return names
+
+
 def sync_socket_visibility(node) -> None:
     """Hide the sockets of hidden params, so the node shrinks to what the chunk shows.
 
@@ -446,6 +460,10 @@ class UsdChunksSocket(bpy.types.NodeSocket):
     port_type: bpy.props.StringProperty(default="exec")
 
     def draw(self, context, layout, node, text):
+        if getattr(getattr(context, "region", None), "type", "") == "UI":
+            # The sidebar, which draws the node's draw_buttons_ext and then every input
+            # socket: that has listed every param already, in the chunk's order.
+            return
         param = socket_param(self, node)
         if socket_draws_value(self, param):
             if hasattr(param, "get_type"):
@@ -512,6 +530,25 @@ class _ChunkNodeMixin:
         self.chunk_path = ""
 
     def draw_buttons(self, context, layout):
+        chunk = self._draw_state(layout)
+        # Params with an input socket are drawn by that socket instead, beside their port.
+        chunk_blender.draw_params(self, layout, chunk, skip=socket_drawn_params(self))
+
+    def draw_buttons_ext(self, context, layout):
+        """The sidebar (Node > Properties): every param in the order the chunk lists them,
+        each labelled Group a folding panel of its own.
+
+        The node body cannot: Blender draws input sockets after it, so there the buttons
+        sit above the fields their sockets draw. Drawn that way in the sidebar too, every
+        button came first and its fields after, away from the buttons that use them.
+        """
+        chunk = self._draw_state(layout)
+        # Not a wired param: its wire holds the value, as the node shows (and Blender's
+        # sidebar skips a linked input too). A field here would fight the wire.
+        chunk_blender.draw_params(self, layout, chunk, skip=wired_params(self), panels=True)
+
+    def _draw_state(self, layout):
+        """Why the chunk is missing, failed or stale, and its help; returns the chunk."""
         missing = getattr(self, "missing_module", "")
         if missing:
             # The header is red too (see apply_node_state); this says why and what to do.
@@ -534,8 +571,7 @@ class _ChunkNodeMixin:
             row.alignment = "RIGHT"
             row.operator(USDCHUNKS_OT_node_help.bl_idname, text="", icon="QUESTION",
                          emboss=False).node_path = self.name
-        # Params with an input socket are drawn by that socket instead, beside their port.
-        chunk_blender.draw_params(self, layout, chunk, skip=socket_drawn_params(self))
+        return chunk
 
 
 class UsdChunksNodeBase(_ChunkNodeMixin, bpy.types.Node):
