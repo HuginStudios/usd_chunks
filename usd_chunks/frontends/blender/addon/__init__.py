@@ -710,13 +710,31 @@ def _show_tree(context, tree) -> None:
 # Operators
 # ---------------------------------------------------------------------------
 
+def _push_undo_step(label: str) -> None:
+    """Push an undo step for what an operator just did.
+
+    Blender pushes one after an operator marked UNDO only when it runs from the UI; a
+    scripted `bpy.ops` call (an agent, the MCP, a startup script) pushes none unless it
+    asks. Open and New Chunk Network must be steps of their own -- see the open operator --
+    so when they run from a script they push it here.
+
+    Args:
+        label: The step's name in Edit > Undo History.
+    """
+    try:
+        bpy.ops.ed.undo_push(message=label)
+    except RuntimeError:  # no undo stack to push to (blender -b: the poll fails)
+        pass
+
+
 class USDCHUNKS_OT_open_network(bpy.types.Operator):
     """Open a .usda chunk network and mirror it into a node tree."""
 
     bl_idname = "usd_chunks.open_network"
     bl_label = "Open Chunk Network"
     # An undo step of its own: without one, Ctrl+Z after the first edit lands before the
-    # open, where this tree did not exist yet, and the whole network goes.
+    # open, where the tree had no network path yet, and the whole network goes. UNDO gives
+    # it one from the UI; execute pushes it when a script calls the operator.
     bl_options = {"REGISTER", "UNDO"}
 
     filepath: bpy.props.StringProperty(subtype="FILE_PATH")
@@ -745,6 +763,8 @@ class USDCHUNKS_OT_open_network(bpy.types.Operator):
             self.report({"WARNING"}, f"opened {self.filepath}, but {missing}")
         else:
             self.report({"INFO"}, f"opened {self.filepath}")
+        if not self.options.is_invoke:
+            _push_undo_step(self.bl_label)
         return {"FINISHED"}
 
 
@@ -878,6 +898,8 @@ class USDCHUNKS_OT_new_network(bpy.types.Operator):
         _show_tree(context, tree)
         _open_stage(new_network_stage(), tree=tree)
         self.report({"INFO"}, "new chunk network")
+        if not self.options.is_invoke:  # an undo step of its own, as Open's
+            _push_undo_step(self.bl_label)
         return {"FINISHED"}
 
 
