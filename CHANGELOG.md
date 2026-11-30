@@ -20,6 +20,8 @@ This file starts with the first release; development before that is in the commi
   a handle is dragged" in `docs/fast-chunks.md`.
 
 ### Fixed
+- Blender: hovering a chunk's button shows what it does -- the button's own tooltip, or
+  which button of which chunk it is. It showed a note about how Blender dispatches clicks.
 - A script can wire one MaterialX node's output into another's input with an expression
   naming the output: `base_color=f"@{cc.name}.out@"` puts a Color Correct between a
   texture and a Standard Surface. It warned "Expression ref not found", since outputs are

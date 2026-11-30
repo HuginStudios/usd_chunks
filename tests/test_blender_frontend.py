@@ -2075,6 +2075,26 @@ def test_an_image_menu_gives_blender_icon_items():
     assert [i[0] for i in items] == ["Gold", "Oak"]
 
 
+def test_a_buttons_tooltip_says_what_it_does(view):
+    """Hovering a chunk's button shows its own tooltip, or which button of which chunk it
+    is -- not the operator's docstring, which told the user how Blender dispatches clicks."""
+    from types import SimpleNamespace
+
+    node = next(n for n in view.tree.nodes if n.name in view.prims and n.get_chunk() is not None)
+    chunk_ = node.get_chunk()
+    chunk_.add_param(chunk.Button("bake", "Bake", tooltip="Simulate and bake every frame."))
+    chunk_.add_param(chunk.Button("Reset"))
+    context = SimpleNamespace(space_data=SimpleNamespace(edit_tree=view.tree))
+
+    def tooltip(param_name):
+        props = SimpleNamespace(node_path=node.name, param_name=param_name)
+        return bg.USDCHUNKS_OT_param_button.description(context, props)
+
+    assert tooltip("bake") == "Simulate and bake every frame."
+    assert tooltip("Reset") == f"Reset ({chunk_.get_label()})"
+    assert "operator" not in tooltip("missing").lower()
+
+
 def test_a_long_menu_is_searchable(view):
     """Blender's dropdown cannot be typed into; the search popup sets the pick instead."""
     node = next(n for n in view.tree.nodes if n.name in view.prims and n.get_chunk() is not None)
