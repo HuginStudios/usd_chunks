@@ -11,6 +11,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Added
 
+- MaterialX Shader has File Colour Space on a node that reads a texture file (image,
+  tiledimage): the colour space the file is read in, `srgb_texture` for a colour map or
+  `raw` for a normal or roughness map, written as the file input's colorSpace.
 - `chunk.preview_cook(node)`: True while a handle is dragged in the scene, so a slow chunk
   below it (an IK bake over every frame) can cook a cheaper preview that keeps up with the
   mouse. The framework cooks it again, in full, when the drag ends. See "Cook a preview while
