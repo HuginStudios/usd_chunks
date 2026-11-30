@@ -31,6 +31,10 @@ This file starts with the first release; development before that is in the commi
   a handle is dragged" in `docs/fast-chunks.md`.
 
 ### Fixed
+- Opening a second network in a session no longer asks to install packages that are
+  installed. The package cache was emptied on every stage reload and never listed again, so
+  a chunk loading for the first time read numpy as missing: Blender asked to install the
+  numpy it ships, and the dialog took the keyboard, so X and Ctrl+Z did nothing.
 - URDF Import asks to install trimesh and pycollada only for a robot with a DAE, OBJ or glTF
   mesh. Adding it asked for both every time, though a robot of STL meshes reads neither.
 - Blender: a chunk added with Shift+A lands under the mouse and follows it until you click,
