@@ -9,7 +9,18 @@ This file starts with the first release; development before that is in the commi
 
 ## [Unreleased]
 
+### Added
+
+- `chunk.preview_cook(node)`: True while a handle is dragged in the scene, so a slow chunk
+  below it (an IK bake over every frame) can cook a cheaper preview that keeps up with the
+  mouse. The framework cooks it again, in full, when the drag ends. See "Cook a preview while
+  a handle is dragged" in `docs/fast-chunks.md`.
+
 ### Fixed
+- `scene.create.<chunk>(None, ...)` starts a chain, as leaving the input out does, instead of
+  failing with `'NoneType' object has no attribute 'get_dag_node'`.
+- A list param's rows set from a script (`rows=[{"min": (0, 1, 0)}]`) give a vector its values; they
+  were silently left at their defaults.
 
 - Setting a vector param (a script's `.value = (x, y, z)`, a translate handle's drag) cooks
   what it drives once, not once per component plus once more.
@@ -20,6 +31,13 @@ This file starts with the first release; development before that is in the commi
 - A vector param's wire that waits for a chunk further down the file no longer warns
   while the file loads; it is retried, as a scalar's is, and warns if still missing.
 - In usdview, the current frame reached chunks as a `Usd.TimeCode` instead of a number.
+- Pose Articulation and the RBD Solver read an articulation with a closed loop whose closing
+  joint has `physics:excludeFromArticulation` set (a four-bar linkage, a closed chain) as the
+  open chain it closes. Before, the closing joint gave a link a second parent, and with no
+  root left the mechanism was skipped.
+- A text field in the Params tab, such as a ChunkGroup's Description, can be made taller:
+  drag the bar under it. It stayed at the few lines its param asked for, so a long
+  description was read through a slot.
 - usdview's free camera follows a change to the stage's up axis, such as one a Stage Settings
   chunk makes. It kept tumbling around the axis it read when the file opened, so a scene
   turned Z-up still orbited around Y until it was opened again. The camera keeps its place
