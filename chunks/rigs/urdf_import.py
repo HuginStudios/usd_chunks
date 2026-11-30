@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import struct
 import xml.etree.ElementTree as ET
 
@@ -63,6 +64,16 @@ _STL_FACET_DTYPE = np.dtype([
 #: The canonical axis a joint's rotation is expressed against. URDF axes are arbitrary
 #: vectors; physics:axis is a token, so the vector lives in the rotation instead.
 _CANONICAL_AXIS = Gf.Vec3d(1, 0, 0)
+
+
+def _prim_name(name: str) -> str:
+    """A URDF link or joint name as a USD prim name.
+
+    ROS 2 descriptions often keep xacro arguments unexpanded in their names --
+    ${namespace}base_footprint in the TurtleBot3's -- which is the empty default once
+    expanded, so a ${...} is dropped; whatever else USD does not allow becomes "_".
+    """
+    return Tf.MakeValidIdentifier(re.sub(r"\$\{[^}]*\}", "", name or "") or "unnamed")
 
 
 def _floats(text, count, default=0.0):
@@ -457,7 +468,7 @@ def _author_joint(stage, joint, parent_path, child_path, scale, drives=None):
         logger.warning("%r: unsupported joint type %r, using fixed", joint.get('name'), kind)
         schema = "PhysicsFixedJoint"
 
-    path = child_path.AppendChild(f"joint_{joint.get('name', 'unnamed')}")
+    path = child_path.AppendChild(f"joint_{_prim_name(joint.get('name', 'unnamed'))}")
     prim = stage.DefinePrim(path, schema)
 
     prim.CreateRelationship("physics:body0").SetTargets([parent_path])
@@ -713,7 +724,7 @@ def execute(node):
             fixed = joint is not None and joint.get("type", "fixed") == "fixed"
             simulated = bool(link.findall("collision"))
             nest = fixed and not simulated
-            path = (parent_prim_path if nest else root.GetPath()).AppendChild(link_name)
+            path = (parent_prim_path if nest else root.GetPath()).AppendChild(_prim_name(link_name))
             prim = UsdGeom.Xform.Define(stage, path).GetPrim()
             counts["links"] += 1
 
@@ -785,7 +796,7 @@ def execute(node):
 
         for root_link in robot["roots"]:
             author_link(root_link, root.GetPath(), None, None)
-            base = stage.GetPrimAtPath(root.GetPath().AppendChild(root_link))
+            base = stage.GetPrimAtPath(root.GetPath().AppendChild(_prim_name(root_link)))
             if base and base.IsValid():
                 UsdPhysics.ArticulationRootAPI.Apply(base)
                 if fixed_base:

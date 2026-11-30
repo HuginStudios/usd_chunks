@@ -822,3 +822,15 @@ class TestMeshes:
         _import(scene, _mesh_robot("package://nowhere/meshes/gone.dae"), tmp_path)
         assert "cannot resolve mesh" in caplog.text
         assert not stage.GetPrimAtPath("/World/robot/body/visual_0").IsA(UsdGeom.Mesh)
+
+
+def test_unexpanded_xacro_arguments_in_names_are_dropped(scene, tmp_path):
+    """ROS 2 descriptions (the TurtleBot3's) keep ${namespace} in link and joint names;
+    USD cannot name a prim so, and the import used to fail outright."""
+    stage, _ = scene
+    _import(scene, WHEELED.replace('name="chassis"', 'name="${namespace}chassis"')
+            .replace('link="chassis"', 'link="${namespace}chassis"')
+            .replace('name="wheel_joint"', 'name="${namespace}wheel_joint"'), tmp_path)
+    assert stage.GetPrimAtPath("/World/robot/chassis")
+    joint = stage.GetPrimAtPath("/World/robot/wheel/joint_wheel_joint")
+    assert joint and UsdPhysics.Joint(joint).GetBody0Rel().GetTargets() == [Sdf.Path("/World/robot/chassis")]
