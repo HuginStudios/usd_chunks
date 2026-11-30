@@ -1768,6 +1768,35 @@ def test_a_scripted_open_or_new_is_an_undo_step(tmp_path, addon_on, monkeypatch)
     assert pushed == ["Open Chunk Network", "New Chunk Network"]
 
 
+def test_a_scripts_first_chunks_open_their_group(addon_on):
+    """A script (an agent, the MCP) adding chunks to a new network: the editor stayed at the
+    top level, where the network's group showed as one "<no chunk>" node and none of the
+    work. It follows them into the group they landed in, as Shift+A does."""
+    tree = bpy.data.node_groups.new("scripted", bg.TREE_ID)
+    addon._open_stage(addon.new_network_stage(), tree=tree)
+    view = addon.get_view()
+    assert view.context == bg.chunk_graph.CHUNKS_ROOT
+    made = view.scene.add("prim", primpath_location="/World/a")
+    view.flush()
+    assert view.context == chunk_stage.get_chunk_prim_path(made).rsplit("/", 1)[0]
+    assert made in [n.get_chunk() for n in view.tree.nodes]
+
+
+def test_a_top_level_stepped_out_to_stays_when_a_script_adds(addon_on):
+    """Only an empty top level follows: a user who stepped out of the group to see it as a
+    node is not pulled back in by the next chunk a script adds."""
+    tree = bpy.data.node_groups.new("stepped", bg.TREE_ID)
+    addon._open_stage(addon.new_network_stage(), tree=tree)
+    view = addon.get_view()
+    view.scene.add("prim", primpath_location="/World/a")
+    view.flush()
+    view.context = bg.chunk_graph.CHUNKS_ROOT
+    view.reload()
+    view.scene.add("prim", primpath_location="/World/b")
+    view.flush()
+    assert view.context == bg.chunk_graph.CHUNKS_ROOT
+
+
 def test_a_new_network_saves_to_a_file_it_never_had(tmp_path, addon_on):
     """Save on a network started with New called Save() on an anonymous layer."""
     tree = bpy.data.node_groups.new("fresh", bg.TREE_ID)
