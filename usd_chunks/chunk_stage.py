@@ -1786,7 +1786,7 @@ class ChunkStageSync(metaclass=RegistrySingleton):
         if attr_sender.name == "value":
             owner = attr_sender.get_owner()
             if owner is not None and self._records_param_writes(owner):
-                self._sync_list_proxy_to_usd(owner)
+                self._sync_list_proxy_soon(owner)
                 if isinstance(owner, core.ChunkParamBase):
                     chunk = owner.get_chunk()
                     if chunk and id(chunk) in self._chunk_prim_paths:
@@ -2102,6 +2102,29 @@ class ChunkStageSync(metaclass=RegistrySingleton):
         for param in bound:
             if (new_path := paths.get(getattr(param, "_param_attr_path", None))) is not None:
                 param._param_attr_path = new_path
+
+    def _sync_list_proxy_soon(self, proxy_param) -> None:
+        """Write a ListGroup row's array now, or inside a change block once, when it ends.
+
+        Each write is the whole array, so filling N rows field by field wrote N arrays per
+        field: a Wedge's 14 rows, set in a change block, were most of a generator's build.
+        Kept per list and field, the last write asked for runs before the block cooks.
+        """
+        owner = proxy_param.get_owner()
+        group = owner.get_owner() if owner is not None else None
+        list_group = group.get_owner() if group is not None else None
+        if chunk_cook.is_batching() and isinstance(list_group, core.ChunkListGroupBase):
+            name = proxy_param.name
+
+            def write() -> None:
+                # The first row, found when it runs: the row that asked may be gone by then.
+                first = list_group.get_indexed_param(name, 0) if list_group.size else None
+                if first is not None:
+                    self._sync_list_proxy_to_usd(first)
+
+            if chunk_cook.defer_to_batch_end(("list_array", id(list_group), name), write):
+                return
+        self._sync_list_proxy_to_usd(proxy_param)
 
     def _sync_list_proxy_to_usd(self, proxy_param) -> None:
         """Write the full array for a ListGroup template param when any proxy value changes."""
@@ -7364,6 +7387,20 @@ def _reconcile_after_param_wire(chunk: core.ChunkBase) -> bool:
 core.param_wires_changed_hook = _reconcile_after_param_wire
 
 
+def _has_output_port(chunk: core.ChunkBase, node_name: str, port: str) -> bool:
+    """core.output_port_hook: whether the chunk prim beside chunk's, named node_name, has an
+    outputs:<port> attr -- where an @Node.port@ expression connects (see the expression
+    authoring in core, which picks outputs: over inputs: the same way)."""
+    prim = get_chunk_prim(chunk)
+    if prim is None:
+        return False
+    sibling = prim.GetParent().GetChild(node_name)
+    return bool(sibling and sibling.IsValid() and sibling.GetAttribute(f"outputs:{port}").IsValid())
+
+
+core.output_port_hook = _has_output_port
+
+
 _chunk_clipboard: list[str] = []
 
 
@@ -10017,6 +10054,14 @@ def _restore_dynamic_params(prim: Usd.Prim, chunk: core.ChunkBase) -> None:
         existing = getattr(param, "_param_attr_path", None)
         if existing and existing.startswith(prim_path):
             continue  # already wired to chunk storage from first _load_wire_inputs
+        # A vector the chunk made at load (a MaterialX Shader's float3 input) is bound to its
+        # storage too, here, with its saved value read back. Left unbound, its first edit
+        # bound it then -- and read the old saved value back over the edit: setting
+        # in2 = (400, 3, 3) on a reopened network left (160, 3, 3), its first changed
+        # component reverted.
+        if isinstance(param, core.ChunkVectorBase) and not existing:
+            param._connect_param_attr(attr)
+            continue
         # A scalar is bound the way a live edit binds it: to its chunk-prim storage --
         # `attr`, right here -- which _connect_param_attr reads the expression text or
         # value back from. Unbound, a later edit is never recorded (a lofted Stage

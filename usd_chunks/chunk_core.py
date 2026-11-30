@@ -16,6 +16,7 @@ and send notices.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import inspect
 import logging
@@ -100,6 +101,62 @@ from usd_chunks.gizmo.types import (  # noqa: F401  (re-exported)
 #: throttle in these: the write it held back cooks before anyone hears the drag ended.
 GIZMO_START_HOOKS: list[Callable[[ChunkBase], None]] = []
 GIZMO_STOP_HOOKS: list[Callable[[ChunkBase], None]] = []
+#: The chunks with a drag open (start_gizmo to stop_gizmo), by id(): a weakref to each.
+_DRAGGING: dict[int, weakref.ref] = {}
+#: The chunks whose last cook was a preview (preview_cook said so), by id(): a weakref to
+#: each. Cooked again, in full, when the last drag ends.
+_PREVIEWED: dict[int, weakref.ref] = {}
+
+
+def _live(refs: dict) -> list:
+    """The chunks still alive in a weakref dict, the dead ones dropped from it."""
+    out = []
+    for key, ref in list(refs.items()):
+        chunk = ref()
+        if chunk is None or chunk.is_deleting():
+            refs.pop(key, None)
+        else:
+            out.append(chunk)
+    return out
+
+
+def preview_cook(node: ChunkBase) -> bool:
+    """Whether this cook may be a cheap preview: a handle is being dragged in node's scene.
+
+    Asked from a slow chunk's execute(node), downstream of what is dragged -- an IK bake
+    over a hundred frames behind a target's handle. True while the drag is on: the chunk
+    cooks a rougher result that keeps up with the mouse, and the framework cooks it again
+    in full when the last drag ends. False otherwise, and the cook is the real one.
+
+    Args:
+        node: The chunk cooking, as handed to execute(node).
+
+    Returns:
+        True when the chunk may cook a preview.
+    """
+    scene = node.get_scene()
+    dragging = scene is not None and any(c.get_scene() is scene for c in _live(_DRAGGING))
+    if dragging:
+        _PREVIEWED[id(node)] = weakref.ref(node)
+    else:
+        _PREVIEWED.pop(id(node), None)
+    return dragging
+
+
+def _cook_previewed() -> None:
+    """The drags have all ended: cook in full every chunk whose last cook was a preview.
+
+    In one batch, so a chain of them -- IK and a solver below it -- cooks once, top down.
+    """
+    if _live(_DRAGGING):
+        return
+    previewed = _live(_PREVIEWED)
+    _PREVIEWED.clear()
+    if not previewed:
+        return
+    with chunk_cook.batched_solve():
+        for chunk in previewed:
+            chunk.execute()
 
 _ATTRS_SUPPORT_CONVERTER = ATTRS_VERSION >= (24, 1)  # type: ignore
 _ATTRS_SUPPORT_INSPECT = ATTRS_VERSION >= (25, 4)  # type: ignore
@@ -112,6 +169,18 @@ logger = logging.getLogger(__name__)
 #: that for every other edit is ignored while a param writes (_usd_write_active), and a
 #: dependency left behind keeps the old source above the chunk, so its cook still sees it.
 param_wires_changed_hook: Callable[[Any], None] | None = None
+
+#: Called as hook(chunk, node_name, port): whether the chunk beside `chunk` named node_name has an
+#: output port `port` (an outputs:<port> attr, e.g. a shader node's `out`) with no param behind it.
+#: Set by chunk_stage. An @Node.out@ expression naming such a port wires a shader output into a
+#: shader input; it has no value to follow, so it isn't a dangling ref.
+output_port_hook: Callable[[Any, str, str], bool] | None = None
+
+
+def _names_output_port(param: Any, node_name: str, port: str) -> bool:
+    """Whether an expression ref that resolved to no param names another chunk's output port."""
+    chunk = param.get_chunk()
+    return bool(chunk is not None and output_port_hook is not None and output_port_hook(chunk, node_name, port))
 
 ValueT = TypeVar("ValueT")
 ParamT = TypeVar("ParamT", bound="ChunkParamBase")
@@ -2794,7 +2863,7 @@ class ChunkParamBase(Generic[ValueT], ChunkCommon, ChunkUsdAttributeSupport):
                 # then, so warning here would only ever be a false alarm.
                 if chunk_notice._loading_stage is not None:
                     logger.debug("Expression ref @%s.%s@ not resolvable yet (loading)", node_name, param_name)
-                else:
+                elif not _names_output_port(self, node_name, param_name):
                     logger.warning("Expression ref @%s.%s@ not found", node_name, param_name)
                 continue
             conn = chunk_notice.NoticeConnection(
@@ -3694,6 +3763,7 @@ class ChunkBase(ChunkGroupBase):
 
     def start_gizmo(self, notice=None, sender=None):
         """Send GIZMO_START; a callback for when a host starts a drag."""
+        _DRAGGING[id(self)] = weakref.ref(self)
         for hook in GIZMO_START_HOOKS:
             hook(self)
         self.send_self(chunk_notice.ChunkNoticeAlias.GIZMO_START)
@@ -3702,10 +3772,14 @@ class ChunkBase(ChunkGroupBase):
         """Send GIZMO_STOP; a callback for when a host ends a drag.
 
         The drag's last write cooks first (GIZMO_STOP_HOOKS), so the chunk holds where the
-        handle was let go by the time STOP goes out.
+        handle was let go by the time STOP goes out. Closed before that write, so it cooks
+        what is below in full; a chunk that previewed and was not reached by it cooks in full
+        after (preview_cook).
         """
+        _DRAGGING.pop(id(self), None)
         for hook in GIZMO_STOP_HOOKS:
             hook(self)
+        _cook_previewed()
         self.send_self(chunk_notice.ChunkNoticeAlias.GIZMO_STOP)
 
     def disable(self, notice=None, sender=None):
@@ -4195,7 +4269,12 @@ class ChunkVectorBase(ChunkContainerBase, ChunkUsdAttributeSupport):
             for node_name, param_name in chunk_utils.parse_expression(val):
                 ref = self._resolve_expression_ref(node_name, param_name)
                 if ref is None:
-                    logger.warning("Expression ref @%s.%s@ not found", node_name, param_name)
+                    # As a scalar's: during a load the ref is often not made yet, and the
+                    # loader retries (_resolve_pending_expressions) and warns if it still fails.
+                    if chunk_notice._loading_stage is not None:
+                        logger.debug("Expression ref @%s.%s@ not resolvable yet (loading)", node_name, param_name)
+                    elif not _names_output_port(self, node_name, param_name):
+                        logger.warning("Expression ref @%s.%s@ not found", node_name, param_name)
                     continue
                 conn = chunk_notice.NoticeConnection(
                     method=self._on_ref_changed,
@@ -4241,15 +4320,22 @@ class ChunkVectorBase(ChunkContainerBase, ChunkUsdAttributeSupport):
         its inputs were back: a camera restored its clipping range, cooked with the default
         target, and wrote its lens onto /cameras/camera1. The load cooks once, after
         everything is restored.
+
+        Outside a load the children and the vector's own notice share one batched solve.
+        Each child's change solves on its own otherwise, so one vector set cooked everything
+        downstream length + 1 times -- a handle drag cooked what was below it four times per
+        mouse move.
         """
-        self._suppress_storage_write = True
-        try:
-            for i in range(self.length):
-                self[i] = val[i]
-        finally:
-            self._suppress_storage_write = False
-        if not chunk_notice._loading_stage:
-            self.get_attribute_sender("value").execute()
+        loading = chunk_notice._loading_stage
+        with contextlib.nullcontext() if loading else chunk_cook.batched_solve():
+            self._suppress_storage_write = True
+            try:
+                for i in range(self.length):
+                    self[i] = val[i]
+            finally:
+                self._suppress_storage_write = False
+            if not loading:
+                self.get_attribute_sender("value").execute()
 
     def _on_ref_changed(self, notice=None, sender=None):
         if self._resolving_ref:
