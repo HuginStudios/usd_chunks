@@ -2064,6 +2064,28 @@ def test_a_new_import_applies_the_subdivision_modifier(view, imported):
     assert [c.get_param("subdivision").value for c in made] == ["Apply"], "a new one applies it"
 
 
+def test_a_new_import_takes_nothing_until_a_collection_is_picked(view, imported):
+    """A new Blender Import imported the whole scene the moment it was added, and hid the
+    camera and the light with it. A new one starts on None: nothing imported, nothing
+    hidden. A saved import keeps the whole scene it was made with."""
+    node, obj, _material, mod = imported
+    entry = next(e for e in chunk_graph.menu_entries() if e.module.module_name == "blender_import")
+    view.create_chunk(entry, 0.0, 0.0)
+    made = next(c for c in view.scene.get_chunks()
+                if c is not node and c.get_config().module == "blender_import")
+
+    assert made.get_param("collection").value != mod.WHOLE_SCENE, "the whole scene, at once"
+    assert made.get_param("collection").value == mod.NOTHING
+    assert mod._objects(made) == [] and mod.host_sources(made) == []
+    made.get_param("primpath_location").value = "/new_import"
+    mod.execute(made)
+    assert "def " not in made.get_edit_context().ExportToString()
+    assert mod.menu_items(made, "collection")[:2] == [mod.NOTHING, mod.WHOLE_SCENE]
+
+    assert node.get_param("collection").value == mod.WHOLE_SCENE, "a saved import's value"
+    assert obj.name in [o.name for o in mod._objects(node)]
+
+
 def test_only_what_the_import_reads_changes_its_fingerprint(imported):
     node, obj, material, mod = imported
     before = mod._fingerprint(node)
