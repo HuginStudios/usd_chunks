@@ -74,6 +74,12 @@ def _as_param_value(param, value):
     """
     if isinstance(value, str) and value.startswith("//") and PT.FILE in param.get_type():
         return bpy.path.abspath(value)
+    if PT.VECTOR in param.get_type() and not isinstance(value, (str, tuple)):
+        # A vector or colour field gives a bpy_prop_array; the param holds a tuple.
+        try:
+            return tuple(value)
+        except TypeError:
+            return value
     return value
 
 
@@ -328,6 +334,43 @@ def is_hidden(param) -> bool:
     return False
 
 
+def is_colour(param) -> bool:
+    """Whether `param` is a colour, drawn as a swatch.
+
+    Compared with ==, as chunk_stage and the graph engine do: a Vector of Sliders is
+    VECTOR|INT|FLOAT|1, which holds every bit of COLOR_PICKER (VECTOR|1). Tested as a
+    subset, Duplicate Prim's Translate drew as a red swatch, clamped to 0-1.
+    """
+    return param.get_type() == PT.COLOR_PICKER
+
+
+def is_vector(param) -> bool:
+    """Whether `param` is a Vector of numbers, drawn as a column of fields."""
+    return PT.VECTOR in param.get_type() and not is_colour(param)
+
+
+def _vector_property(param, label, tip, upd):
+    """A Vector's components as one array property, or None when they are not numbers.
+
+    Int or float as the component is; the component's min and max bound every field. An
+    XYZ vector gets Blender's X/Y/Z captions.
+    """
+    part = getattr(param, "param", None)
+    size = getattr(param, "length", 0)
+    if part is None or not 1 < size <= 32:  # 32: the longest array Blender holds
+        return None
+    pt = part.get_type()
+    if PT.INT in pt and (PT.FLOAT not in pt or getattr(part, "is_int", False)):
+        make, cast = bpy.props.IntVectorProperty, int
+    elif PT.FLOAT in pt:
+        make, cast = bpy.props.FloatVectorProperty, float
+    else:
+        return None
+    suffixes = "".join(getattr(param, "suffixes", None) or ()).upper()
+    return make(name=label, description=tip, size=size, update=upd,
+                subtype="XYZ" if suffixes == "XYZ" else "NONE", **_range(part, cast))
+
+
 def property_for(param):
     """The Blender RNA property that backs one chunk param, or None if it is not a value.
 
@@ -350,10 +393,15 @@ def property_for(param):
     if PT.BUTTON in t or PT.SEPARATOR in t or t == PT.NONE:
         return None
 
-    if PT.COLOR_PICKER in t:
+    if is_colour(param):
         return bpy.props.FloatVectorProperty(
             name=label, description=tip, subtype="COLOR", size=3,
             min=0.0, max=1.0, default=(0.5, 0.5, 0.5), update=upd)
+
+    # Before the scalar tests: a Vector carries its components' type too (a Vector of
+    # Sliders is VECTOR|INT|FLOAT|1), which made it one bare number field.
+    if PT.VECTOR in t:
+        return _vector_property(param, label, tip, upd)
 
     if PT.STRING_MENU in t:
         return bpy.props.EnumProperty(
@@ -538,7 +586,7 @@ def sync_to_node(node, chunk) -> None:
                 # the module docstring describes only works if this is the layer that
                 # seeds layer 2.
                 node[key] = value
-                if PT.COLOR_PICKER in param.get_type():
+                if is_colour(param):
                     # A swatch, not three bare numbers: what a declared colour draws as.
                     node.id_properties_ui(key).update(subtype="COLOR", min=0.0, max=1.0)
                 elif PT.FILE in param.get_type():
@@ -652,6 +700,10 @@ def draw_param(node, layout, param, text: str | None = None) -> bool:
     # scrolling hundreds of entries (a material library) is no way to find one.
     searchable = len(getattr(param, "menu_items", None) or ()) > SEARCH_FROM
     row = layout.row(align=True) if pinnable or searchable else layout
+    if is_vector(param):
+        # A column, the way Blender draws a vector socket: in a node's narrow row the
+        # three fields squeezed side by side.
+        row = layout.column(align=True)
     drawn = False
     key = prop_key(param)
     if key == param.name and declares(node, key) and getattr(param, "item_images", None) is not None:

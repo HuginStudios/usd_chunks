@@ -23,6 +23,15 @@ This file starts with the first release; development before that is in the commi
 - Blender: the node editor's sidebar (Node > Properties) lists a chunk's params in the
   chunk's own order, each group a folding panel with its name. It listed every button
   first and the fields after, away from the buttons that use them, with no group headers.
+- Blender: a Vector param (Duplicate Prim's Translate, Rotate, Scale and Pivot, Transform's
+  Aim Point, UV Texture's st) shows as number fields, X/Y/Z for an XYZ vector. It showed
+  as a colour swatch, clamped to 0-1, and a two- or four-long vector had no field at all.
+- Blender: a new Blender Import imports nothing until you pick a collection. It started on
+  Scene Collection, so adding it imported the whole scene at once and hid the camera and
+  the lights in Blender with it. Saved imports keep the collection they had.
+- Blender: chunks a script adds to a new network (an agent, the MCP, the Scene API) show as
+  nodes. The editor stayed at the top level, where the network's group was one "<no chunk>"
+  node and none of the work; it now opens the group, as Shift+A does.
 - Blender: hovering a chunk's button shows what it does -- the button's own tooltip, or
   which button of which chunk it is. It showed a note about how Blender dispatches clicks.
 - Blender: a network opened (or started with New) from a script -- an agent, the MCP, a
