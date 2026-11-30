@@ -20,6 +20,10 @@ This file starts with the first release; development before that is in the commi
   a handle is dragged" in `docs/fast-chunks.md`.
 
 ### Fixed
+- A script can wire one MaterialX node's output into another's input with an expression
+  naming the output: `base_color=f"@{cc.name}.out@"` puts a Color Correct between a
+  texture and a Standard Surface. It warned "Expression ref not found", since outputs are
+  ports and not params, and the surface kept its plain value.
 - `scene.create.<chunk>(None, ...)` starts a chain, as leaving the input out does, instead of
   failing with `'NoneType' object has no attribute 'get_dag_node'`.
 - A list param's rows set from a script (`rows=[{"min": (0, 1, 0)}]`) give a vector its values; they
