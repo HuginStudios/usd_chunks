@@ -2646,6 +2646,23 @@ def test_diving_in_and_out_cooks_the_graph_on_screen(view, monkeypatch):
     assert paths == [group, top]
 
 
+def test_tab_inside_a_group_with_no_group_selected_goes_back_out(view, monkeypatch):
+    """Tab in a Blender node group leaves it when no group node is selected. Here it said
+    "select a chunkgroup to dive into" and stayed: only Ctrl+Tab got back out."""
+    view.set_selection({_node(view, "Move").name})
+    view.group_selection()
+    group = next(p for p in view.prims if view.can_dive(p))
+    top = view.context
+    monkeypatch.setattr(addon, "get_view", lambda context=None: view)
+    op = SimpleNamespace(report=lambda *_a: None)
+
+    assert addon.USDCHUNKS_OT_dive_into.execute(op, None) == {"FINISHED"}, "the one group at the top"
+    assert view.context == group
+    view.set_selection(set())
+    assert addon.USDCHUNKS_OT_dive_into.execute(op, None) == {"FINISHED"}
+    assert view.context == top
+
+
 # ---------------------------------------------------------------------------
 # a lofted param named like one of Blender's own node fields
 # ---------------------------------------------------------------------------

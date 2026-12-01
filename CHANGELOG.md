@@ -31,6 +31,8 @@ This file starts with the first release; development before that is in the commi
   a handle is dragged" in `docs/fast-chunks.md`.
 
 ### Fixed
+- Blender: Tab inside a group with no group selected goes back out, as Tab does in a
+  Blender node group. It said "select a chunkgroup to dive into"; Ctrl+Tab still works.
 - A colour or vector in a list row is saved with the file. A Wedge's Colour row lost its Min
   and Max Colour on save (the rows' arrays knew only numbers, text and booleans), so a
   `usdchunks sweep` sampled the whole colour cube instead of the range it was given.
