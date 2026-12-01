@@ -9,6 +9,8 @@ This file starts with the first release; development before that is in the commi
 
 ## [Unreleased]
 
+## [1.0.0-rc.3] - 2026-12-01
+
 ### Added
 
 - Blender: the add-on preference Node Dropped on a Wire. Merge (the default, as before) joins
