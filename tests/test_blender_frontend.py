@@ -502,6 +502,23 @@ def test_grouping_goes_through_the_shared_operation(view):
     assert bg.node_class_id("chunkgroup") in kinds
 
 
+def test_a_group_shown_that_leaves_the_stage_takes_the_editor_back_up(view):
+    """Ctrl+G, Tab into the group, Ctrl+Z: the undo removed the group and the editor stayed
+    inside it, empty, with the chunks back one level up and out of sight."""
+    outer = view.context
+    view.set_selection({_node(view, "Move").name})
+    view.group_selection()
+    group = next(n.name for n in view.tree.nodes if n.bl_idname == bg.node_class_id("chunkgroup"))
+    view.dive_into(group)
+    assert view.context == group
+    view.stage.RemovePrim(group)  # what the undo does to the group's prim
+
+    view.reload()
+
+    assert view.context == outer
+    assert "Ref" in [n.label for n in _chunk_nodes(view)]
+
+
 def test_a_pasted_param_wire_is_not_forced_to_exec(view):
     """rewire_pasted reads the real ports off the stage. The hand-built PortRefs that stood
     here typed every wire PORT_EXEC, so can_connect rejected each copied param wire and the
