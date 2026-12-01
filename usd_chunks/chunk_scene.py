@@ -1468,7 +1468,13 @@ class SceneSender(chunk_notice.ChunkNoticePropagator):
             return None
         engine.write_active_slot(stage, context_path, 0)
         chunk_stage.recook_for_view(stage, self, context, None)
-        return next((c for c in self.get_chunks() if chunk_stage.get_chunk_prim_path(c) == output_path), None)
+        output = next((c for c in self.get_chunks() if chunk_stage.get_chunk_prim_path(c) == output_path), None)
+        if output is not None and target in self._to_lay_out:
+            # Placed beside the target where it stands now, before lay_out_scripted moves
+            # the target. Left there, the Output stayed at the far left and the layout
+            # lined the chain up to the right of it.
+            self._to_lay_out.add(output)
+        return output
 
     def connect(self, upstream: ChunkBase, downstream: ChunkBase, slot: int | None = None) -> None:
         """Wire upstream into downstream's input port, for chunks that already exist.
