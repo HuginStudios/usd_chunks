@@ -31,6 +31,9 @@ This file starts with the first release; development before that is in the commi
   a handle is dragged" in `docs/fast-chunks.md`.
 
 ### Fixed
+- A colour or vector in a list row is saved with the file. A Wedge's Colour row lost its Min
+  and Max Colour on save (the rows' arrays knew only numbers, text and booleans), so a
+  `usdchunks sweep` sampled the whole colour cube instead of the range it was given.
 - Opening a second network in a session no longer asks to install packages that are
   installed. The package cache was emptied on every stage reload and never listed again, so
   a chunk loading for the first time read numpy as missing: Blender asked to install the
