@@ -520,9 +520,13 @@ class _ChunkNodeMixin:
         Resolved through the registry every time rather than cached: a reload rebuilds the
         chunk objects under a tree Blender has kept, so a cached reference outlives what it
         points at. The prim path is the stable identity.
+
+        None for a node in a tree that is not the live network's, as when two node editors
+        show two networks: by path alone, its node found the live network's chunk of the
+        same name, drew its params and wrote edits into it.
         """
         view = active_view()
-        if view is None:
+        if view is None or not self.in_live_network():
             return None
         return view.chunks.get(self.chunk_path)
 
@@ -538,7 +542,21 @@ class _ChunkNodeMixin:
         """
         self.chunk_path = ""
 
+    def in_live_network(self) -> bool:
+        """Whether this node's tree is the live network's. Two node editors can show two
+        networks, and only one is live; selecting a node in the other makes it live."""
+        view = active_view()
+        return view is None or not view.tree_uid or self.id_data.get(TREE_UID) == view.tree_uid
+
+    def _draw_not_live(self, layout) -> bool:
+        if self.in_live_network():
+            return False
+        layout.label(text="Click to edit this network", icon="INFO")
+        return True
+
     def draw_buttons(self, context, layout):
+        if self._draw_not_live(layout):
+            return
         chunk = self._draw_state(layout)
         # Params with an input socket are drawn by that socket instead, beside their port.
         chunk_blender.draw_params(self, layout, chunk, skip=socket_drawn_params(self))
@@ -551,6 +569,8 @@ class _ChunkNodeMixin:
         sit above the fields their sockets draw. Drawn that way in the sidebar too, every
         button came first and its fields after, away from the buttons that use them.
         """
+        if self._draw_not_live(layout):
+            return
         chunk = self._draw_state(layout)
         # Not a wired param: its wire holds the value, as the node shows (and Blender's
         # sidebar skips a linked input too). A field here would fight the wire.
@@ -1107,6 +1127,11 @@ def active_view():
     it to whichever chunk tree the node editor shows.
     """
     return _active_view
+
+
+#: Set by the add-on: makes the network in an operator's node editor the live one, given
+#: the operator's context. None outside the add-on (tests that drive a view directly).
+follow_editor = None
 
 
 def follow_hide_toggles(view=None) -> bool:
@@ -2248,6 +2273,8 @@ class USDCHUNKS_OT_add_node(bpy.types.Operator):
         return result
 
     def execute(self, context):
+        if follow_editor is not None:
+            follow_editor(context)
         view = active_view()
         if view is None:
             self.report({"WARNING"}, "no chunk network open")

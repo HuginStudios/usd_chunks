@@ -2136,6 +2136,57 @@ def test_showing_another_network_makes_it_live(tmp_path, addon_on, monkeypatch):
     assert set(chunk_prims(view.stage)) >= set(chunk_prims(Usd.Stage.Open(str(path))))
 
 
+def _two_editors(tmp_path, monkeypatch):
+    """Two node editors, each showing a network from the same file (same chunk paths);
+    the second opened is live."""
+    path, context = make_network(tmp_path / "twice.usda")
+    trees = []
+    for name in ("left", "right"):
+        tree = bpy.data.node_groups.new(name, bg.TREE_ID)
+        tree.chunk_network_path = str(path)
+        addon._open_stage(Usd.Stage.Open(str(path)), context_path=context, tree=tree)
+        trees.append(tree)
+    monkeypatch.setattr(addon, "_shown_chunk_trees", lambda: list(trees))
+    return trees
+
+
+def test_a_node_in_the_other_editor_has_no_chunk_from_the_live_network(tmp_path, addon_on, monkeypatch):
+    """By path alone, a node in the editor that is not live found the live network's chunk
+    of the same name: it drew that chunk's params and wrote edits into it."""
+    left, right = _two_editors(tmp_path, monkeypatch)
+    assert addon.get_view().tree == right
+    assert all(n.get_chunk() is not None for n in right.nodes if n.chunk_path)
+    assert all(n.get_chunk() is None for n in left.nodes), "not live: nothing to edit"
+
+
+def test_selecting_in_the_other_editor_makes_its_network_live(tmp_path, addon_on, monkeypatch):
+    """With two editors showing two networks, X on a node in the one not live said
+    "nothing to delete": the session stayed on the other network."""
+    left, right = _two_editors(tmp_path, monkeypatch)
+    addon._follow_shown_tree()  # the poll sees both selections
+    for node in left.nodes:
+        node.select = False
+    picked = next(n for n in left.nodes if n.chunk_path)
+    picked.select = True
+    name = picked.name  # the switch rebuilds the nodes: the handle goes stale
+
+    addon._follow_shown_tree()
+
+    view = addon.get_view()
+    assert view.tree == left
+    assert view.tree.nodes[name].get_chunk() is not None
+    assert view.tree.nodes[name].select, "the click that switched is kept"
+
+
+def test_an_operator_acts_on_the_network_in_its_own_editor(tmp_path, addon_on, monkeypatch):
+    """Delete, Shift+A and the rest read the live network, whichever editor they ran in."""
+    left, right = _two_editors(tmp_path, monkeypatch)
+    view = addon.get_view(SimpleNamespace(space_data=SimpleNamespace(node_tree=left)))
+    assert view.tree == left
+    assert addon.get_view(SimpleNamespace(space_data=SimpleNamespace(node_tree=left))) is view, \
+        "already live: no switch"
+
+
 def test_a_network_with_no_file_keeps_its_edits_while_another_is_live(tmp_path, addon_on):
     """New on a second network dropped the first one's edits when it had no file to go back to."""
     path, context = make_network(tmp_path / "untitled.usda")

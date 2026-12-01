@@ -230,11 +230,39 @@ def _run_due_calls() -> float:
     return _LATER_INTERVAL
 
 
-def get_view():
+def get_view(context=None):
+    """The live network's view. Given an operator's context, the network in that
+    operator's node editor is made live first (see follow_editor)."""
+    if context is not None:
+        follow_editor(context)
     return bg.active_view()
 
 
-def _open_stage(stage, context_path=None, tree=None) -> None:
+def follow_editor(context) -> None:
+    """Make the network in the node editor an operator runs in the live one.
+
+    One network is live at a time, and two node editors can show two networks. An
+    operator run in the other one acted on the live network instead: X there said
+    "nothing to delete", and Shift+A added the chunk to the network in the other editor.
+    """
+    tree = getattr(getattr(context, "space_data", None), "node_tree", None)
+    if tree is None or tree.bl_idname != bg.TREE_ID or not tree.chunk_network_initialized:
+        return
+    view = bg.active_view()
+    if view is not None and view.tree == tree:
+        return
+    _make_live(tree)
+
+
+def _make_live(tree) -> None:
+    """Switch the session to `tree`'s network, where it left off. The editor stays where
+    it is: the user is already looking at it."""
+    _open_stage(_stage_for_tree(tree), context_path=_parked_context.get(bg.tree_uid(tree)),
+                tree=tree, frame=False)
+    _seen_selection[bg.tree_uid(tree)] = _selection_of(tree)
+
+
+def _open_stage(stage, context_path=None, tree=None, frame=True) -> None:
     """Point the session at `stage` and rebuild the tree from it.
 
     `tree` overrides the usual `_active_tree()` guess -- needed by `_poll_new_trees`
@@ -283,7 +311,7 @@ def _open_stage(stage, context_path=None, tree=None) -> None:
     view.ensure_view()
     # From here on the network's USD rides along with Blender's undo steps.
     undo.track(view.tree, stage)
-    if view.tree is not None:
+    if frame and view.tree is not None:
         _frame_soon(view.tree)
 
 
@@ -427,13 +455,45 @@ def _follow_shown_tree() -> None:
     Picking another chunk tree in the editor's browse menu changed only what Blender drew:
     the session stayed on the newest network, so the older one showed nodes that nothing
     cooked, and a chunk added there went into the other network's stage.
+
+    With two editors showing two networks, the one the user is working in is made live:
+    a node selected in the other editor switches to its network.
     """
     shown = _shown_chunk_trees()
     view = get_view()
-    if not shown or (view is not None and view.tree in shown):
+    if _modal_running():
+        # A drag or a box-select in progress: a switch rebuilds the nodes under it.
+        return
+    live = view.tree if view is not None else None
+    touched = None
+    for tree in shown:
+        uid = bg.tree_uid(tree)
+        selection = _selection_of(tree)
+        if tree != live and uid in _seen_selection and _seen_selection[uid] != selection:
+            touched = tree
+        _seen_selection[uid] = selection
+    if touched is not None:
+        _make_live(touched)
+        return
+    if not shown or live in shown:
         return
     tree = shown[0]
     _open_stage(_stage_for_tree(tree), context_path=_parked_context.get(bg.tree_uid(tree)), tree=tree)
+
+
+#: What each chunk tree on screen had selected at the last poll, by tree uid. A change in
+#: a tree that is not live means the user is working there.
+_seen_selection: dict = {}
+
+
+def _selection_of(tree) -> frozenset:
+    return frozenset(n.name for n in tree.nodes if n.select)
+
+
+def _modal_running() -> bool:
+    """Whether any window is in a modal operator (a node drag, a box-select)."""
+    return any(getattr(window, "modal_operators", ())
+               for window in getattr(bpy.context.window_manager, "windows", ()))
 
 
 def _stage_for_tree(tree):
@@ -916,7 +976,7 @@ class USDCHUNKS_OT_save_network(bpy.types.Operator):
     save_as: bpy.props.BoolProperty(default=False, options={"SKIP_SAVE"})
 
     def invoke(self, context, event):
-        view = get_view()
+        view = get_view(context)
         tree = view.tree if view is not None else None
         path = tree.chunk_network_path if tree is not None else ""
         if path and not self.save_as:
@@ -927,7 +987,7 @@ class USDCHUNKS_OT_save_network(bpy.types.Operator):
         return {"RUNNING_MODAL"}
 
     def execute(self, context):
-        view = get_view()
+        view = get_view(context)
         if view is None:
             self.report({"WARNING"}, "no chunk network open")
             return {"CANCELLED"}
@@ -953,7 +1013,7 @@ class USDCHUNKS_OT_auto_layout(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context):
-        view = get_view()
+        view = get_view(context)
         if view is None:
             return {"CANCELLED"}
         view.pull_selection_from_tree()
@@ -971,7 +1031,7 @@ class USDCHUNKS_OT_set_view_slot(bpy.types.Operator):
     slot: bpy.props.IntProperty(default=1, min=0, max=2)
 
     def execute(self, context):
-        view = get_view()
+        view = get_view(context)
         if view is None:
             return {"CANCELLED"}
         view.set_active_slot(self.slot)
@@ -993,7 +1053,7 @@ class USDCHUNKS_OT_dive_into(bpy.types.Operator):
         return getattr(context.space_data, "tree_type", "") == bg.TREE_ID
 
     def execute(self, context):
-        view = get_view()
+        view = get_view(context)
         if view is None:
             return {"CANCELLED"}
         view.pull_selection_from_tree()
@@ -1046,7 +1106,7 @@ class USDCHUNKS_OT_publish_network(bpy.types.Operator):
         if chunk is None or not self.filepath:
             return {"CANCELLED"}
         chunk_stage.publish_network(chunk, self.filepath)
-        view = get_view()
+        view = get_view(context)
         if view is not None:
             view.reload()
         self.report({"INFO"}, f"published {self.filepath}")
@@ -1075,7 +1135,7 @@ class USDCHUNKS_OT_localise_network(bpy.types.Operator):
             return {"CANCELLED"}
         name = chunk.name
         chunk_stage.localise_network(chunk)
-        view = get_view()
+        view = get_view(context)
         if view is not None:
             view.reload()
         self.report({"INFO"}, f"localised {name}")
@@ -1112,7 +1172,7 @@ class USDCHUNKS_OT_dive_out(bpy.types.Operator):
         return getattr(context.space_data, "tree_type", "") == bg.TREE_ID
 
     def execute(self, context):
-        view = get_view()
+        view = get_view(context)
         if view is None:
             return {"CANCELLED"}
         view.dive_out()
@@ -1146,7 +1206,7 @@ class _ChunkTreeOperator(bpy.types.Operator):
         raise NotImplementedError
 
     def execute(self, context):
-        view = get_view()
+        view = get_view(context)
         if view is None:
             self.report({"WARNING"}, "no chunk network open")
             return {"CANCELLED"}
@@ -1727,6 +1787,8 @@ def register() -> None:
     if exit_pre is not None and forget_unloaded_modules not in exit_pre:
         exit_pre.append(forget_unloaded_modules)
     bg.register()
+    # Shift+A lives in nodegraph, and switching networks is the add-on's.
+    bg.follow_editor = follow_editor
     USDCHUNKS_AP_preferences.bl_idname = addon_package()
     for cls in dependencies.CLASSES + _CLASSES:
         bg._register_once(cls)
@@ -1779,6 +1841,7 @@ def register() -> None:
 
 
 def unregister() -> None:
+    bg.follow_editor = None
     exit_pre = getattr(bpy.app.handlers, "exit_pre", None)
     if exit_pre is not None and forget_unloaded_modules in exit_pre:
         exit_pre.remove(forget_unloaded_modules)
