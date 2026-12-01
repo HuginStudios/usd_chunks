@@ -8,8 +8,12 @@ from __future__ import annotations
 
 import pytest
 
-from usd_chunks import Scene, chunk_catalog, chunk_registry
+from usd_chunks import Scene, chunk_catalog, chunk_registry, shader_defs
 from usd_chunks.chunk_catalog import Entry, search
+
+# The MaterialX nodes are catalog entries only where USD has MaterialX: pip usd-core ships no usdMtlx.
+needs_mtlx = pytest.mark.skipif("mtlx" not in shader_defs.available_source_types(),
+                                reason="this USD has no MaterialX shader definitions (no usdMtlx plugin)")
 
 
 @pytest.fixture(scope="module")
@@ -56,9 +60,11 @@ def test_cube_still_lists_mesh(registry) -> None:
 
 
 @pytest.mark.parametrize("query, wanted", [
-    ("tint", "colorcorrect"), ("tint material", "colorcorrect"), ("brighten texture", "colorcorrect"),
-    ("colour correction", "colorcorrect"), ("color correction", "colorcorrect"), ("desaturate", "hsvadjust"),
-    ("weave", "noise3d"), ("semantic label", "semantics"),
+    *(pytest.param(q, w, marks=needs_mtlx) for q, w in [
+        ("tint", "colorcorrect"), ("tint material", "colorcorrect"), ("brighten texture", "colorcorrect"),
+        ("colour correction", "colorcorrect"), ("color correction", "colorcorrect"), ("desaturate", "hsvadjust"),
+        ("weave", "noise3d")]),
+    ("semantic label", "semantics"),
 ])
 def test_materialx_nodes_are_found_by_what_they_do(registry, query, wanted) -> None:
     """A MaterialX node's definition carries no documentation, so its entry used to say only
@@ -66,6 +72,7 @@ def test_materialx_nodes_are_found_by_what_they_do(registry, query, wanted) -> N
     assert wanted in _names(registry, query)[:3]
 
 
+@needs_mtlx
 def test_a_materialx_entry_says_what_it_does_and_which_node_it_is(registry) -> None:
     entry = chunk_catalog.find(registry, "colorcorrect")
     assert entry.summary.startswith("Colour correction")
@@ -78,6 +85,7 @@ def test_british_and_american_spellings_find_each_other() -> None:
     assert {e.name for e in search(rows, {}, "colour")} == {"paint", "dye"}
 
 
+@needs_mtlx
 def test_an_entry_whose_label_is_shared_is_listed_under_its_module(registry) -> None:
     """MaterialX's colour mix and its shading-layer mix are both "mix", so neither is a name
     scene.create knows; they used to be left out, and Mix and Multiply couldn't be found at all."""
@@ -90,6 +98,7 @@ def test_an_entry_whose_label_is_shared_is_listed_under_its_module(registry) -> 
     ("mix two colours", "ND_mix_color3"), ("multiply colour", "ND_multiply_color3"),
     ("position in object space", "ND_position_vector3"),
 ])
+@needs_mtlx
 def test_shared_and_input_nodes_are_found_by_task(registry, query, nodedef) -> None:
     found = [e.presets.get("nodedef") for e in chunk_catalog.entries(registry, query)[:3] if e.presets]
     assert nodedef in found
