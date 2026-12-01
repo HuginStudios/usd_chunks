@@ -31,6 +31,8 @@ This file starts with the first release; development before that is in the commi
   a handle is dragged" in `docs/fast-chunks.md`.
 
 ### Fixed
+- Blender: renaming a node with F2 renames its chunk. Only the node's label changed, so the
+  old name came back on the next rebuild and the saved network kept it.
 - Blender: Tab inside a group with no group selected goes back out, as Tab does in a
   Blender node group. It said "select a chunkgroup to dive into"; Ctrl+Tab still works.
 - Blender: undoing a group while inside it takes the editor back up to the graph that holds
