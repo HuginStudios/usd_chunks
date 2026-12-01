@@ -79,6 +79,13 @@ This file starts with the first release; development before that is in the commi
 - A list param's rows set from a script (`rows=[{"min": (0, 1, 0)}]`) give a vector its values; they
   were silently left at their defaults.
 
+- `usdchunks list` (and anything searching the chunk catalog) finds MaterialX nodes by what
+  they do: "tint", "brighten texture" or "colour correction" find Color Correct, "desaturate"
+  HSV Adjust. Their definitions carry no documentation, so only a node's own name found it.
+  Entries whose label is shared (MaterialX's Mix and Multiply, which are also shading-layer and
+  Math Ops entries) are listed under their module with their presets instead of left out, and
+  "hide part of an asset" or "set an attribute" find Mute Prim and Property Editor.
+  "colour" and "color" (and "grey" and "gray") now find each other.
 - Render: render products named for a frame (`frame.####.exr`, `frame.{frame}.exr`) get one
   file a frame. FrameRecorder writes a product to its name as it stands, so a frame range
   wrote every frame over one file called `frame.####.exr` -- while Render's Output listed
