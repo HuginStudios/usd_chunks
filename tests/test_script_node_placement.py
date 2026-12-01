@@ -118,6 +118,20 @@ def test_a_script_s_nodes_are_laid_out_when_it_saves(tmp_path) -> None:
     assert pos["trunk"][0] < pos["left"][0] < pos["join"][0]
 
 
+def test_a_script_s_output_is_laid_out_after_the_chain(tmp_path) -> None:
+    """set_output placed the Output beside its target before the save moved the target,
+    so it stayed at the far left and the layout lined the chain up to the right of it."""
+    path = tmp_path / "net.usda"
+    with Scene.new() as scene:
+        first = scene.create.transform(name="first")
+        last = scene.create.transform(first, name="last")
+        scene.set_output(last)
+        scene.save(str(path))
+    pos = _positions(path)
+    output = next(name for name in pos if name.startswith("Output"))
+    assert pos["first"][0] < pos["last"][0] < pos[output][0]
+
+
 def test_nodes_already_in_a_file_stay_where_they_are(tmp_path) -> None:
     first, second = tmp_path / "first.usda", tmp_path / "second.usda"
     with Scene.new() as scene:

@@ -31,6 +31,9 @@ This file starts with the first release; development before that is in the commi
   a handle is dragged" in `docs/fast-chunks.md`.
 
 ### Fixed
+- A network a script builds and saves opens with its Output at the end of the chain. The
+  Output was placed beside its chunk before the save laid the network out, so it opened at
+  the far left with a long wire looping back to it, and the chain started after it.
 - Opening a second network in a session no longer asks to install packages that are
   installed. The package cache was emptied on every stage reload and never listed again, so
   a chunk loading for the first time read numpy as missing: Blender asked to install the
