@@ -31,6 +31,9 @@ This file starts with the first release; development before that is in the commi
   a handle is dragged" in `docs/fast-chunks.md`.
 
 ### Fixed
+- Blender: undoing a group while inside it takes the editor back up to the graph that holds
+  it. The editor stayed inside the removed group, empty, with the chunks out of sight one
+  level up.
 - A colour or vector in a list row is saved with the file. A Wedge's Colour row lost its Min
   and Max Colour on save (the rows' arrays knew only numbers, text and booleans), so a
   `usdchunks sweep` sampled the whole colour cube instead of the range it was given.
