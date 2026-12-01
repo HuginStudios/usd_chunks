@@ -31,6 +31,10 @@ This file starts with the first release; development before that is in the commi
   a handle is dragged" in `docs/fast-chunks.md`.
 
 ### Fixed
+- Blender: with two node editors showing two networks, you can work in either. Selecting a
+  node, Shift+A or X in one makes its network the live one. Before, only the network opened
+  last was live: X in the other editor said "nothing to delete", its nodes showed
+  "<no chunk>", or, when the networks shared chunk names, the other network's params.
 - Opening a second network in a session no longer asks to install packages that are
   installed. The package cache was emptied on every stage reload and never listed again, so
   a chunk loading for the first time read numpy as missing: Blender asked to install the
