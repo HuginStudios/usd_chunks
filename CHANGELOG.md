@@ -31,6 +31,8 @@ This file starts with the first release; development before that is in the commi
   a handle is dragged" in `docs/fast-chunks.md`.
 
 ### Fixed
+- Blender: renaming a node with F2 renames its chunk. Only the node's label changed, so the
+  old name came back on the next rebuild and the saved network kept it.
 - Blender: with two node editors showing two networks, you can work in either. Selecting a
   node, Shift+A or X in one makes its network the live one. Before, only the network opened
   last was live: X in the other editor said "nothing to delete", its nodes showed
