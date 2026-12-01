@@ -31,6 +31,12 @@ This file starts with the first release; development before that is in the commi
   a handle is dragged" in `docs/fast-chunks.md`.
 
 ### Fixed
+- Undo no longer crashes Blender after grouping. Undoing a group (Ctrl+G, Tab in, Ctrl+Z,
+  then Ctrl+Z in the 3D view) could crash in USD ("Concurrent changes to layer(s)") and load
+  chunks twice: the chunks the undo took out or brought back were deleted, loaded and cooked
+  while USD was still handing the change round. An undo or redo now restores in one batch,
+  and the chunk system reacts once it is in. An undo that a chunk's cook complained about
+  no longer leaves the undo history a step behind.
 - Blender: renaming a node with F2 renames its chunk. Only the node's label changed, so the
   old name came back on the next rebuild and the saved network kept it.
 - Blender: Tab inside a group with no group selected goes back out, as Tab does in a

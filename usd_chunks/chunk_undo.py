@@ -25,12 +25,15 @@ so that one could stand in for it where a native build ships.
 """
 from __future__ import annotations
 
+import logging
 import uuid
 from collections.abc import Callable, Iterable
 
 from pxr import Sdf, Tf, Usd
 
-from usd_chunks import chunk_naming, chunk_registry
+from usd_chunks import chunk_cook, chunk_naming, chunk_registry, chunk_stage
+
+logger = logging.getLogger(__name__)
 
 #: Steps kept. A slider drag records one step per tick, so this is many drags deep; older
 #: steps are dropped and undo stops there.
@@ -342,20 +345,43 @@ class History(ChunkSpecs):
             for lid, path, _old, new in self.changes[step]:
                 writes[lid, path] = new
         self.restoring = True
+        written = False
         try:
-            with Sdf.ChangeBlock():
-                # Parents before children when making prims, children first when removing.
-                made = sorted((k for k, t in writes.items() if t is not None),
-                              key=lambda k: (k[1], k[0]))
-                for lid, path in made:
-                    self._put(lid, path, writes[lid, path])
-                gone = sorted((k for k, t in writes.items() if t is None),
-                              key=lambda k: (k[1], k[0]), reverse=True)
-                for lid, path in gone:
-                    self._put(lid, path, None)
+            # One batch round the whole restore: the chunk system only marks what the
+            # change reaches while USD hands it round, and loads, drops and cooks once the
+            # change block is done. Reacting inside the notice -- loading the chunks an undo
+            # brings back, deleting the ones it takes out, cooking -- edits the layers while
+            # USD is still delivering the change; with a second stage on the same layers
+            # (Blender has one) USD sees the edits out of order, reports "Concurrent
+            # changes to layer(s)" and crashed in Pcp on the next undo.
+            with chunk_cook.batched_solve():
+                try:
+                    with Sdf.ChangeBlock():
+                        # Parents before children when making prims, children first when
+                        # removing.
+                        made = sorted((k for k, t in writes.items() if t is not None),
+                                      key=lambda k: (k[1], k[0]))
+                        for lid, path in made:
+                            self._put(lid, path, writes[lid, path])
+                        gone = sorted((k for k, t in writes.items() if t is None),
+                                      key=lambda k: (k[1], k[0]), reverse=True)
+                        for lid, path in gone:
+                            self._put(lid, path, None)
+                        written = True
+                except Exception:  # noqa: BLE001 - after the writes it is a listener's, not ours
+                    if not written:
+                        raise
+                    # A listener complained while the change was handed round. The layers
+                    # are restored; the rest of the batch still has to run.
+                    logger.warning("undo: a listener failed while the restore was sent", exc_info=True)
+                if written:
+                    # Left at the old step, the next undo replayed from the wrong place
+                    # and loaded the chunks a second time.
+                    self.current = target
         finally:
             self.restoring = False
-        self.current = target
+        # Anything still queued (an undo with no batch end to run it).
+        chunk_stage.ChunkStageSync().drop_vanished()
         return True
 
 

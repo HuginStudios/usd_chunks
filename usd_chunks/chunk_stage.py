@@ -694,6 +694,9 @@ class ChunkStageSync(metaclass=RegistrySingleton):
         """
         self._stage = stage
         self._scene = scene
+        # Chunks whose prims left the stage, deleted once the notice that said so is done.
+        self._vanished: list = []
+        self._drop_scheduled = False
         self._reloading = False
         self._discarding = False
         self._loaded_stage = None
@@ -1486,6 +1489,40 @@ class ChunkStageSync(metaclass=RegistrySingleton):
                 gone.append((path, chunk))
         if not gone:
             return
+        # Not now: this runs inside the stage's ObjectsChanged notice, and deleting a chunk
+        # takes its layer out of the stack. Edits made while USD is still handing the change
+        # round reach a second stage on the same layers (a cook stage) out of order: USD
+        # reports "Concurrent changes to layer(s)" and Blender crashed in PcpPrimIndex on
+        # the next undo (group, dive, Ctrl+Z, then Ctrl+Z in the 3D view).
+        # An undo or redo restores inside a batch (chunk_undo.History.move_to): they go at
+        # its end. Anything else that takes a prim out (a layer reload) in an app goes on
+        # its next tick. In a script, with no batch and no tick to wait for, now, as always.
+        self._vanished.extend(gone)
+        if chunk_cook.defer_to_batch_end(("drop vanished chunks", id(self)), self.drop_vanished):
+            return
+        if getattr(self._scene, "is_app", False):
+            if not self._drop_scheduled:
+                self._drop_scheduled = True
+                self._scene.call_later(self.drop_vanished)
+            return
+        self.drop_vanished()
+
+    def drop_vanished(self) -> None:
+        """Delete the chunks whose prims left the stage (see _prune_vanished).
+
+        Queued to run after the change that removed them has been handed round. A host's
+        undo calls it as soon as the restore returns, so the graph it rebuilds next has no
+        chunk without a prim; calling it again, or with nothing queued, does nothing. A prim
+        that came back meanwhile (a redo before the queue ran) keeps its chunk.
+        """
+        self._drop_scheduled = False
+        gone, self._vanished = getattr(self, "_vanished", []), []
+        if not gone or not getattr(self, "_scene", None):
+            return
+        stage = self._scene.get_stage()
+        live = {id(c) for c in self._scene.get_chunks()}
+        gone = [(path, chunk) for path, chunk in gone
+                if id(chunk) in live and not (stage and stage.GetPrimAtPath(Sdf.Path(path)).IsValid())]
         gone.sort(key=lambda item: item[0].count("/"), reverse=True)
         was_reloading = self._reloading
         self._reloading = True
