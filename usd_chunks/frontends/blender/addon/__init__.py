@@ -1059,6 +1059,13 @@ class USDCHUNKS_OT_dive_into(bpy.types.Operator):
             return {"CANCELLED"}
         view.pull_selection_from_tree()
         targets = [p for p in view.selected_nodes if view.can_dive(p)]
+        inside = chunk_graph.parent_context(view.context, chunk_graph.contexts(view.stage))
+        if not targets and inside:
+            # Inside a group with no group selected, Tab goes back out, as Tab does in a
+            # Blender node group: it read "select a chunkgroup to dive into" and stayed put.
+            view.dive_out()
+            self.report({"INFO"}, view.status)
+            return {"FINISHED"}
         if not targets:
             # Nothing selected that can be dived, but the graph is one group and nothing
             # else: that group is what is meant. It is the shape every saved network has

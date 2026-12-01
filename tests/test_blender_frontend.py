@@ -502,6 +502,23 @@ def test_grouping_goes_through_the_shared_operation(view):
     assert bg.node_class_id("chunkgroup") in kinds
 
 
+def test_a_group_shown_that_leaves_the_stage_takes_the_editor_back_up(view):
+    """Ctrl+G, Tab into the group, Ctrl+Z: the undo removed the group and the editor stayed
+    inside it, empty, with the chunks back one level up and out of sight."""
+    outer = view.context
+    view.set_selection({_node(view, "Move").name})
+    view.group_selection()
+    group = next(n.name for n in view.tree.nodes if n.bl_idname == bg.node_class_id("chunkgroup"))
+    view.dive_into(group)
+    assert view.context == group
+    view.stage.RemovePrim(group)  # what the undo does to the group's prim
+
+    view.reload()
+
+    assert view.context == outer
+    assert "Ref" in [n.label for n in _chunk_nodes(view)]
+
+
 def test_a_pasted_param_wire_is_not_forced_to_exec(view):
     """rewire_pasted reads the real ports off the stage. The hand-built PortRefs that stood
     here typed every wire PORT_EXEC, so can_connect rejected each copied param wire and the
@@ -2722,6 +2739,23 @@ def test_diving_in_and_out_cooks_the_graph_on_screen(view, monkeypatch):
 
     paths = [chunk_stage.get_chunk_prim_path(c) if c is not None else None for c in focused]
     assert paths == [group, top]
+
+
+def test_tab_inside_a_group_with_no_group_selected_goes_back_out(view, monkeypatch):
+    """Tab in a Blender node group leaves it when no group node is selected. Here it said
+    "select a chunkgroup to dive into" and stayed: only Ctrl+Tab got back out."""
+    view.set_selection({_node(view, "Move").name})
+    view.group_selection()
+    group = next(p for p in view.prims if view.can_dive(p))
+    top = view.context
+    monkeypatch.setattr(addon, "get_view", lambda context=None: view)
+    op = SimpleNamespace(report=lambda *_a: None)
+
+    assert addon.USDCHUNKS_OT_dive_into.execute(op, None) == {"FINISHED"}, "the one group at the top"
+    assert view.context == group
+    view.set_selection(set())
+    assert addon.USDCHUNKS_OT_dive_into.execute(op, None) == {"FINISHED"}
+    assert view.context == top
 
 
 # ---------------------------------------------------------------------------

@@ -1527,6 +1527,7 @@ class BlenderGraphView:
         # leave their chunks flagged SELECTED where the inner graph's X could reach them.
         tree_selected = ({n.name for n in self.tree.nodes if n.select}
                          if self.tree is not None else None)
+        self._leave_a_graph_that_is_gone()
         self.ensure_view()
         self.prims, self.ports, self.edges = chunk_graph.read_graph(
             self.stage, self.context, self.chunks)
@@ -1544,6 +1545,22 @@ class BlenderGraphView:
         # reloaded on its own -- create_chunk, delete_selected and the rest all do.
         self._dirty.clear()
         self._reload_pending = False
+
+    def _leave_a_graph_that_is_gone(self) -> None:
+        """Step up to the nearest graph that still exists when the one shown has left the stage.
+
+        Ctrl+G, Tab into the new group, then Ctrl+Z: the undo removed the group, and the
+        editor stayed inside it, empty, with no way back but Ctrl+Tab -- and the chunks it
+        had held were back one level up, out of sight.
+        """
+        if not self.context or self.context == chunk_graph.CHUNKS_ROOT:
+            return
+        prim = self.stage.GetPrimAtPath(self.context)
+        if prim and prim.IsActive():
+            return
+        parent = chunk_graph.parent_context(self.context, chunk_graph.contexts(self.stage))
+        self.context = parent or chunk_graph.default_context(self.stage)
+        self.status = f"the group shown is gone; back to {self.context.rsplit('/', 1)[-1]}"
 
     def _rebuild_tree(self) -> None:
         """Discard and re-make the nodes.
