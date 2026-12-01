@@ -258,6 +258,16 @@ _LIST_VT_MAP = {
     str: Vt.StringArray,
 }
 
+#: List rows of tuples -- a colour or a vector in each row -- as (Sdf array type, Vt array).
+_LIST_VECTOR_MAP = {
+    (float, 2): (Sdf.ValueTypeNames.Float2Array, Vt.Vec2fArray),
+    (float, 3): (Sdf.ValueTypeNames.Float3Array, Vt.Vec3fArray),
+    (float, 4): (Sdf.ValueTypeNames.Float4Array, Vt.Vec4fArray),
+    (int, 2): (Sdf.ValueTypeNames.Int2Array, Vt.Vec2iArray),
+    (int, 3): (Sdf.ValueTypeNames.Int3Array, Vt.Vec3iArray),
+    (int, 4): (Sdf.ValueTypeNames.Int4Array, Vt.Vec4iArray),
+}
+
 
 def _sdf_vector_type(val: tuple) -> tuple:
     """Return (Sdf type, Gf value) for a vector tuple, or (None, None) if unsupported."""
@@ -271,10 +281,25 @@ def _sdf_vector_type(val: tuple) -> tuple:
     return sdf_type, gf_cls(*[v if v is not None else 0 for v in val])
 
 
-def _sdf_type_and_value(val):
-    """Return (Sdf value type, USD-safe value) for val, or (None, None) if unsupported."""
+def _sdf_type_and_value(val, colour: bool = False):
+    """Return (Sdf value type, USD-safe value) for val, or (None, None) if unsupported.
+
+    `colour` types a list of 3-tuples as color3f[] rather than float3[]: a ColorPicker row.
+    """
     if isinstance(val, tuple):
         return _sdf_vector_type(val)
+    if isinstance(val, list) and val and isinstance(val[0], tuple):
+        # A colour or vector per row. It was skipped -- no entry for tuple -- so a Wedge's
+        # Colour row lost its Min and Max Colour on save.
+        width = len(val[0])
+        elem = float if any(isinstance(v, float) for row in val for v in row) else int
+        if colour and width == 3:
+            return Sdf.ValueTypeNames.Color3fArray, Vt.Vec3fArray([tuple(float(v) for v in row) for row in val])
+        entry = _LIST_VECTOR_MAP.get((elem, width))
+        if entry is None or any(len(row) != width for row in val):
+            return None, None
+        sdf_type, vt_cls = entry
+        return sdf_type, vt_cls([tuple(elem(v) for v in row) for row in val])
     if isinstance(val, list):
         elem_type = type(val[0]) if val else str
         sdf_type = _LIST_SDF_TYPE_MAP.get(elem_type)
@@ -2162,7 +2187,9 @@ class ChunkStageSync(metaclass=RegistrySingleton):
         ]
         if not values:
             return
-        sdf_type, usd_value = _sdf_type_and_value(values)
+        values = [tuple(v) if isinstance(v, list) else v for v in values]
+        is_colour = proxy_param.evaluate_type() == ChunkFlags.ParamType.COLOR_PICKER
+        sdf_type, usd_value = _sdf_type_and_value(values, colour=is_colour)
         if sdf_type is None:
             return
         attr_name = f"{_INPUTS_PREFIX}{lg_path.replace('.', ':')}:{template_name}"

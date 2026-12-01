@@ -35,6 +35,12 @@ This file starts with the first release; development before that is in the commi
   node, Shift+A or X in one makes its network the live one. Before, only the network opened
   last was live: X in the other editor said "nothing to delete", its nodes showed
   "<no chunk>", or, when the networks shared chunk names, the other network's params.
+- A network a script builds and saves opens with its Output at the end of the chain. The
+  Output was placed beside its chunk before the save laid the network out, so it opened at
+  the far left with a long wire looping back to it, and the chain started after it.
+- A colour or vector in a list row is saved with the file. A Wedge's Colour row lost its Min
+  and Max Colour on save (the rows' arrays knew only numbers, text and booleans), so a
+  `usdchunks sweep` sampled the whole colour cube instead of the range it was given.
 - Opening a second network in a session no longer asks to install packages that are
   installed. The package cache was emptied on every stage reload and never listed again, so
   a chunk loading for the first time read numpy as missing: Blender asked to install the
@@ -77,6 +83,13 @@ This file starts with the first release; development before that is in the commi
 - A list param's rows set from a script (`rows=[{"min": (0, 1, 0)}]`) give a vector its values; they
   were silently left at their defaults.
 
+- `usdchunks list` (and anything searching the chunk catalog) finds MaterialX nodes by what
+  they do: "tint", "brighten texture" or "colour correction" find Color Correct, "desaturate"
+  HSV Adjust. Their definitions carry no documentation, so only a node's own name found it.
+  Entries whose label is shared (MaterialX's Mix and Multiply, which are also shading-layer and
+  Math Ops entries) are listed under their module with their presets instead of left out, and
+  "hide part of an asset" or "set an attribute" find Mute Prim and Property Editor.
+  "colour" and "color" (and "grey" and "gray") now find each other.
 - Render: render products named for a frame (`frame.####.exr`, `frame.{frame}.exr`) get one
   file a frame. FrameRecorder writes a product to its name as it stands, so a frame range
   wrote every frame over one file called `frame.####.exr` -- while Render's Output listed
