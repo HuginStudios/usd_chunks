@@ -1176,6 +1176,49 @@ def follow_hide_toggles(view=None) -> bool:
     return changed
 
 
+def follow_renames(view=None) -> bool:
+    """Take a node renamed with F2 (or the sidebar's Label) onto its chunk.
+
+    F2 sets node.label and nothing else: no operator, no update(). The chunk kept its name,
+    so the next reload drew the old name again and a save kept it. Here a label that
+    differs from the chunk's name renames the chunk, as Qt's Rename does (setting `name`
+    renames the prim and patches the expressions that point at it). An emptied label is
+    put back, not taken as a name.
+
+    Called from the add-on's poll, as follow_hide_toggles is.
+
+    Args:
+        view: The view to check. Defaults to the live one.
+
+    Returns:
+        True when a chunk was renamed.
+    """
+    view = view or active_view()
+    tree = view.tree if view is not None else None
+    if tree is None or view._flush_scheduled or view._reload_pending:
+        return False
+    renamed, restore = False, False
+    for node in list(tree.nodes):
+        chunk = view.chunks.get(node.name)
+        prim = view.prims.get(node.name)
+        if chunk is None or prim is None:
+            continue
+        label = node.label.strip()
+        if label == chunk_graph.node_label(prim):
+            continue
+        if not label:
+            restore = True
+            continue
+        chunk.name = label
+        renamed = True
+    if renamed:
+        view.chunks = {chunk_stage.get_chunk_prim_path(c): c for c in view.scene.get_chunks()}
+    if renamed or restore:
+        view.reload()
+        tag_redraw()
+    return renamed
+
+
 #: The ID property naming a chunk tree for good: a tree is found by name first, and by
 #: this when the name has changed.
 TREE_UID = "usd_chunks_uid"

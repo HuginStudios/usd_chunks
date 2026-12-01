@@ -801,6 +801,33 @@ def test_blenders_own_collapse_arrow_opens_and_folds_the_params(view):
     assert _node(view, "Move").hide, "folded with the arrow survives a reload"
 
 
+def test_f2_renames_the_chunk_and_the_name_survives_a_rebuild(view):
+    """F2 sets node.label and nothing else. The chunk kept its name, so the next reload
+    drew the old name again and a save kept it."""
+    _flush(view)
+    _node(view, "Move").label = "Lift"
+
+    assert bg.follow_renames(view)
+
+    assert "Lift" in [c.name for c in view.scene.get_chunks()]
+    view.reload()
+    assert sorted(n.label for n in _chunk_nodes(view)) == ["Lift", "Ref"]
+    lift = view.prims[_node(view, "Lift").name]
+    ref = view.prims[_node(view, "Ref").name]
+    assert lift.GetAttribute("inputs:chunk").GetConnections() == [ref.GetPath().AppendProperty("outputs:chunk")], \
+        "still wired below Ref"
+
+
+def test_an_emptied_label_is_put_back_not_taken_as_a_name(view):
+    _flush(view)
+    _node(view, "Move").label = ""
+
+    assert not bg.follow_renames(view)
+
+    assert "Move" in [c.name for c in view.scene.get_chunks()]
+    assert sorted(n.label for n in _chunk_nodes(view)) == ["Move", "Ref"]
+
+
 def test_a_collapse_from_the_model_is_not_taken_back_before_the_tree_catches_up(view):
     """A collapse made on the chunk (a script, undo) reaches node.hide on the next flush.
     Until then the two disagree, and that is the tree lagging, not the arrow: the poll must
@@ -2712,6 +2739,23 @@ def test_diving_in_and_out_cooks_the_graph_on_screen(view, monkeypatch):
 
     paths = [chunk_stage.get_chunk_prim_path(c) if c is not None else None for c in focused]
     assert paths == [group, top]
+
+
+def test_tab_inside_a_group_with_no_group_selected_goes_back_out(view, monkeypatch):
+    """Tab in a Blender node group leaves it when no group node is selected. Here it said
+    "select a chunkgroup to dive into" and stayed: only Ctrl+Tab got back out."""
+    view.set_selection({_node(view, "Move").name})
+    view.group_selection()
+    group = next(p for p in view.prims if view.can_dive(p))
+    top = view.context
+    monkeypatch.setattr(addon, "get_view", lambda context=None: view)
+    op = SimpleNamespace(report=lambda *_a: None)
+
+    assert addon.USDCHUNKS_OT_dive_into.execute(op, None) == {"FINISHED"}, "the one group at the top"
+    assert view.context == group
+    view.set_selection(set())
+    assert addon.USDCHUNKS_OT_dive_into.execute(op, None) == {"FINISHED"}
+    assert view.context == top
 
 
 # ---------------------------------------------------------------------------

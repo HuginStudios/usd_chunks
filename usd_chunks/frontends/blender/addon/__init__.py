@@ -398,6 +398,7 @@ def _poll_new_trees() -> float:
             _open_stage(_stage_for_tree(tree), tree=tree)
         _follow_shown_tree()
         bg.follow_hide_toggles()
+        bg.follow_renames()
     except Exception:  # a timer that raises is unregistered for good
         logger.exception("usd_chunks: could not switch to the chunk network on screen")
     return 0.1  # reschedule in 0.1s -- this is the latency between "+ New" and Shift+A working
@@ -1058,6 +1059,13 @@ class USDCHUNKS_OT_dive_into(bpy.types.Operator):
             return {"CANCELLED"}
         view.pull_selection_from_tree()
         targets = [p for p in view.selected_nodes if view.can_dive(p)]
+        inside = chunk_graph.parent_context(view.context, chunk_graph.contexts(view.stage))
+        if not targets and inside:
+            # Inside a group with no group selected, Tab goes back out, as Tab does in a
+            # Blender node group: it read "select a chunkgroup to dive into" and stayed put.
+            view.dive_out()
+            self.report({"INFO"}, view.status)
+            return {"FINISHED"}
         if not targets:
             # Nothing selected that can be dived, but the graph is one group and nothing
             # else: that group is what is meant. It is the shape every saved network has

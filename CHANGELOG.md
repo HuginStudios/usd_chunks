@@ -37,6 +37,10 @@ This file starts with the first release; development before that is in the commi
   while USD was still handing the change round. An undo or redo now restores in one batch,
   and the chunk system reacts once it is in. An undo that a chunk's cook complained about
   no longer leaves the undo history a step behind.
+- Blender: renaming a node with F2 renames its chunk. Only the node's label changed, so the
+  old name came back on the next rebuild and the saved network kept it.
+- Blender: Tab inside a group with no group selected goes back out, as Tab does in a
+  Blender node group. It said "select a chunkgroup to dive into"; Ctrl+Tab still works.
 - Blender: undoing a group while inside it takes the editor back up to the graph that holds
   it. The editor stayed inside the removed group, empty, with the chunks out of sight one
   level up.
