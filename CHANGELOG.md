@@ -31,6 +31,12 @@ This file starts with the first release; development before that is in the commi
   a handle is dragged" in `docs/fast-chunks.md`.
 
 ### Fixed
+- Undo no longer crashes Blender after grouping. Undoing a group (Ctrl+G, Tab in, Ctrl+Z,
+  then Ctrl+Z in the 3D view) could crash in USD ("Concurrent changes to layer(s)") and load
+  chunks twice: the chunks the undo took out or brought back were deleted, loaded and cooked
+  while USD was still handing the change round. An undo or redo now restores in one batch,
+  and the chunk system reacts once it is in. An undo that a chunk's cook complained about
+  no longer leaves the undo history a step behind.
 - Blender: undoing a group while inside it takes the editor back up to the graph that holds
   it. The editor stayed inside the removed group, empty, with the chunks out of sight one
   level up.
