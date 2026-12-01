@@ -31,6 +31,10 @@ This file starts with the first release; development before that is in the commi
   a handle is dragged" in `docs/fast-chunks.md`.
 
 ### Fixed
+- Blender: with two node editors showing two networks, you can work in either. Selecting a
+  node, Shift+A or X in one makes its network the live one. Before, only the network opened
+  last was live: X in the other editor said "nothing to delete", its nodes showed
+  "<no chunk>", or, when the networks shared chunk names, the other network's params.
 - A network a script builds and saves opens with its Output at the end of the chain. The
   Output was placed beside its chunk before the save laid the network out, so it opened at
   the far left with a long wire looping back to it, and the chain started after it.
