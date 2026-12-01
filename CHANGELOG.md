@@ -31,6 +31,9 @@ This file starts with the first release; development before that is in the commi
   a handle is dragged" in `docs/fast-chunks.md`.
 
 ### Fixed
+- A network a script builds and saves opens with its Output at the end of the chain. The
+  Output was placed beside its chunk before the save laid the network out, so it opened at
+  the far left with a long wire looping back to it, and the chain started after it.
 - A colour or vector in a list row is saved with the file. A Wedge's Colour row lost its Min
   and Max Colour on save (the rows' arrays knew only numbers, text and booleans), so a
   `usdchunks sweep` sampled the whole colour cube instead of the range it was given.
