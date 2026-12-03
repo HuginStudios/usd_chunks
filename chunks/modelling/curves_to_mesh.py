@@ -523,7 +523,9 @@ def build_mesh(strands, kind, basis, sides: int, per_segment: int,
         ring = line[:, None, :] + radial * radii[:, None, None]
         u = (angles / (2.0 * np.pi)) * tiles_around
         cols, across = sides + 1, sides
-        faces = _quads(counts, cols, across)
+        # Wound around then along, so each face points out of the tube (along then around
+        # points in: tangent x binormal is minus the radial direction).
+        faces = _quads(counts, cols, across)[:, ::-1]
 
     st = np.stack([
         np.broadcast_to(u[None, :], (len(line), cols)),
