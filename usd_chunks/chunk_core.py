@@ -143,6 +143,34 @@ def preview_cook(node: ChunkBase) -> bool:
     return dragging
 
 
+def key_source(param):
+    """The param whose keys animate `param`: itself, or -- when its value is a plain wire to
+    another param, `@Motion.reach@` -- that param's key source.
+
+    How one chunk animates another: the keys live on one param, and the params they animate
+    are wired to it. A chunk baking frames asks for its keys here, not on the param itself
+    (chunk.value_at does), and a handle dragged on a wired param keys the source.
+
+    ``` py
+    keys = chunk.get_keys(chunk.key_source(node.get_param("target")))
+    ```
+    """
+    seen = {id(param)}
+    while True:
+        raw = getattr(param, "raw_value", None)
+        if not isinstance(raw, str):
+            return param
+        tokens = chunk_utils.parse_expression(raw)
+        if len(tokens) != 1 or raw.strip() != f"@{tokens[0][0]}.{tokens[0][1]}@":
+            return param  # arithmetic or text around the ref: not a wire to keys
+        resolve = getattr(param, "_resolve_expression_ref", None)
+        ref = resolve(*tokens[0]) if resolve else None
+        if ref is None or id(ref) in seen:
+            return param
+        seen.add(id(ref))
+        param = ref
+
+
 def _cook_previewed() -> None:
     """The drags have all ended: cook in full every chunk whose last cook was a preview.
 
@@ -157,6 +185,12 @@ def _cook_previewed() -> None:
     with chunk_cook.batched_solve():
         for chunk in previewed:
             chunk.execute()
+
+
+#: Where params' keys live: the class chunk_stage sets here when it is imported
+#: (ChunkStageSync), so chunk.set_key and its kin reach it without importing it -- it imports
+#: chunk. None until then.
+KEY_STORE: Any = None
 
 _ATTRS_SUPPORT_CONVERTER = ATTRS_VERSION >= (24, 1)  # type: ignore
 _ATTRS_SUPPORT_INSPECT = ATTRS_VERSION >= (25, 4)  # type: ignore

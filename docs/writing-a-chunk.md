@@ -364,6 +364,27 @@ stack always cooks. So does a module that sets `cook_on_open=True`.
 
 To switch it off, set [`USD_CHUNKS_OPEN_CACHE=0`](install.md#environment-variables).
 
+### Baking keyed params
+
+A param can carry keys ([Key params](scripting.md#key-params)). A chunk that bakes a frame
+range reads them through the param's key source, so a param wired to a keyed one counts as
+keyed too:
+
+``` py
+def execute(node):
+    param = node.get_param("height")
+    keys = chunk.get_keys(chunk.key_source(param))
+    if not keys:
+        ...  # not keyed: author param.value, as usual
+    for frame in range(int(keys[0][0]), int(keys[-1][0]) + 1):
+        height = chunk.value_at(param, frame)   # linear between keys, held outside them
+        ...
+```
+
+`chunk.key_value(keys, frame)` gives the same for keys you already hold. Write the frames
+with `sim_bake.write_samples`, which authors them all in one change. Keys are not read live
+as the timeline plays yet: a chunk bakes its range when it cooks.
+
 ### Long bakes: `sim_bake`
 
 A simulation that takes seconds or minutes must not stop the host. Write the bake as a

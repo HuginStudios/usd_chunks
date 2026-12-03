@@ -17,6 +17,7 @@ from usd_chunks.frontends.qt import window_state as chunk_window_state
 from usd_chunks.frontends.qt import layer_stack as chunk_qt_layer_stack
 from usd_chunks.frontends.qt import undo as chunk_qt_undo
 from usd_chunks.frontends.qt import autosave as chunk_qt_autosave
+from usd_chunks.frontends.qt import widgets as chunk_qt_widgets
 from usd_chunks import chunk_stage
 
 
@@ -186,8 +187,16 @@ class UsdviewScene(chunk_scene.SceneSender):
             QtGui.QKeySequence("Shift+F"), self.usdviewAPI.qMainWindow, self.look_at_selection
         )
 
+        # A keyed param's field is brighter on a key's own frame: re-marked as the timeline
+        # moves, scrubbed or played. The slider is what every frame change goes through.
+        app_ctrl = getattr(self.usdviewAPI, "_UsdviewApi__appController", None)
+        frame_slider = getattr(getattr(app_ctrl, "_ui", None), "frameSlider", None)
+        if frame_slider is not None:
+            frame_slider.valueChanged.connect(lambda _index: chunk_qt_widgets.refresh_key_marks())
+
     def get_current_frame(self) -> float:
-        # usdview keeps a Usd.TimeCode, which float() refuses.
+        # usdview keeps a Usd.TimeCode, which float() refuses: the keyed-row marks and a
+        # drag's auto-key both read the frame that way, and both did nothing in usdview.
         return self.usdviewAPI.dataModel.currentFrame.GetValue()
 
     def get_end_frame(self) -> float:

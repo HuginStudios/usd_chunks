@@ -32,6 +32,7 @@ from typing import Any
 import attrs
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdUI
 
+from usd_chunks import chunk_cook
 from usd_chunks import chunk_core as core
 from usd_chunks import chunk_naming
 from usd_chunks import chunk_notice
@@ -75,6 +76,7 @@ class GizmoDesc:
     editmode: tuple = (core.GIZMO_DEFAULT_EDIT_MODE,)
     offset: tuple | None = None   # where the handle sits relative to the anchor
     size: float | None = None     # relative size hint; None means the host decides
+    marker: str | None = None     # a manipulator drawn as this shape while its chunk is selected
 
 
 # ---------------------------------------------------------------------------
@@ -528,6 +530,8 @@ def _record_matches(prim: Usd.Prim, chunk: core.ChunkBase, gizmo) -> bool:
 
     if token("type") != gizmo.type or token("axis") != gizmo.axis:
         return False
+    if token("marker") != getattr(gizmo, "marker", None):
+        return False
     literal = str(gizmo.anchor).startswith("/")
     if literal != (token("anchorSource") is None):
         return False
@@ -616,6 +620,8 @@ def _author_one(stage: Usd.Stage, prim: Usd.Prim, chunk: core.ChunkBase, gizmo) 
         _uniform_token(prim, _attr_name(gizmo.name, "axis")).Set(gizmo.axis)
     if gizmo.space and gizmo.space != "local":
         _uniform_token(prim, _attr_name(gizmo.name, "space")).Set(gizmo.space)
+    if getattr(gizmo, "marker", None):
+        _uniform_token(prim, _attr_name(gizmo.name, "marker")).Set(gizmo.marker)
 
     _author_offset(prim, chunk, gizmo)
 
@@ -762,6 +768,7 @@ def _read_gizmos(prim: Usd.Prim, chunk=None) -> list:
         modes = tuple(mode_attr.Get() or ()) if mode_attr else ()
         offset_attr = prim.GetAttribute(_attr_name(name, "offset"))
         size_attr = prim.GetAttribute(_attr_name(name, "size"))
+        marker_attr = prim.GetAttribute(_attr_name(name, "marker"))
         offset = offset_attr.Get() if offset_attr else None
         size = size_attr.Get() if size_attr else None
 
@@ -778,6 +785,7 @@ def _read_gizmos(prim: Usd.Prim, chunk=None) -> list:
             editmode=modes or (core.GIZMO_DEFAULT_EDIT_MODE,),
             offset=tuple(offset) if offset is not None else None,
             size=float(size) if size is not None else None,
+            marker=(marker_attr.Get() if marker_attr else None) or None,
         ))
     return descs
 
@@ -1749,8 +1757,84 @@ core.GIZMO_START_HOOKS.append(_drag_started)
 core.GIZMO_STOP_HOOKS.append(_drag_stopped)
 
 
+def _keyed_params(chunk: core.ChunkBase) -> list:
+    """The chunk's params a drag has to key rather than set: (param, its value now, its raw
+    value now, its key source). A keyed param is its own source; a param wired to another
+    (core.key_source) has that one's, keyed or not. Empty when there
+    are none or there is no key store."""
+    store = core.KEY_STORE
+    if store is None:
+        return []
+    found = []
+    # Vectors too, which _iter_chunk_params leaves to _iter_chunk_vectors: a keyed position
+    # is one.
+    for _path, param in itertools.chain(chunk_stage._iter_chunk_params(chunk),
+                                        chunk_stage._iter_chunk_vectors(chunk)):
+        source = core.key_source(param)
+        if source is not param or store().param_keys(chunk, param):
+            found.append((param, param.value, param.raw_value, source))
+    return found
+
+
+def _current_frame(chunk: core.ChunkBase) -> float | None:
+    """The host's current frame, or None when there is no host to ask."""
+    scene = chunk.get_scene()
+    try:
+        frame = float(scene.get_current_frame()) if scene is not None else None
+    except (NotImplementedError, TypeError, ValueError):
+        return None
+    # The default time (NaN) is no frame to key at.
+    return frame if frame is not None and math.isfinite(frame) else None
+
+
+def _key_what_moved(keyed: list, frame: float | None) -> None:
+    """Auto-key: a param the drag moved is keyed at the current frame, on its key source, with
+    the value it was moved to; the param itself goes back to what it was.
+
+    A keyed param's samples override its slider, so a drag that only sets the slider moves
+    nothing on screen: dragging a keyed path up or down did nothing. Keyed, it moves the
+    curve where the playhead is, as an animator expects; the slider stays the value the
+    chunk shows at the default time, as set_key leaves it.
+
+    A param wired to another keeps its wire -- the drag wrote a number over
+    it -- and the channel takes the move: keyed at the frame if it is keyed, set if not, or
+    with no frame to key at.
+    """
+    store = core.KEY_STORE()
+    for param, before, raw, source in keyed:
+        moved = param.value
+        if moved == before:
+            continue
+        wired = source is not param
+        if wired:
+            param.value = raw  # the wire back
+        owner = source.get_chunk()
+        if frame is not None and owner is not None and store.param_keys(owner, source) \
+                and store.set_param_key(owner, source, frame, moved):
+            source.get_attribute_sender("value").execute()
+        elif wired:
+            source.value = moved
+        else:
+            continue  # its own keys, no frame: the drag set the slider, as it always has
+        if not wired:
+            param.value = before
+            param.get_attribute_sender("value").execute()
+
+
 def _write(chunk: core.ChunkBase, gizmo, value: Any) -> None:
-    """apply_bindings' write: through a solve hook, or into the driver params."""
+    """apply_bindings' write: through a solve hook, or into the driver params. A keyed param
+    the write moves is keyed at the current frame instead, and a wired one moves its source
+    (_key_what_moved), all in one cook."""
+    keyed = _keyed_params(chunk)
+    if not keyed:
+        _write_params(chunk, gizmo, value)
+        return
+    with chunk_cook.batched_solve():
+        _write_params(chunk, gizmo, value)
+        _key_what_moved(keyed, _current_frame(chunk))
+
+
+def _write_params(chunk: core.ChunkBase, gizmo, value: Any) -> None:
     name = gizmo.name
     if _dispatch_solve_hook(chunk, name, value):
         chunk.send_self(chunk_notice.ChunkNoticeAlias.GIZMO_CHANGED, name)

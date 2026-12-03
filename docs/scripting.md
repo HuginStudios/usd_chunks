@@ -163,6 +163,38 @@ with chunk.change_block():
 
 Blocks can nest. An inner block joins the outermost one.
 
+## Key params
+
+A number or vector param can be keyed: set its value at a frame, and a chunk that reads the
+keys animates between them. This is a first step towards animation in chunks. Keys are
+stored as time samples on the param's `inputs:` attribute, beside its value, so they are
+saved in the network. The value you see in the param's field stays its value at the default
+time.
+
+``` py
+from usd_chunks import chunk
+
+tx = mover.get_param("tx")
+chunk.set_key(tx, 1, 0.0)
+chunk.set_key(tx, 48, 2.5)
+chunk.get_keys(tx)        # [(1.0, 0.0), (48.0, 2.5)]
+chunk.is_keyed(tx)        # True
+chunk.clear_key(tx, 48)   # one key
+chunk.clear_keys(tx)      # all of them
+```
+
+Keying cooks the chunk again, as a new value does. Transform bakes its keyed translate,
+rotate and scale across the keyed range, and Pose Articulation bakes its keyed joints, with
+their drive targets, so a solver downstream follows them.
+
+A param wired to another with a plain `@Node.param@` takes that param's keys: key one param,
+and every param wired to it is animated with it.
+
+In the UI a keyed param's field is green, brighter on one of its key frames, with the key
+frames as its tooltip. Right-click it for Set Key, Clear Key and Clear All Keys at the current
+frame. Dragging a keyed param's handle in the viewport keys it at the current frame. On a
+wired param it keys the param the wire comes from, and the wire stays.
+
 ## Connect chunks
 
 There are two kinds of wire, the same two the graph draws.

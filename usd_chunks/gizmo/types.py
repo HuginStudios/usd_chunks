@@ -117,6 +117,12 @@ class GizmoBase:
             also what lets a native host build a real linear handle.
         space (str): "local" or "world".
         editmode (tuple[str, ...]): When the host should show the handle.
+        marker (str | None): A manipulator (translate, rotate, scale) drawn as this shape
+            ("cube" or "sphere") at its anchor whenever its chunk is selected, like a
+            one-number handle -- there to see and click, so a host makes it the active
+            manipulator on a click. None: shown only on its prim, the usual way. For a
+            handle on a target the chunk authors (a locator it makes), which is
+            otherwise invisible until selected and has nothing in the scene to click.
     """
 
     name: str
@@ -129,6 +135,7 @@ class GizmoBase:
     editmode: Any = (GIZMO_DEFAULT_EDIT_MODE,)
     offset: Any = None
     size: float | None = None
+    marker: str | None = None
 
     def __attrs_post_init__(self) -> None:
         """Validate the declaration at construction, so a bad one fails at chunk load.
@@ -189,3 +196,14 @@ class GizmoBase:
                     f"Gizmo {self.name!r}: unknown editmode {mode!r}. Known modes: {sorted(GIZMO_EDIT_MODES)}"
                 )
         self.editmode = editmode
+
+        if self.marker is not None:
+            if self.type not in GIZMO_MANIPULATOR_TYPES:
+                raise ValueError(
+                    f"Gizmo {self.name!r}: marker is for a manipulator {sorted(GIZMO_MANIPULATOR_TYPES)}, "
+                    f"not {self.type!r} -- a shape handle is drawn as its shape already"
+                )
+            if self.marker not in GIZMO_SHAPE_TYPES:
+                raise ValueError(
+                    f"Gizmo {self.name!r}: unknown marker {self.marker!r}. Known markers: {sorted(GIZMO_SHAPE_TYPES)}"
+                )
