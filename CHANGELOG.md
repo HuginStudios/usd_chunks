@@ -9,6 +9,12 @@ This file starts with the first release; development before that is in the commi
 
 ## [Unreleased]
 
+### Fixed
+
+- Curves to Mesh's tubes face outward. They were built inside out: they shaded dark in a
+  renderer that lights one side, and a displacement or anything else that moves points along
+  their normals pushed them inward. Ribbons are unchanged.
+
 ## [1.0.0-rc.3] - 2026-12-01
 
 ### Added
