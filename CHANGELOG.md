@@ -11,6 +11,34 @@ This file starts with the first release; development before that is in the commi
 
 ### Added
 
+- Keys on params, a first step towards animation in chunks: `chunk.set_key(param, frame,
+  value)`, `chunk.get_keys`, `chunk.is_keyed`, `chunk.clear_key(param, frame)` and
+  `chunk.clear_keys`, on number and vector params. Keys are time samples on the param's
+  `inputs:` attribute, beside its value, so they are saved in the network. Keying cooks the
+  chunk again, as a new value does. See "Key params" in `docs/scripting.md`.
+- `chunk.key_source(param)` and `chunk.value_at(param, frame)`: a param wired to another with
+  a plain `@Node.param@` takes that one's keys, so one keyed param can animate many.
+  `chunk.key_value(keys, frame)` gives the value keys hold at a frame. See "Baking keyed
+  params" in `docs/writing-a-chunk.md`.
+- Transform bakes its keyed translate, rotate and scale across the keyed range, and Pose
+  Articulation bakes its keyed joints and their drive targets, so a solver downstream follows
+  them. Pose Articulation's helpers for posing in memory (`rest_locals`, `posed_locals`,
+  `rest_locals_reader`, `upstream_is_animated`) let a chunk downstream bake a range over
+  keyed joints.
+- A keyed param's field is green, as in Houdini, brighter while the timeline is on one of its
+  keys, with its key frames as the tooltip. Its right-click menu has Set Key (Replace Key on
+  a key's frame), Clear Key and Clear All Keys.
+- Dragging a keyed param's handle keys it at the current frame, with the value it was dragged
+  to; its slider stays as it was. On a param wired to another, the drag keys the source and
+  the wire stays.
+
+### Fixed
+
+- A keyed network opens as it was saved: a chunk baking from keys, or wired to a param
+  another chunk makes on load, cooks again once its wire resolves, and a param a chunk makes
+  in its own cook gets its saved value, wire included, before the network is shown.
+- Pose Articulation's joint handles sit on the joints as the arm is drawn, at any frame,
+  instead of at the pose of the default time.
 - `chunk.Gizmo(..., marker="cube")`: a translate, rotate or scale handle drawn as a shape
   ("cube" or "sphere") at its anchor whenever its chunk is selected, like a one-number handle,
   so it can be seen and clicked. For a handle on a locator the chunk makes, which nothing in

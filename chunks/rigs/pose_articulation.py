@@ -30,6 +30,7 @@ from usd_chunks.gizmo import runtime as chunk_gizmo
 from usd_chunks import chunk_notice
 from usd_chunks import chunk_registry
 from usd_chunks import chunk_utils
+from usd_chunks import sim_bake
 from usd_chunks.chunk_flags import ChunkFlags
 from usd_chunks.chunk_stage import get_chunk_prim_path
 
@@ -193,7 +194,7 @@ def _sync_joints(node):
         unit = "degrees" if kind == "revolute" else "stage units"
         group.add_param(chunk.Slider(
             name, name, default_value=min(max(value, lower), upper),
-            min_value=lower, max_value=upper, flags=flags, gizmo="cube",
+            min_value=lower, max_value=upper, flags=flags,
             tooltip=f"{kind} joint, {lower:g} to {upper:g} {unit}.",
         ))
     _author_gizmos(node, [name for name in have if name not in wanted])
@@ -226,30 +227,41 @@ def _author_gizmos(node, removed):
         chunk_gizmo.author_gizmos(stage, prim, node)
 
 
-def gizmo_offset(node, gizmo):
-    """Put each joint's handle on the joint itself.
-
-    Every handle anchors to the articulation root, so the offset is the joint's pivot in
-    the root's object space. Read from where the link is now, so the handle follows the
-    joint as it is posed.
-    """
-    stage = node.get_stage()
-    if stage is None:
-        return None
+def _links_of(node) -> dict:
+    """The posable links by name, as _roots last read them."""
     links = getattr(node, "_links", None)
     if links is None:
         _roots(node)
         links = getattr(node, "_links", {})
-    link = links.get(gizmo)
+    return links
+
+
+def gizmos(node):
+    """One handle per joint, hanging off the joint's own link.
+
+    Not off the articulation root: an offset from the root had to be read from a pose, and
+    the one this chunk sees is its own -- a solve or a bake downstream moves the arm,
+    a keyed joint moves it frame by frame, and the handles floated where the arm was not.
+    On its link, the handle goes wherever the link is drawn, at whatever frame.
+    """
+    links = _links_of(node)
+    out = []
+    for param in _lofted(node):
+        link = links.get(param.name)
+        if link is None or link.joint is None:
+            continue
+        out.append(chunk.Gizmo(param.name, type="cube", label=param.label or param.name,
+                               anchor=str(link.prim.GetPath()), driver=(f"{_GROUP}.{param.name}",)))
+    return out
+
+
+def gizmo_offset(node, gizmo):
+    """Put each joint's handle on the joint itself: the joint's pivot, in its link's space
+    (the handle's anchor, see gizmos). Fixed, so it holds however the link is posed."""
+    link = _links_of(node).get(gizmo)
     if link is None or link.joint is None:
         return None
-    param = node.get_param("prim_path")
-    root = stage.GetPrimAtPath((param.value if param else "") or "/")
-    if not root or not root.IsValid():
-        return None
-    cache = UsdGeom.XformCache(Usd.TimeCode.Default())
-    world = cache.GetLocalToWorldTransform(link.prim).Transform(Gf.Vec3d(*link.joint.pos))
-    return tuple(cache.GetLocalToWorldTransform(root).GetInverse().Transform(world))
+    return tuple(float(v) for v in link.joint.pos)
 
 
 def _harvest(node):
@@ -289,7 +301,7 @@ def _descendants(link):
     return out
 
 
-def _upstream_of(node, prim):
+def _upstream_of(node, prim, time=Usd.TimeCode.Default()):
     """The composed local transform from everything the graph places before this chunk's
     own op on `prim` -- deliberately NOT GetLocalTransformation(), which reads EVERYTHING
     currently on the prim, including a chunk wired DOWNSTREAM of this one (an RBD Solver
@@ -316,8 +328,27 @@ def _upstream_of(node, prim):
         attr = prim.GetAttribute(op_name)
         if not attr or not attr.IsValid():
             continue
-        matrix = UsdGeom.XformOp(attr).GetOpTransform(Usd.TimeCode.Default()) * matrix
+        matrix = UsdGeom.XformOp(attr).GetOpTransform(time) * matrix
     return matrix
+
+
+def _upstream_ops(node, prim):
+    """The op attributes the graph places before this chunk's own on `prim`."""
+    my_op = chunk_utils.xform_op_name(node)
+    order = chunk_gizmo.xform_op_order(node, prim, my_op)
+    upto = order.index(my_op) if my_op in order else len(order)
+    return [attr for name in order[:upto] if (attr := prim.GetAttribute(name)) and attr.IsValid()]
+
+
+def upstream_is_animated(roots, node) -> bool:
+    """Whether anything upstream of this chunk moves a link over time -- a Pose Articulation
+    with keyed joints. A chunk baking frames then reads the rest pose per frame
+    (rest_locals with a time), not once."""
+    for link in _posable(roots):
+        for prim in _outermost([d.prim for d in _descendants(link)]):
+            if any(attr.GetNumTimeSamples() > 0 for attr in _upstream_ops(node, prim)):
+                return True
+    return False
 
 
 def _set_local(prim, matrix, upstream, node):
@@ -358,6 +389,97 @@ def _joint_prim(link):
     return None
 
 
+def rest_locals(roots, node, time=Usd.TimeCode.Default()):
+    """Each movable prim's local transform from everything upstream of this chunk.
+
+    Read once and kept unchanged: it is the rest pose posed_locals starts from, and what
+    _set_local later divides back out, so it has to reflect what's genuinely upstream of
+    this chunk, not a working value. A solver downstream reads it once and solves against it; at
+    `time` when what is upstream is keyed (upstream_is_animated).
+    """
+    upstream = {}
+    for link in _posable(roots):
+        for reachable in _outermost([d.prim for d in _descendants(link)]):
+            if reachable not in upstream:
+                upstream[reachable] = _upstream_of(node, reachable, time)
+    return upstream
+
+
+def rest_locals_reader(roots, node):
+    """rest_locals for many times: a function of the time giving what rest_locals gives then.
+
+    For a chunk baking a frame range over a keyed upstream (an IK solve over a keyed jaw). Which
+    ops are upstream of this chunk's own (chunk_gizmo.xform_op_order) does not change with
+    the time, and finding them is most of what rest_locals costs: found once here, only
+    their values are read at each time.
+    """
+    prims = {}
+    for link in _posable(roots):
+        for reachable in _outermost([d.prim for d in _descendants(link)]):
+            prims.setdefault(reachable, None)
+    ops = {prim: [UsdGeom.XformOp(attr) for attr in _upstream_ops(node, prim)] for prim in prims}
+
+    def at(time=Usd.TimeCode.Default()):
+        upstream = {}
+        for prim, prim_ops in ops.items():
+            matrix = Gf.Matrix4d(1.0)
+            for op in prim_ops:
+                matrix = op.GetOpTransform(time) * matrix
+            upstream[prim] = matrix
+        return upstream
+
+    return at
+
+
+def posed_locals(roots, values, upstream):
+    """Pose the articulation in memory: (local transform per prim, prims moved, frames).
+
+    Pure Gf, no stage access, so a solver can call it once per iteration. `frames` maps each
+    posed link to the (axis, pivot) its joint turned about, in the links' parent space --
+    the columns of the Jacobian an IK solve wants.
+    """
+    local = dict(upstream)
+    touched = set()
+    frames = {}
+    for link in _posable(roots):
+        value = values.get(link.name)
+        # Not finite is a real case, not a defensive flourish: an asset whose joint limits
+        # are nan produces a nan angle, and a nan reaches a quaternion and then every
+        # transform downstream without ever raising -- the same way an uninitialised
+        # Gf.Rotation did.
+        if value is None or not math.isfinite(value):
+            continue
+        joint = link.joint
+
+        here = local.get(link.prim)
+        if here is None:
+            continue
+        # The joint's axis and position are expressed in the child body's own frame, so the
+        # child's transform is what takes them into the space the links are posed in.
+        axis = here.TransformDir(Gf.Vec3d(*joint.axis))
+        if axis.GetLength() < 1e-9:
+            continue
+        axis = axis.GetNormalized()
+        pivot = here.Transform(Gf.Vec3d(*joint.pos))
+        frames[link] = (axis, pivot)
+        if abs(value) < 1e-12:
+            continue
+
+        if joint.kind == "revolute":
+            step = (Gf.Matrix4d().SetTranslate(-pivot)
+                    * Gf.Matrix4d().SetRotate(Gf.Rotation(axis, value))
+                    * Gf.Matrix4d().SetTranslate(pivot))
+        else:
+            step = Gf.Matrix4d().SetTranslate(axis * value)
+
+        for moved in _outermost([d.prim for d in _descendants(link)]):
+            if moved not in local:
+                continue
+            local[moved] = local[moved] * step
+            touched.add(moved)
+    return local, touched, frames
+
+
 def apply_pose(stage, roots, values, root_path, node, write_targets=True):
     """Move every posed joint, and everything hanging off it.
 
@@ -373,56 +495,16 @@ def apply_pose(stage, roots, values, root_path, node, write_targets=True):
     pose, silently discards what the joint before it did, and the arm ends up holding only
     the last rotation -- which looks like a posing bug and is a composition one.
     """
-    local = {}
-    upstream = {}
-    for link in _posable(roots):
-        for reachable in _outermost([d.prim for d in _descendants(link)]):
-            if reachable not in local:
-                # Captured once, kept unchanged: this is what _set_local later divides back
-                # out, so it has to reflect what's genuinely upstream of this chunk, not the
-                # (possibly further-touched) working value in `local`.
-                seed = _upstream_of(node, reachable)
-                local[reachable] = seed
-                upstream[reachable] = seed
+    upstream = rest_locals(roots, node)
+    local, touched, frames = posed_locals(roots, values, upstream)
 
     posed = 0
-    touched = set()
     for link in _posable(roots):
         value = values.get(link.name)
-        # Not finite is a real case, not a defensive flourish: an asset whose joint limits
-        # are nan produces a nan angle, and a nan reaches a quaternion and then every
-        # transform downstream without ever raising -- the same way an uninitialised
-        # Gf.Rotation did.
-        if value is None or not math.isfinite(value) or abs(value) < 1e-12:
+        if link not in frames or abs(value) < 1e-12:
             continue
-        joint = link.joint
-
-        here = local.get(link.prim)
-        if here is None:
-            continue
-        # The joint's axis and position are expressed in the child body's own frame, so the
-        # child's transform is what takes them into the space the links are posed in.
-        axis = here.TransformDir(Gf.Vec3d(*joint.axis))
-        if axis.GetLength() < 1e-9:
-            continue
-        axis = axis.GetNormalized()
-        pivot = here.Transform(Gf.Vec3d(*joint.pos))
-
-        if joint.kind == "revolute":
-            step = (Gf.Matrix4d().SetTranslate(-pivot)
-                    * Gf.Matrix4d().SetRotate(Gf.Rotation(axis, value))
-                    * Gf.Matrix4d().SetTranslate(pivot))
-        else:
-            step = Gf.Matrix4d().SetTranslate(axis * value)
-
-        for moved in _outermost([d.prim for d in _descendants(link)]):
-            if moved not in local:
-                continue
-            local[moved] = local[moved] * step
-            touched.add(moved)
-
         if write_targets and (prim := _joint_prim(link)) is not None:
-            _write_target(prim, joint.kind, value)
+            _write_target(prim, link.joint.kind, value)
         posed += 1
 
     # Every link a joint can move, posed or not (an unposed one gets the identity): a link
@@ -434,6 +516,57 @@ def apply_pose(stage, roots, values, root_path, node, write_targets=True):
     for prim in sorted(local, key=lambda p: p.GetPath()):
         _set_local(prim, local[prim], upstream[prim], node)
     return posed
+
+
+def _keyed(node) -> dict:
+    """Each keyed slider's keys, by joint: {name: [(frame, value), ...]}. Empty when none is.
+    A slider wired to another param has that param's keys (chunk.key_source)."""
+    keyed = {}
+    for param in _lofted(node):
+        keys = chunk.get_keys(chunk.key_source(param))
+        if keys:
+            keyed[param.name] = [(float(f), float(v)) for f, v in keys]
+    return keyed
+
+
+def apply_keyed_pose(stage, roots, values, keyed, node, write_targets=True):
+    """The pose at every frame from the first key to the last, as time samples: the link
+    transforms and the drive targets. The sliders' plain pose (apply_pose) stays the default.
+
+    A whole range in one cook: nothing here is read per
+    frame. The RBD Solver downstream follows the targets frame by frame -- a gripper keyed to
+    close at frame 40 closes there, under its motor.
+    """
+    first = int(math.floor(min(keys[0][0] for keys in keyed.values())))
+    last = int(math.ceil(max(keys[-1][0] for keys in keyed.values())))
+    upstream = rest_locals(roots, node)
+    my_op = chunk_utils.xform_op_name(node)
+    transforms, targets = {}, {}
+    posable = [link for link in _posable(roots)]
+    for frame in range(first, last + 1):
+        at = dict(values)
+        at.update({name: chunk.key_value(keys, frame) for name, keys in keyed.items()})
+        local, _, frames = posed_locals(roots, at, upstream)
+        for prim, matrix in local.items():
+            transforms.setdefault(prim, []).append((frame, matrix * upstream[prim].GetInverse()))
+        for link in posable:
+            if link in frames and link.name in keyed:
+                targets.setdefault(link, []).append((frame, at[link.name]))
+    for prim, samples in transforms.items():
+        attr = prim.GetAttribute(my_op)
+        if attr and attr.IsValid():
+            sim_bake.write_samples(attr, samples)
+    if write_targets:
+        for link, samples in targets.items():
+            prim = _joint_prim(link)
+            if prim is None:
+                continue
+            axis = "angular" if link.joint.kind == "revolute" else "linear"
+            attr = UsdPhysics.DriveAPI.Apply(prim, axis).CreateTargetPositionAttr()
+            # The slider's value is the default, as for an unkeyed joint: the links' default
+            # pose, which a solver measures the keyed targets from.
+            sim_bake.write_samples(attr, samples, default=float(values.get(link.name, 0.0)))
+    return last - first + 1
 
 
 def execute(node):
@@ -478,9 +611,13 @@ def _execute(node):
     # somewhere neither value asked for. A wedge sweeping the same slider compounds it once
     # per variant.
 
+    write = bool(targets.value) if targets else True
+    keyed = _keyed(node)
     with Usd.EditContext(stage, chunk_utils.edit_target(stage, layer)):
-        posed = apply_pose(stage, roots, values, root_path, node,
-                           write_targets=bool(targets.value) if targets else True)
+        posed = apply_pose(stage, roots, values, root_path, node, write_targets=write)
+        if keyed:
+            # Keyed sliders (chunk.set_key): the pose across their range, on top.
+            apply_keyed_pose(stage, roots, values, keyed, node, write_targets=write)
     # Only when the shape of the work changes, not once per cook. A slider drag cooks this
     # chunk several times a second, and even at debug level each log call is free in a
     # terminal but not in a panel that captures stdout into a widget -- there it is a
