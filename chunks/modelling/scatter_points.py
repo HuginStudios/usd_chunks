@@ -852,6 +852,36 @@ def _drop_onto(tree, v0s, v1s, v2s, ab, a, b, up_idx, k=8):
     return rows, pos, near[rows, pick]
 
 
+def _copies_reaching(cells, wide, cell, origin, unsquash, side, ia, ib):
+    """The tile copies, as (M, 2) integer (ia, ib) indices, that reach any of a band's grid
+    *cells* (keys ix * *wide* + iy, *cell* wide from *origin*), among the copies *ia* x *ib*
+    that cover the band's box, in that box's order (ia, then ib).
+
+    A band's triangles are spread over the whole terrain but cover little of it: laying the
+    tile over every copy in the box, then keeping the points near the band's own cells, was
+    most of a tiled scatter's cook. Only the copies left out had no point in those cells, so
+    the points kept are the same, in the same order.
+    """
+    if not len(cells) or not len(ia) or not len(ib):
+        return np.zeros((0, 2), dtype=np.int64)
+    pad = cell * 1e-6  # a point on a cell's edge reaches the copies on both sides
+    x0 = origin[0] + (cells // wide) * cell - pad
+    y0 = origin[1] + (cells % wide) * cell - pad
+    x1, y1 = x0 + cell + 2.0 * pad, y0 + cell + 2.0 * pad
+    corners = np.stack([np.stack(c, axis=1) for c in ((x0, y0), (x1, y0), (x0, y1), (x1, y1))])
+    tiles = np.floor(corners @ unsquash.T / side).astype(np.int64)
+    t_lo, span = tiles.min(axis=0), tiles.max(axis=0) - tiles.min(axis=0)
+    keys = []
+    for da in range(int(span[:, 0].max()) + 1):
+        for db in range(int(span[:, 1].max()) + 1):
+            ok = (span[:, 0] >= da) & (span[:, 1] >= db)
+            ca, cb = t_lo[ok, 0] + da - ia[0], t_lo[ok, 1] + db - ib[0]
+            ok = (ca >= 0) & (ca < len(ia)) & (cb >= 0) & (cb < len(ib))
+            keys.append(ca[ok] * len(ib) + cb[ok])
+    keys = np.unique(np.concatenate(keys))
+    return np.stack([ia[0] + keys // len(ib), ib[0] + keys % len(ib)], axis=1)
+
+
 def _scatter_tiles(triangles, count, rng, spacing, scale_rng, scale_lo, scale_hi, bias,
                    mask=None, avoid=None, vary=True, up_idx=2):
     """Sampling: Tiles. _scatter_sized's spacing rules, from a precomputed tile instead of
@@ -913,6 +943,9 @@ def _scatter_tiles(triangles, count, rng, spacing, scale_rng, scale_lo, scale_hi
     rows_b = np.repeat(last[:, 1] - first[:, 1] + 1, per)
     covered = (np.repeat(first[:, 0], per) + within // rows_b) * wide + np.repeat(first[:, 1], per) + within % rows_b
     band_cells = {band: np.unique(covered[band_of[owner] == band]) for band in np.unique(band_of).tolist()}
+    # One flag per grid cell, raised for the band being laid: a lookup rather than a search.
+    tall = int(last[:, 0].max()) + 2
+    flags = np.zeros(tall * wide, dtype=bool)
     # Per band, the tile laid over its own triangles' footprint: (band, ab, sc).
     laid = []
     for band in np.unique(band_of).tolist():
@@ -925,6 +958,8 @@ def _scatter_tiles(triangles, count, rng, spacing, scale_rng, scale_lo, scale_hi
         squash = np.eye(2) - (1.0 - k) * np.outer(fall, fall)
         unsquash = np.eye(2) - (1.0 - 1.0 / k) * np.outer(fall, fall)
         sel = band_of == band
+        flags[:] = False
+        flags[band_cells[band]] = True
         corners = np.concatenate((v0s[sel], v1s[sel], v2s[sel]))[:, [a, b]]
         lo, hi = corners.min(axis=0), corners.max(axis=0)
         # Every copy of the tile that overlaps the band's footprint, found in the tile's own
@@ -932,14 +967,16 @@ def _scatter_tiles(triangles, count, rng, spacing, scale_rng, scale_lo, scale_hi
         box = np.array([[lo[0], lo[1]], [hi[0], lo[1]], [lo[0], hi[1]], [hi[0], hi[1]]]) @ unsquash.T
         ia = np.arange(math.floor(box[:, 0].min() / side), math.floor(box[:, 0].max() / side) + 1)
         ib = np.arange(math.floor(box[:, 1].min() / side), math.floor(box[:, 1].max() / side) + 1)
-        offsets = np.stack(np.meshgrid(ia, ib, indexing="ij"), axis=-1).reshape(-1, 2) * side
+        offsets = _copies_reaching(band_cells[band], wide, cell, origin, unsquash, side, ia, ib) * side
         ab = (offsets[:, None, :] + tile_ab[None, :, :]).reshape(-1, 2) @ squash.T
         sc = np.tile(tile_sc, len(offsets))
-        inside = np.all((ab >= lo) & (ab <= hi), axis=1)
-        ab, sc = ab[inside], sc[inside]
+        # Near the band's own cells, then inside its box: the same points as box-then-cells.
         at = np.floor((ab - origin) / cell).astype(np.int64)
-        near = np.isin(at[:, 0] * wide + at[:, 1], band_cells[band], assume_unique=False)
-        laid.append((band, ab[near], sc[near]))
+        near = (at[:, 0] >= 0) & (at[:, 0] < tall) & (at[:, 1] >= 0) & (at[:, 1] < wide)
+        near[near] = flags[at[near, 0] * wide + at[near, 1]]
+        ab, sc = ab[near], sc[near]
+        inside = np.all((ab >= lo) & (ab <= hi), axis=1)
+        laid.append((band, ab[inside], sc[inside]))
     ab = np.concatenate([x[1] for x in laid])
     sc = np.concatenate([x[2] for x in laid])
     band_pt = np.concatenate([np.full(len(x[1]), x[0]) for x in laid])
@@ -957,10 +994,10 @@ def _scatter_tiles(triangles, count, rng, spacing, scale_rng, scale_lo, scale_hi
     many = getattr(getattr(mask, "__self__", None), "sample_many", None)
 
     def block(job):
-        band, s, e = job
+        band, sel = job
         idx, tree = trees[band]
-        rows, pos, tri = _drop_onto(tree, v0s[idx], v1s[idx], v2s[idx], ab[s:e], a, b, up_idx)
-        rows, tri = rows + s, idx[tri]
+        rows, pos, tri = _drop_onto(tree, v0s[idx], v1s[idx], v2s[idx], ab[sel], a, b, up_idx)
+        rows, tri = sel[rows], idx[tri]
         ok = np.ones(len(rows), dtype=bool)
         if mask is not None:
             if many is not None:
@@ -973,26 +1010,44 @@ def _scatter_tiles(triangles, count, rng, spacing, scale_rng, scale_lo, scale_hi
             ok[live[avoid.near_many(pos[live], rad[rows[live]], cKDTree)]] = False
         return rows[ok], pos[ok], tri[ok]
 
-    # Blocks within a band (each band's points are one run of the arrays).
-    jobs, start = [], 0
-    for band, band_ab, _ in laid:
-        end = start + len(band_ab)
-        jobs += [(band, s, min(s + _TILE_BLOCK, end)) for s in range(start, end, _TILE_BLOCK)]
-        start = end
-    with ThreadPoolExecutor(max(1, min(len(jobs), os.cpu_count() or 1)), initializer=kd_query.single_thread) as pool:
-        parts = list(pool.map(block, jobs))
-    rows = np.concatenate([p[0] for p in parts]) if parts else np.zeros(0, dtype=np.int64)
+    # In rank order: the settle keeps the earlier of two that clash, and the count keeps the
+    # first -- both evenly, everywhere. Each point's fate depends only on the points ranked
+    # before it, so the points are dropped a run of ranks at a time, and once a run leaves
+    # Count of them kept the rest need not be dropped at all: a Count far below what the
+    # ground holds (4,000 stones where a million fit) dropped every point before cutting.
+    by_rank = np.argsort(rank, kind="stable")
+    settle = any(band > 0 for band, _, _ in laid)
+    parts, found, done, run = [], 0, 0, max(4 * count, _TILE_BLOCK)
+    rows = np.zeros(0, dtype=np.int64)
+    with ThreadPoolExecutor(max(1, os.cpu_count() or 1), initializer=kd_query.single_thread) as pool:
+        while done < len(by_rank):
+            chunk = by_rank[done:done + run]
+            done += len(chunk)
+            run *= 2
+            # Blocks within a band, each in the arrays' order.
+            chunk = np.sort(chunk)
+            bands = band_pt[chunk]
+            jobs = []
+            for band in np.unique(bands).tolist():
+                sel = chunk[bands == band]
+                jobs += [(band, sel[s:s + _TILE_BLOCK]) for s in range(0, len(sel), _TILE_BLOCK)]
+            new = list(pool.map(block, jobs))
+            parts += new
+            found += sum(len(p[0]) for p in new)
+            if not found or (found < count and done < len(by_rank)):
+                continue  # the settle only takes points away: not enough yet
+            rows = np.concatenate([p[0] for p in parts])
+            pos = np.concatenate([p[1] for p in parts])
+            tri = np.concatenate([p[2] for p in parts])
+            order = np.argsort(rank[rows], kind="stable")
+            rows, pos, tri = rows[order], pos[order], tri[order]
+            if settle:
+                kept = _settle_3d(cKDTree, pos, rad[rows])
+                rows, pos, tri = rows[kept], pos[kept], tri[kept]
+            if len(rows) >= count:
+                break
     if not len(rows):
         return [], [], []
-    pos = np.concatenate([p[1] for p in parts])
-    tri = np.concatenate([p[2] for p in parts])
-    # In rank order from here: the settle keeps the earlier of two that clash, and the count
-    # keeps the first -- both evenly, everywhere.
-    order = np.argsort(rank[rows], kind="stable")
-    rows, pos, tri = rows[order], pos[order], tri[order]
-    if any(band > 0 for band, _, _ in laid):
-        kept = _settle_3d(cKDTree, pos, rad[rows])
-        rows, pos, tri = rows[kept], pos[kept], tri[kept]
     rows, pos, tri = rows[:count], pos[:count], tri[:count]
     return (Vt.Vec3fArray.FromNumpy(pos.astype(np.float32)),
             Vt.Vec3fArray.FromNumpy(normals_all[tri].astype(np.float32)),
@@ -1002,20 +1057,13 @@ def _scatter_tiles(triangles, count, rng, spacing, scale_rng, scale_lo, scale_hi
 def _settle_3d(kdtree, pos, rad):
     """Which of (N, 3) *pos* to keep, in order: each one clear of every earlier one it kept by
     both radii, in 3D -- _settle_batch's walk, for the tiled points the bands brought close."""
-    kept = np.ones(len(pos), dtype=bool)
     pairs = kdtree(pos).query_pairs(2.0 * float(rad.max()) * (1.0 + 1e-9), output_type="ndarray")
     if not len(pairs):
-        return kept
+        return np.ones(len(pos), dtype=bool)
     i, j = pairs.min(axis=1), pairs.max(axis=1)
     hit = ((pos[j] - pos[i]) ** 2).sum(axis=1) < (rad[i] + rad[j]) ** 2
-    i, j = i[hit], j[hit]
-    if len(j):
-        order = np.argsort(j, kind="stable")
-        i, j = i[order], j[order]
-        later, starts = np.unique(j, return_index=True)
-        for k, earlier in zip(later.tolist(), np.split(i, starts[1:])):
-            kept[k] = not kept[earlier].any()
-    return kept
+    # The same walk, settled in rounds over every point at once rather than one at a time.
+    return _kept_in_draw_order(len(pos), i[hit], j[hit])
 
 
 def _warm_lookups(mask, avoid, pts, kdtree):

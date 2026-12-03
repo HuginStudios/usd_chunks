@@ -9,6 +9,11 @@ This file starts with the first release; development before that is in the commi
 
 ## [Unreleased]
 
+### Changed
+
+- Scatter Points, Sampling Tiles: a Count well below what the ground holds cooks about twice as
+  fast (4,000 stones over a 260 m island: 22 s to 10 s), with the same layout as before.
+
 ## [1.0.0-rc.3] - 2026-12-01
 
 ### Added
