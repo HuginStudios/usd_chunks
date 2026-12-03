@@ -9,6 +9,11 @@ This file starts with the first release; development before that is in the commi
 
 ## [Unreleased]
 
+### Changed
+
+- Mesh: a Grid builds about 30 times faster (700 x 700 points: 2.2 s to 0.08 s), with the same
+  points, faces and UVs as before.
+
 ## [1.0.0-rc.3] - 2026-12-01
 
 ### Added
