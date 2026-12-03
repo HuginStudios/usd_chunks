@@ -9,6 +9,29 @@ This file starts with the first release; development before that is in the commi
 
 ## [Unreleased]
 
+### Added
+
+- Pose Articulation writes each joint's start state (`PhysicsJointStateAPI`, mirroring its
+  drive target, time samples included), so a posed robot starts in that pose in PhysX
+  instead of snapping to rest on the first step. `write_joint_state(joint, axis)` does the
+  same for a chunk that writes its own drive targets.
+- Pose Articulation's Max Force caps each joint motor it targets
+  (`drive:<axis>:physics:maxForce`): how hard a gripper squeezes. 0, the default, keeps what
+  is authored upstream.
+
+### Changed
+
+- A handle drag whose cooks take 50-250 ms keeps cooking while the mouse moves, as often as
+  leaves the viewport half its time, instead of freezing until the handle rests or is let
+  go. Slower cooks still wait for the rest or the release. Whether a drag is slow is judged
+  on a running average of its cooks, so one spike does not slow it, and the 1/30 s between
+  drag cooks counts from when the last one began, so a 45 ms cook runs about twice as often.
+
+### Fixed
+
+- Pose Articulation no longer treats URDF Import's world anchor (Fixed Base) as a joint to
+  pose: no drive target or state is written on it.
+
 ## [1.0.0-rc.3] - 2026-12-01
 
 ### Added
