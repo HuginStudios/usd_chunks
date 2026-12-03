@@ -9,6 +9,14 @@ This file starts with the first release; development before that is in the commi
 
 ## [Unreleased]
 
+### Added
+
+- `chunk.Gizmo(..., marker="cube")`: a translate, rotate or scale handle drawn as a shape
+  ("cube" or "sphere") at its anchor whenever its chunk is selected, like a one-number handle,
+  so it can be seen and clicked. For a handle on a locator the chunk makes, which nothing in
+  the scene draws. The marker is recorded on the chunk prim with the handle's other settings,
+  for the host to draw; a marker on a shape handle, or an unknown shape, fails at load.
+
 ## [1.0.0-rc.3] - 2026-12-01
 
 ### Added
