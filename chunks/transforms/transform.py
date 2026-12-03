@@ -1,6 +1,9 @@
 from __future__ import annotations
+
+import math
+
 from pxr import Gf, Sdf, Usd, UsdGeom
-from usd_chunks import chunk, chunk_core, chunk_utils
+from usd_chunks import chunk, chunk_core, chunk_utils, sim_bake
 from usd_chunks.gizmo import runtime as chunk_gizmo
 
 #: The point this chunk rotates and scales about, in the target prim's own object space --
@@ -48,20 +51,65 @@ def _rescale_translate_range(node, stage):
             param.max_value = span
 
 
-def _rotation(node):
+def _plain(node):
+    """A param's value by name: the sliders as they stand."""
+    return lambda name: node.get_param(name).value
+
+
+def _rotation(node, value=None):
+    value = value or _plain(node)
     return (
-        Gf.Rotation(Gf.Vec3d(1, 0, 0), node.get_param("rx").value) *
-        Gf.Rotation(Gf.Vec3d(0, 1, 0), node.get_param("ry").value) *
-        Gf.Rotation(Gf.Vec3d(0, 0, 1), node.get_param("rz").value)
+        Gf.Rotation(Gf.Vec3d(1, 0, 0), value("rx")) *
+        Gf.Rotation(Gf.Vec3d(0, 1, 0), value("ry")) *
+        Gf.Rotation(Gf.Vec3d(0, 0, 1), value("rz"))
     )
 
 
-def _scale(node):
-    return Gf.Vec3d(
-        node.get_param("sx").value or 1.0,
-        node.get_param("sy").value or 1.0,
-        node.get_param("sz").value or 1.0,
-    )
+def _scale(node, value=None):
+    value = value or _plain(node)
+    return Gf.Vec3d(value("sx") or 1.0, value("sy") or 1.0, value("sz") or 1.0)
+
+
+#: The params a key can animate.
+_KEYABLE = ("tx", "ty", "tz", "rx", "ry", "rz", "sx", "sy", "sz")
+
+
+def _matrix(node, value=None):
+    """The transform the params give, read through value(name) -- the sliders by default."""
+    value = value or _plain(node)
+    xform = Gf.Transform()
+    xform.SetTranslation(Gf.Vec3d(value("tx"), value("ty"), value("tz")))
+    xform.SetRotation(_rotation(node, value))
+    xform.SetScale(_scale(node, value))
+    if (point := pivot(node)) is not None:
+        # Gf.Transform composes this as T(-p) * S * R * T(p) * T(t), so the pivot is a fixed
+        # point of the rotation and scale but translate still moves the object as a whole --
+        # which is what a pivot has to mean for the sliders to keep behaving as they read.
+        xform.SetPivotPosition(Gf.Vec3d(*point))
+    return xform.GetMatrix()
+
+
+def _keyed_samples(node):
+    """The matrix at every frame from the first key to the last, when any param is keyed
+    (chunk.set_key); else None. Baked in one cook, as Pose Articulation bakes its keyed
+    joints: a keyed locator gives a chunk that follows it a path to bake."""
+    keyed = {}
+    for name in _KEYABLE:
+        param = node.get_param(name)
+        if param is not None and (keys := chunk.get_keys(param)):
+            keyed[name] = [(float(f), float(v)) for f, v in keys]
+    if not keyed:
+        return None
+    first = int(math.floor(min(keys[0][0] for keys in keyed.values())))
+    last = int(math.ceil(max(keys[-1][0] for keys in keyed.values())))
+    plain = _plain(node)
+    samples = []
+    for frame in range(first, last + 1):
+        def value(name, frame=frame):
+            keys = keyed.get(name)
+            return chunk.key_value(keys, frame) if keys else plain(name)
+        samples.append((frame, _matrix(node, value)))
+    return samples
 
 
 def pivot(node):
@@ -174,20 +222,8 @@ def execute(node):
     if (first := _first_target(stage, primpath_param)) is not None:
         _aim(node, stage, first)
 
-    xform = Gf.Transform()
-    xform.SetTranslation(Gf.Vec3d(
-        node.get_param("tx").value,
-        node.get_param("ty").value,
-        node.get_param("tz").value,
-    ))
-    xform.SetRotation(_rotation(node))
-    xform.SetScale(_scale(node))
-    if (point := pivot(node)) is not None:
-        # Gf.Transform composes this as T(-p) * S * R * T(p) * T(t), so the pivot is a fixed
-        # point of the rotation and scale but translate still moves the object as a whole --
-        # which is what a pivot has to mean for the sliders to keep behaving as they read.
-        xform.SetPivotPosition(Gf.Vec3d(*point))
-    matrix = xform.GetMatrix()
+    matrix = _matrix(node)
+    keyed = _keyed_samples(node)
 
     for target_path in chunk_utils.author_in_variant_contexts(stage, primpath_param):
         prim = stage.GetPrimAtPath(target_path)
@@ -228,7 +264,11 @@ def execute(node):
         transform_attr = over.CreateAttribute(
             op_name, Sdf.ValueTypeNames.Matrix4d, custom=False
         )
-        transform_attr.Set(matrix)
+        if keyed:
+            # The sliders' matrix stays the default; the keyed range is time samples.
+            sim_bake.write_samples(transform_attr, keyed, default=matrix)
+        else:
+            transform_attr.Set(matrix)
         # Authored into this chunk's own layer, so the asset's own ops are untouched and
         # come back the moment this chunk is deleted or muted.
         xformable.CreateXformOpOrderAttr().Set(order)

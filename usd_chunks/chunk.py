@@ -84,12 +84,14 @@ from usd_chunks.chunk_core import (
     ValueT,
     is_inst,
     preview_cook as preview_cook,
+    key_source as key_source,
 )
 
 from usd_chunks.chunk_registry import ChunkDependencyManager, ChunkRegistry, ChunkLayerManager
 from usd_chunks.chunk_registry import installed_version, split_requirement
 from usd_chunks import asset_paths, chunk_cook, chunk_utils
 from usd_chunks.chunk_attributes import AttributeMetadata, CopyMode, SendMode
+from usd_chunks import chunk_core as _chunk_core
 
 if TYPE_CHECKING:
     from attr import Attribute
@@ -842,6 +844,100 @@ def anchor_file(node, path: str) -> str:
     """
     stage = node.get_stage() if hasattr(node, "get_stage") else None
     return asset_paths.anchor(path, stage)
+
+
+def set_key(param: ChunkParamBase, frame: float, value: Any) -> bool:
+    """Key a param at a frame: a time sample on the param's inputs: attribute.
+
+    ``` py
+    chunk.set_key(pose.get_param("gripper_link"), 40, 0.0)
+    chunk.set_key(pose.get_param("gripper_link"), 50, 35.0)
+    ```
+
+    For a chunk that bakes a frame range -- Pose Articulation writes the pose at every frame
+    between its first and last key, and the RBD Solver follows it. Between keys the value is
+    interpolated linearly, before the first and after the last it holds. The param's value
+    (its slider) is unchanged, and is what the chunk shows at the default time; its row is
+    marked keyed. The chunk cooks again, as it does for a new value. Keys are not yet read
+    live as the timeline plays: nothing cooks per frame. Returns False when the param has no
+    chunk prim to key on yet.
+    """
+    owner = param.get_chunk()
+    store = _chunk_core.KEY_STORE
+    if owner is None or store is None or not store().set_param_key(owner, param, frame, value):
+        return False
+    _keys_changed(param)
+    return True
+
+
+def get_keys(param: ChunkParamBase) -> list:
+    """The param's keys as (frame, value), in frame order; empty when it has none."""
+    owner = param.get_chunk()
+    store = _chunk_core.KEY_STORE
+    return store().param_keys(owner, param) if owner is not None and store is not None else []
+
+
+def key_value(keys: list, frame: float) -> float:
+    """The value keys (as get_keys gives them) hold at frame: linear between keys, held before
+    the first and after the last -- what USD's linear interpolation of the samples gives.
+
+    For a chunk baking its keyed range one frame at a time. A switch (bool) or text steps:
+    each key holds until the next, as USD holds a value it cannot interpolate.
+    """
+    if frame <= keys[0][0]:
+        return keys[0][1]
+    for (f0, v0), (f1, v1) in zip(keys, keys[1:]):
+        if frame <= f1:
+            if isinstance(v0, (bool, str)):
+                return v1 if frame >= f1 else v0
+            return v0 + (v1 - v0) * (frame - f0) / (f1 - f0) if f1 > f0 else v1
+    return keys[-1][1]
+
+
+def value_at(param: ChunkParamBase, frame: float) -> Any:
+    """`param`'s value at `frame`: from the keys of its key_source (linear between them, held
+    outside), else its value. For a chunk baking a frame range from params that may be keyed,
+    on themselves or on a param they are wired to."""
+    keys = get_keys(key_source(param))
+    return key_value(keys, frame) if keys else param.value
+
+
+def is_keyed(param: ChunkParamBase) -> bool:
+    """Whether the param has any keys."""
+    return bool(get_keys(param))
+
+
+def clear_key(param: ChunkParamBase, frame: float) -> bool:
+    """Remove the param's key at frame. False when it has none there."""
+    owner = param.get_chunk()
+    store = _chunk_core.KEY_STORE
+    if owner is None or store is None or not store().clear_param_key(owner, param, frame):
+        return False
+    _keys_changed(param)
+    return True
+
+
+def clear_keys(param: ChunkParamBase) -> None:
+    """Remove every key of the param, keeping its value."""
+    owner = param.get_chunk()
+    store = _chunk_core.KEY_STORE
+    if owner is not None and store is not None and get_keys(param):
+        store().clear_param_keys(owner, param)
+        _keys_changed(param)
+
+
+def _keys_changed(param: ChunkParamBase) -> None:
+    """Say the param changed, as a new value does: its row repaints (keyed or not) and the
+    chunk cooks, re-baking what it bakes from the keys. Its value is as it was.
+
+    A Vector's value is a property, not a field with a VALUE_CHANGED sender, so executing
+    its sender cooked its own chunk but told nothing wired to it: a Vector wired to a keyed
+    one never re-baked. It says VALUE_CHANGED as well.
+    """
+    sender = param.get_attribute_sender("value")
+    sender.execute()
+    if isinstance(param, ChunkVectorBase):
+        sender.send_self(ChunkNoticeAlias.VALUE_CHANGED)
 
 
 @contextmanager
