@@ -1584,10 +1584,18 @@ def apply_bindings(chunk: core.ChunkBase, name: str, value: Any) -> None:
     # than that waits for a timer, and a later write replaces it before it fires.
     drag.waiting[gizmo.name] = value
     if drag.slow:
+        if drag.cook <= FOLLOW_COOK and time.monotonic() - drag.last >= drag.cook:
+            # Slow, but not too slow to follow: cook again once as long has passed as the
+            # last cook took, so the viewport spends half its time drawing the handle.
+            _write_waiting(drag)
+            return
         # Cooks too slow to follow the mouse: cook when the handle rests, or on release.
         _cook_at_rest(drag)
         return
-    if time.monotonic() - drag.last >= DRAG_INTERVAL:
+    # Measured from when the last cook began, so a cook's own time counts toward the
+    # interval. From when it ended, a 45 ms cook ran every 78 ms -- twelve a second, not the
+    # twenty it could manage.
+    if time.monotonic() - drag.began >= DRAG_INTERVAL:
         # Due: write now, in this tick, whatever the timer is doing. A host timer can
         # starve while input keeps coming -- on Windows a Qt timer fires only once the
         # queue is free of mouse moves -- so while the mouse moves, the ticks themselves
@@ -1600,7 +1608,7 @@ def apply_bindings(chunk: core.ChunkBase, name: str, value: Any) -> None:
             _write_waiting(drag)
             return
         drag.scheduled = True
-        delay = max(0.0, DRAG_INTERVAL - (time.monotonic() - drag.last))
+        delay = max(0.0, DRAG_INTERVAL - (time.monotonic() - drag.began))
         cancel = scene.call_later(lambda: _write_later(drag), delay)
         if drag.scheduled:  # a host with no event loop ran it already
             drag.cancel = cancel
@@ -1612,11 +1620,19 @@ def apply_bindings(chunk: core.ChunkBase, name: str, value: Any) -> None:
 #: which is what makes a slow chunk trail further and further behind the cursor.
 DRAG_INTERVAL = 1.0 / 30.0
 
-#: Seconds a cook may take and still run while the handle moves. A longer one blocks the
-#: viewport for that long, so the handle freezes on every cook; past it, the drag stops
-#: cooking and cooks once, where the handle is let go. The host keeps drawing its handle
-#: from the mouse meanwhile, so the handle follows and the result catches up on release.
+#: Seconds a cook may take and still run at the full DRAG_INTERVAL rate while the handle
+#: moves. A longer one blocks the viewport for that long, so the handle would freeze on
+#: every cook; past it, the drag cooks less often (FOLLOW_COOK) or not until it rests.
 SLOW_COOK = 0.05
+
+#: Seconds a slow cook may take and still follow the mouse, at a lower rate: the drag waits
+#: as long as the last cook took before cooking again, so the handle keeps half the
+#: viewport's time. A posed robot with a live physics settle (about 60 ms) follows the
+#: cursor at a dozen updates a second instead of freezing until the mouse stops. Past it,
+#: the drag stops cooking and cooks once, where the handle rests or is let go. The host
+#: keeps drawing its handle from the mouse meanwhile, so the handle follows and the result
+#: catches up on release.
+FOLLOW_COOK = 0.25
 
 #: Seconds a handle held still waits, in a drag too slow to cook live, before it cooks
 #: where it rests. Each tick starts the wait again, so moving the mouse never freezes it.
@@ -1635,22 +1651,32 @@ class _Drag:
     #: Whether a timer is set to write `waiting`, and how to cancel it.
     scheduled: bool = False
     cancel: Any = None
-    #: Whether a write in this drag took longer than SLOW_COOK; it then waits for the release.
+    #: Whether a write in this drag took longer than SLOW_COOK; it then cooks less often
+    #: (FOLLOW_COOK) or waits for the handle to rest.
     slow: bool = False
+    #: How long the last write took to cook, in seconds.
+    cook: float = 0.0
+    #: When the last write began cooking (time.monotonic): DRAG_INTERVAL counts from it.
+    began: float = -math.inf
+    #: How many writes `cook` averages; 0 takes the next one as it is.
+    timed: int = 0
 
 
 #: The open drags, by id() of their chunk (a chunk is not hashable).
 _drags: dict[int, _Drag] = {}
 
-#: Whether a chunk's last drag found its cooks slow, by id(): (weakref to it, slow). The
-#: next drag starts from it, so only the first drag on a slow chunk freezes for one cook
-#: to find out; its release cook is timed again and keeps this up to date.
+#: Whether a chunk's last drag found its cooks slow, by id(): (weakref to it, slow, cook
+#: seconds). The next drag starts from it, so only the first drag on a slow chunk freezes
+#: for one cook to find out; its release cook is timed again and keeps this up to date.
 _slow: dict[int, tuple] = {}
 
 
-def _was_slow(chunk: core.ChunkBase) -> bool:
-    ref, slow = _slow.get(id(chunk), (None, False))
-    return slow and ref is not None and ref() is chunk
+def _was_slow(chunk: core.ChunkBase) -> tuple[bool, float]:
+    """(slow, how long its last cook took) from the chunk's last drag."""
+    ref, slow, cook = _slow.get(id(chunk), (None, False, 0.0))
+    if ref is None or ref() is not chunk:
+        return False, 0.0
+    return slow, cook
 
 
 def _write_waiting(drag: _Drag) -> None:
@@ -1659,7 +1685,7 @@ def _write_waiting(drag: _Drag) -> None:
         drag.cancel()
     drag.scheduled, drag.cancel = False, None
     waiting, drag.waiting = drag.waiting, {}
-    began = time.monotonic()
+    began = drag.began = time.monotonic()
     try:
         for name, value in waiting.items():
             gizmo = find_gizmo(drag.chunk, name)
@@ -1667,8 +1693,16 @@ def _write_waiting(drag: _Drag) -> None:
                 _write(drag.chunk, gizmo, value)
     finally:
         drag.last = time.monotonic()
-        if drag.last - began > SLOW_COOK:
-            drag.slow = True
+        took = drag.last - began
+        # A running average over the drag's cooks, not the last one alone: one in five cooks
+        # of a 35 ms chunk spiked past SLOW_COOK (a collection, a redraw), and each spike
+        # made the next cook wait as long again. The first cook of a drag is taken as it is.
+        drag.cook = took if drag.timed == 0 else 0.5 * (drag.cook + took)
+        drag.timed += 1
+        # Judged on every cook, not once for the drag: one cook just over SLOW_COOK held a
+        # 45 ms chunk to the slower FOLLOW_COOK pace for the rest of the drag. A cook too
+        # slow to follow at all never runs mid-drag again, so it stays slow until release.
+        drag.slow = drag.cook > SLOW_COOK
 
 
 def _cook_at_rest(drag: _Drag) -> None:
@@ -1703,7 +1737,8 @@ def _write_later(drag: _Drag) -> None:
 
 
 def _drag_started(chunk: core.ChunkBase) -> None:
-    _drags[id(chunk)] = _Drag(chunk, slow=_was_slow(chunk))
+    slow, cook = _was_slow(chunk)
+    _drags[id(chunk)] = _Drag(chunk, slow=slow, cook=cook)
 
 
 def _drag_stopped(chunk: core.ChunkBase) -> None:
@@ -1713,8 +1748,9 @@ def _drag_stopped(chunk: core.ChunkBase) -> None:
         return
     if drag.waiting:
         drag.slow = False  # timed afresh: the release cook says how slow it is now
+        drag.timed = 0
         _write_waiting(drag)
-    _slow[id(chunk)] = (weakref.ref(chunk), drag.slow)
+    _slow[id(chunk)] = (weakref.ref(chunk), drag.slow, drag.cook)
 
 
 core.GIZMO_START_HOOKS.append(_drag_started)

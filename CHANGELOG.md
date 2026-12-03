@@ -31,6 +31,26 @@ This file starts with the first release; development before that is in the commi
 - Dragging a keyed param's handle keys it at the current frame, with the value it was dragged
   to; its slider stays as it was. On a param wired to another, the drag keys the source and
   the wire stays.
+- `chunk.Gizmo(..., marker="cube")`: a translate, rotate or scale handle drawn as a shape
+  ("cube" or "sphere") at its anchor whenever its chunk is selected, like a one-number handle,
+  so it can be seen and clicked. For a handle on a locator the chunk makes, which nothing in
+  the scene draws. The marker is recorded on the chunk prim with the handle's other settings,
+  for the host to draw; a marker on a shape handle, or an unknown shape, fails at load.
+- Pose Articulation writes each joint's start state (`PhysicsJointStateAPI`, mirroring its
+  drive target, time samples included), so a posed robot starts in that pose in PhysX
+  instead of snapping to rest on the first step. `write_joint_state(joint, axis)` does the
+  same for a chunk that writes its own drive targets.
+- Pose Articulation's Max Force caps each joint motor it targets
+  (`drive:<axis>:physics:maxForce`): how hard a gripper squeezes. 0, the default, keeps what
+  is authored upstream.
+
+### Changed
+
+- A handle drag whose cooks take 50-250 ms keeps cooking while the mouse moves, as often as
+  leaves the viewport half its time, instead of freezing until the handle rests or is let
+  go. Slower cooks still wait for the rest or the release. Whether a drag is slow is judged
+  on a running average of its cooks, so one spike does not slow it, and the 1/30 s between
+  drag cooks counts from when the last one began, so a 45 ms cook runs about twice as often.
 
 ### Fixed
 
@@ -39,16 +59,11 @@ This file starts with the first release; development before that is in the commi
   in its own cook gets its saved value, wire included, before the network is shown.
 - Pose Articulation's joint handles sit on the joints as the arm is drawn, at any frame,
   instead of at the pose of the default time.
-- `chunk.Gizmo(..., marker="cube")`: a translate, rotate or scale handle drawn as a shape
-  ("cube" or "sphere") at its anchor whenever its chunk is selected, like a one-number handle,
-  so it can be seen and clicked. For a handle on a locator the chunk makes, which nothing in
-  the scene draws. The marker is recorded on the chunk prim with the handle's other settings,
-  for the host to draw; a marker on a shape handle, or an unknown shape, fails at load.
-### Fixed
-
 - Curves to Mesh's tubes face outward. They were built inside out: they shaded dark in a
   renderer that lights one side, and a displacement or anything else that moves points along
   their normals pushed them inward. Ribbons are unchanged.
+- Pose Articulation no longer treats URDF Import's world anchor (Fixed Base) as a joint to
+  pose: no drive target or state is written on it.
 
 ## [1.0.0-rc.3] - 2026-12-01
 

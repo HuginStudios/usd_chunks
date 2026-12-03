@@ -344,7 +344,7 @@ def test_a_due_tick_cooks_itself_though_a_timer_is_waiting(timer_scene, monkeypa
 
 
 def test_after_a_slow_cook_the_drag_waits_for_the_release(timer_scene, monkeypatch) -> None:
-    """A cook longer than SLOW_COOK blocks the viewport that long, so the handle would
+    """A cook longer than FOLLOW_COOK blocks the viewport that long, so the handle would
     freeze on every one. Past it, the drag stops cooking while the handle moves, and cooks
     where it is let go (or rests -- the next test)."""
     c = _chunk()
@@ -356,7 +356,7 @@ def test_after_a_slow_cook_the_drag_waits_for_the_release(timer_scene, monkeypat
 
     def cook(notice, sender):
         observed.append(param.value)
-        clock[0] += 0.2  # a slow cook
+        clock[0] += 0.5  # past FOLLOW_COOK: too slow to follow
 
     param.add_callback(cook, notice_alias=ChunkNoticeAlias.PARAM_CHANGED, send_on_create=False)
 
@@ -388,7 +388,7 @@ def test_a_slow_drag_cooks_where_the_handle_rests(timer_scene, monkeypatch) -> N
 
     def cook(notice, sender):
         observed.append(param.value)
-        clock[0] += 0.2
+        clock[0] += 0.5
 
     param.add_callback(cook, notice_alias=ChunkNoticeAlias.PARAM_CHANGED, send_on_create=False)
 
@@ -404,13 +404,148 @@ def test_a_slow_drag_cooks_where_the_handle_rests(timer_scene, monkeypatch) -> N
     assert observed == [1.0, 3.0]
 
 
+def test_a_slow_but_followable_drag_keeps_cooking_while_it_moves(timer_scene, monkeypatch) -> None:
+    """Between SLOW_COOK and FOLLOW_COOK the drag still cooks as the handle moves, once as
+    long has passed as the last cook took. Waiting for the mouse to rest froze a posed
+    robot with a live settle (~60 ms a cook) for the whole of a continuous drag."""
+    c = _chunk()
+    clock = [100.0]
+    monkeypatch.setattr(chunk_gizmo.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(chunk_gizmo, "DRAG_INTERVAL", 0.0)
+    observed = []
+    param = c.get_param("amount")
+
+    def cook(notice, sender):
+        observed.append(param.value)
+        clock[0] += 0.1  # slow, but followable
+
+    param.add_callback(cook, notice_alias=ChunkNoticeAlias.PARAM_CHANGED, send_on_create=False)
+
+    c.start_gizmo()
+    chunk_gizmo.apply_bindings(c, "handle", 1.0)  # cooks, and turns out slow
+    chunk_gizmo.apply_bindings(c, "handle", 2.0)  # too soon after it: waits
+    clock[0] += 0.05
+    chunk_gizmo.apply_bindings(c, "handle", 3.0)  # still too soon
+    clock[0] += 0.06
+    chunk_gizmo.apply_bindings(c, "handle", 4.0)  # as long as the cook took: cooks, moving
+    assert observed == [1.0, 4.0]
+    c.stop_gizmo()
+    assert observed == [1.0, 4.0]
+
+
+def test_one_slow_cook_does_not_slow_the_rest_of_the_drag(timer_scene, monkeypatch) -> None:
+    """Judged on each cook: a single cook over SLOW_COOK held a 45 ms chunk to the slower
+    follow pace for the rest of its drag, about ten cooks a second instead of thirty."""
+    c = _chunk()
+    clock = [100.0]
+    monkeypatch.setattr(chunk_gizmo.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(chunk_gizmo, "DRAG_INTERVAL", 0.03)
+    cost = [0.06]
+    observed = []
+    param = c.get_param("amount")
+
+    def cook(notice, sender):
+        observed.append(param.value)
+        clock[0] += cost[0]
+
+    param.add_callback(cook, notice_alias=ChunkNoticeAlias.PARAM_CHANGED, send_on_create=False)
+
+    c.start_gizmo()
+    chunk_gizmo.apply_bindings(c, "handle", 1.0)  # one slow cook
+    cost[0] = 0.03  # averaged with the 60 ms one: 45 ms, fast again
+    clock[0] += 0.06
+    chunk_gizmo.apply_bindings(c, "handle", 2.0)  # followed: cooks, and it is fast again
+    clock[0] += 0.035
+    chunk_gizmo.apply_bindings(c, "handle", 3.0)  # DRAG_INTERVAL is up: cooks at full pace
+    assert observed == [1.0, 2.0, 3.0]
+    c.stop_gizmo()
+
+
+def test_a_cooks_own_time_counts_toward_the_interval(timer_scene, monkeypatch) -> None:
+    """DRAG_INTERVAL runs from when a cook began. From when it ended, a 40 ms cook waited
+    another full interval after it: one every 70 ms, not every 40."""
+    c = _chunk()
+    clock = [100.0]
+    monkeypatch.setattr(chunk_gizmo.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(chunk_gizmo, "DRAG_INTERVAL", 0.03)
+    observed = []
+    param = c.get_param("amount")
+
+    def cook(notice, sender):
+        observed.append(param.value)
+        clock[0] += 0.04  # under SLOW_COOK, longer than the interval
+
+    param.add_callback(cook, notice_alias=ChunkNoticeAlias.PARAM_CHANGED, send_on_create=False)
+
+    c.start_gizmo()
+    chunk_gizmo.apply_bindings(c, "handle", 1.0)
+    clock[0] += 0.005
+    chunk_gizmo.apply_bindings(c, "handle", 2.0)  # 45 ms after the last cook began: due
+    assert observed == [1.0, 2.0]
+    c.stop_gizmo()
+
+
+def test_one_spike_does_not_slow_a_fast_drag(timer_scene, monkeypatch) -> None:
+    """Slowness is judged on a running average of the drag's cooks: a lone 60 ms spike
+    among 35 ms cooks (a collection, a redraw) made the next cook wait as long again."""
+    c = _chunk()
+    clock = [100.0]
+    monkeypatch.setattr(chunk_gizmo.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(chunk_gizmo, "DRAG_INTERVAL", 0.03)
+    cost = [0.035]
+    observed = []
+    param = c.get_param("amount")
+
+    def cook(notice, sender):
+        observed.append(param.value)
+        clock[0] += cost[0]
+
+    param.add_callback(cook, notice_alias=ChunkNoticeAlias.PARAM_CHANGED, send_on_create=False)
+
+    c.start_gizmo()
+    chunk_gizmo.apply_bindings(c, "handle", 1.0)  # 35 ms
+    cost[0] = 0.06
+    chunk_gizmo.apply_bindings(c, "handle", 2.0)  # due at once: a 60 ms spike
+    cost[0] = 0.035
+    clock[0] += 0.001
+    chunk_gizmo.apply_bindings(c, "handle", 3.0)  # still at full pace, not waiting 60 ms
+    assert observed == [1.0, 2.0, 3.0]
+    c.stop_gizmo()
+
+
+def test_the_next_drag_follows_from_its_first_move(timer_scene, monkeypatch) -> None:
+    """A chunk known to be slow but followable cooks on the next drag's first move, rather
+    than starting that drag frozen."""
+    c = _chunk()
+    clock = [100.0]
+    monkeypatch.setattr(chunk_gizmo.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(chunk_gizmo, "DRAG_INTERVAL", 0.0)
+    observed = []
+    param = c.get_param("amount")
+
+    def cook(notice, sender):
+        observed.append(param.value)
+        clock[0] += 0.1
+
+    param.add_callback(cook, notice_alias=ChunkNoticeAlias.PARAM_CHANGED, send_on_create=False)
+
+    c.start_gizmo()
+    chunk_gizmo.apply_bindings(c, "handle", 1.0)
+    c.stop_gizmo()
+    clock[0] += 1.0
+    c.start_gizmo()
+    chunk_gizmo.apply_bindings(c, "handle", 2.0)
+    assert observed == [1.0, 2.0]
+    c.stop_gizmo()
+
+
 def test_a_chunk_that_got_fast_drags_live_again(timer_scene, monkeypatch) -> None:
     """The release cook is timed too, so a chunk made cheaper drags live from the next drag."""
     c = _chunk()
     clock = [100.0]
     monkeypatch.setattr(chunk_gizmo.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(chunk_gizmo, "DRAG_INTERVAL", 0.0)
-    cost = [0.2]
+    cost = [0.5]
     observed = []
     param = c.get_param("amount")
 

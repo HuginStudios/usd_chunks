@@ -50,7 +50,7 @@ def _rbd_solver():
 
 
 #: Attributes on the chunk prim that are params of the chunk, not joints.
-_NOT_A_JOINT = ("inputs:chunk", "inputs:prim_path", "inputs:write_targets",
+_NOT_A_JOINT = ("inputs:chunk", "inputs:prim_path", "inputs:write_targets", "inputs:max_force",
                 "inputs:pose")
 
 #: The group the joint sliders live in, so they can be collapsed out of the way.
@@ -381,11 +381,85 @@ def _write_target(joint_prim, kind, value):
     drive.CreateTargetPositionAttr(float(value))
 
 
+def write_joint_state(joint_prim, axis: str) -> None:
+    """The joint's start state, from its drive target: posed where the target is, at rest.
+
+    PhysX starts an articulation's joints at 0 unless PhysicsJointStateAPI says otherwise --
+    it does not read the angle off the link poses -- so an arm posed anywhere but its rest
+    snaps to rest on the first step and swings back to its targets. The state mirrors the
+    composed target, default and time samples, in the drive's units: degrees, or stage units
+    for a prismatic joint. PhysxSchema is Omniverse's, not OpenUSD's, so the schema is
+    applied by name.
+
+    Args:
+        joint_prim: The joint, with a drive target on `axis`.
+        axis: "angular" or "linear".
+    """
+    target = joint_prim.GetAttribute(f"drive:{axis}:physics:targetPosition")
+    if not target or not (target.HasAuthoredValue() or target.GetNumTimeSamples()):
+        return
+    default, samples = _target_values(target)
+    joint_prim.AddAppliedSchema(f"PhysicsJointStateAPI:{axis}")
+    position = joint_prim.CreateAttribute(f"state:{axis}:physics:position", Sdf.ValueTypeNames.Float)
+    joint_prim.CreateAttribute(f"state:{axis}:physics:velocity", Sdf.ValueTypeNames.Float).Set(0.0)
+    if samples:
+        sim_bake.write_samples(position, samples, default=float(default or 0.0))
+    else:
+        position.Set(float(default or 0.0))
+
+
+def _target_values(target):
+    """(default, [(time, value), ...]) of a drive target, as the cook writing it left it.
+
+    Read from the edit target's layer when it has the target: a chunk's layer joins the
+    stage's composition only after its first cook, so reading the composed attribute in that
+    cook gave what was upstream (the import's 0), and the joint started at rest. Composed
+    otherwise, for a target written upstream.
+    """
+    stage = target.GetStage()
+    edit = stage.GetEditTarget()
+    layer = edit.GetLayer()
+    spec_path = edit.MapToSpecPath(target.GetPath())
+    spec = layer.GetAttributeAtPath(spec_path) if layer else None
+    if spec is not None and (spec.HasDefaultValue() or layer.GetNumTimeSamplesForPath(spec_path)):
+        times = layer.ListTimeSamplesForPath(spec_path)
+        samples = [(t, float(layer.QueryTimeSample(spec_path, t))) for t in times]
+        default = spec.default if spec.HasDefaultValue() else target.Get(Usd.TimeCode.Default())
+        return default, samples
+    times = target.GetTimeSamples()
+    return target.Get(Usd.TimeCode.Default()), [(t, float(target.Get(t))) for t in times]
+
+
+def _write_joint_states(roots):
+    """write_joint_state for every joint this chunk poses."""
+    for link in _posable(roots):
+        prim = _joint_prim(link)
+        if prim is not None:
+            write_joint_state(prim, "angular" if link.joint.kind == "revolute" else "linear")
+
+
+def _write_max_force(roots, force):
+    """How hard each joint's motor may push to reach its target -- a gripper's squeeze.
+
+    Written beside the targets, for the joints this chunk targets. A chunk downstream that
+    drives some of them itself writes its own over this; a joint it leaves alone keeps this
+    one.
+    """
+    for link in _posable(roots):
+        prim = _joint_prim(link)
+        if prim is not None:
+            axis = "angular" if link.joint.kind == "revolute" else "linear"
+            UsdPhysics.DriveAPI.Apply(prim, axis).CreateMaxForceAttr(force)
+
+
 def _joint_prim(link):
     """A link's own joint prim -- the import authors it as a child of the child body."""
     for child in link.prim.GetChildren():
         if "Joint" in str(child.GetTypeName()):
-            return child
+            # Not a world anchor (URDF Import's Fixed Base): no body0, nothing to pose.
+            rel = child.GetRelationship("physics:body0")
+            if rel and rel.GetTargets():
+                return child
     return None
 
 
@@ -618,6 +692,11 @@ def _execute(node):
         if keyed:
             # Keyed sliders (chunk.set_key): the pose across their range, on top.
             apply_keyed_pose(stage, roots, values, keyed, node, write_targets=write)
+        force = node.get_param("max_force")
+        if write and force is not None and force.value > 0.0:
+            _write_max_force(roots, float(force.value))
+        if write:
+            _write_joint_states(roots)
     # Only when the shape of the work changes, not once per cook. A slider drag cooks this
     # chunk several times a second, and even at debug level each log call is free in a
     # terminal but not in a panel that captures stdout into a widget -- there it is a
@@ -672,6 +751,15 @@ def main():
             tooltip="Also author drive:<axis>:physics:targetPosition on each joint. The "
                     "transforms say where the robot is; this says where it is being asked "
                     "to go, which is what an engine with actuators reads.",
+        ),
+        chunk.Slider(
+            "max_force", "Max Force", min_value=0.0, max_value=50.0, default_value=0.0,
+            flags=ChunkFlags.ParamFlags.LABELED,
+            tooltip="The most each joint's motor may push to reach its target, in N m for a "
+                    "turning joint (N for a sliding one): "
+                    "drive:<axis>:physics:maxForce. How hard a gripper squeezes -- too "
+                    "much and the object squirts out, too little and it slips. 0 leaves it "
+                    "unlimited. Needs Write Drive Targets.",
         ),
         chunk.Group(
             _GROUP, "Joints",
