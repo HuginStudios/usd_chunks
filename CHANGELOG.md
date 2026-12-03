@@ -16,6 +16,11 @@ This file starts with the first release; development before that is in the commi
   so it can be seen and clicked. For a handle on a locator the chunk makes, which nothing in
   the scene draws. The marker is recorded on the chunk prim with the handle's other settings,
   for the host to draw; a marker on a shape handle, or an unknown shape, fails at load.
+### Fixed
+
+- Curves to Mesh's tubes face outward. They were built inside out: they shaded dark in a
+  renderer that lights one side, and a displacement or anything else that moves points along
+  their normals pushed them inward. Ribbons are unchanged.
 
 ## [1.0.0-rc.3] - 2026-12-01
 

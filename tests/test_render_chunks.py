@@ -1306,6 +1306,26 @@ class TestRenderRop:
         assert argv[-1] == str(tmp_path / "beauty.####.png")
         assert argv[-2].endswith(".usda"), "the staged scene file is the last positional input"
 
+    def test_command_mode_creates_the_folders_it_writes_into(self, monkeypatch, tmp_path):
+        scene, _stage = _setup_stage()
+        _var, product, _settings = _render_network(scene)
+        product.get_param("product_name").value = str(tmp_path / "products" / "frame.####.exr")
+        product.execute()
+        mod, rop = self._rop(scene)
+        rop.get_param("output_image").value = str(tmp_path / "images" / "beauty.####.png")
+
+        monkeypatch.setattr(mod, "_resolve_command", lambda _cmd: ["usdrecord"])
+        seen = {}
+
+        def _fake_run(argv, **kwargs):
+            seen["dirs"] = ((tmp_path / "images").is_dir(), (tmp_path / "products").is_dir())
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(mod.subprocess, "run", _fake_run)
+        mod.commit(rop)
+
+        assert seen["dirs"] == (True, True), "both folders must exist before the renderer starts"
+
     def test_staged_scene_file_is_removed_unless_kept(self, monkeypatch, tmp_path):
         scene, _stage = _setup_stage()
         _render_network(scene)

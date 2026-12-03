@@ -652,7 +652,12 @@ def _command_argv(node, output_image):
             command,
         )
         return None
-    scene_path = _export_for_render(node.get_stage())
+    stage = node.get_stage()
+    # usdrecord and husk do not create the folders they write into, any more than the
+    # delegates Hydra mode runs do: the Output Image's and each RenderProduct's.
+    _ensure_parent_dir(chunk_utils.cwd_relative(output_image))
+    _prepare_product_dirs(stage, _resolve_settings_path(node, stage))
+    scene_path = _export_for_render(stage)
     return _build_argv(node, prefix, scene_path, output_image), scene_path
 
 
