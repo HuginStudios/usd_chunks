@@ -76,6 +76,7 @@ class GizmoDesc:
     editmode: tuple = (core.GIZMO_DEFAULT_EDIT_MODE,)
     offset: tuple | None = None   # where the handle sits relative to the anchor
     size: float | None = None     # relative size hint; None means the host decides
+    marker: str | None = None     # a manipulator drawn as this shape while its chunk is selected
 
 
 # ---------------------------------------------------------------------------
@@ -529,6 +530,8 @@ def _record_matches(prim: Usd.Prim, chunk: core.ChunkBase, gizmo) -> bool:
 
     if token("type") != gizmo.type or token("axis") != gizmo.axis:
         return False
+    if token("marker") != getattr(gizmo, "marker", None):
+        return False
     literal = str(gizmo.anchor).startswith("/")
     if literal != (token("anchorSource") is None):
         return False
@@ -617,6 +620,8 @@ def _author_one(stage: Usd.Stage, prim: Usd.Prim, chunk: core.ChunkBase, gizmo) 
         _uniform_token(prim, _attr_name(gizmo.name, "axis")).Set(gizmo.axis)
     if gizmo.space and gizmo.space != "local":
         _uniform_token(prim, _attr_name(gizmo.name, "space")).Set(gizmo.space)
+    if getattr(gizmo, "marker", None):
+        _uniform_token(prim, _attr_name(gizmo.name, "marker")).Set(gizmo.marker)
 
     _author_offset(prim, chunk, gizmo)
 
@@ -763,6 +768,7 @@ def _read_gizmos(prim: Usd.Prim, chunk=None) -> list:
         modes = tuple(mode_attr.Get() or ()) if mode_attr else ()
         offset_attr = prim.GetAttribute(_attr_name(name, "offset"))
         size_attr = prim.GetAttribute(_attr_name(name, "size"))
+        marker_attr = prim.GetAttribute(_attr_name(name, "marker"))
         offset = offset_attr.Get() if offset_attr else None
         size = size_attr.Get() if size_attr else None
 
@@ -779,6 +785,7 @@ def _read_gizmos(prim: Usd.Prim, chunk=None) -> list:
             editmode=modes or (core.GIZMO_DEFAULT_EDIT_MODE,),
             offset=tuple(offset) if offset is not None else None,
             size=float(size) if size is not None else None,
+            marker=(marker_attr.Get() if marker_attr else None) or None,
         ))
     return descs
 
