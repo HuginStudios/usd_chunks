@@ -942,10 +942,17 @@ def _scatter_tiles(triangles, count, rng, spacing, scale_rng, scale_lo, scale_hi
     within = np.arange(int(per.sum())) - np.repeat(np.cumsum(per) - per, per)
     rows_b = np.repeat(last[:, 1] - first[:, 1] + 1, per)
     covered = (np.repeat(first[:, 0], per) + within // rows_b) * wide + np.repeat(first[:, 1], per) + within % rows_b
-    band_cells = {band: np.unique(covered[band_of[owner] == band]) for band in np.unique(band_of).tolist()}
-    # One flag per grid cell, raised for the band being laid: a lookup rather than a search.
+    # The covered cells grouped by band once, and each band's raised on a grid of flags: the
+    # flags give its cells sorted and without repeats (as np.unique did, band by band over every
+    # covered cell) and answer "is this point near the band" as a lookup rather than a search.
     tall = int(last[:, 0].max()) + 2
     flags = np.zeros(tall * wide, dtype=bool)
+    cell_band = band_of[owner]
+    by_band = np.argsort(cell_band, kind="stable")
+    all_bands = np.unique(band_of)
+    band_from = np.searchsorted(cell_band[by_band], all_bands)
+    band_to = np.searchsorted(cell_band[by_band], all_bands, side="right")
+    band_span = dict(zip(all_bands.tolist(), zip(band_from.tolist(), band_to.tolist())))
     # Per band, the tile laid over its own triangles' footprint: (band, ab, sc).
     laid = []
     for band in np.unique(band_of).tolist():
@@ -959,7 +966,8 @@ def _scatter_tiles(triangles, count, rng, spacing, scale_rng, scale_lo, scale_hi
         unsquash = np.eye(2) - (1.0 - 1.0 / k) * np.outer(fall, fall)
         sel = band_of == band
         flags[:] = False
-        flags[band_cells[band]] = True
+        flags[covered[by_band[slice(*band_span[band])]]] = True
+        cells = np.flatnonzero(flags)
         corners = np.concatenate((v0s[sel], v1s[sel], v2s[sel]))[:, [a, b]]
         lo, hi = corners.min(axis=0), corners.max(axis=0)
         # Every copy of the tile that overlaps the band's footprint, found in the tile's own
@@ -967,7 +975,7 @@ def _scatter_tiles(triangles, count, rng, spacing, scale_rng, scale_lo, scale_hi
         box = np.array([[lo[0], lo[1]], [hi[0], lo[1]], [lo[0], hi[1]], [hi[0], hi[1]]]) @ unsquash.T
         ia = np.arange(math.floor(box[:, 0].min() / side), math.floor(box[:, 0].max() / side) + 1)
         ib = np.arange(math.floor(box[:, 1].min() / side), math.floor(box[:, 1].max() / side) + 1)
-        offsets = _copies_reaching(band_cells[band], wide, cell, origin, unsquash, side, ia, ib) * side
+        offsets = _copies_reaching(cells, wide, cell, origin, unsquash, side, ia, ib) * side
         ab = (offsets[:, None, :] + tile_ab[None, :, :]).reshape(-1, 2) @ squash.T
         sc = np.tile(tile_sc, len(offsets))
         # Near the band's own cells, then inside its box: the same points as box-then-cells.
@@ -1015,12 +1023,20 @@ def _scatter_tiles(triangles, count, rng, spacing, scale_rng, scale_lo, scale_hi
     # before it, so the points are dropped a run of ranks at a time, and once a run leaves
     # Count of them kept the rest need not be dropped at all: a Count far below what the
     # ground holds (4,000 stones where a million fit) dropped every point before cutting.
-    by_rank = np.argsort(rank, kind="stable")
     settle = any(band > 0 for band, _, _ in laid)
     parts, found, done, run = [], 0, 0, max(4 * count, _TILE_BLOCK)
+    # Only the first run in order to begin with (a partial sort, ranks being distinct floats);
+    # every point is sorted only if that run falls short.
+    if run < len(rank):
+        by_rank = np.argpartition(rank, run)[:run]
+        by_rank = by_rank[np.argsort(rank[by_rank], kind="stable")]
+    else:
+        by_rank = np.argsort(rank, kind="stable")
     rows = np.zeros(0, dtype=np.int64)
     with ThreadPoolExecutor(max(1, os.cpu_count() or 1), initializer=kd_query.single_thread) as pool:
-        while done < len(by_rank):
+        while done < len(rank):
+            if done >= len(by_rank):
+                by_rank = np.argsort(rank, kind="stable")
             chunk = by_rank[done:done + run]
             done += len(chunk)
             run *= 2
@@ -1034,7 +1050,7 @@ def _scatter_tiles(triangles, count, rng, spacing, scale_rng, scale_lo, scale_hi
             new = list(pool.map(block, jobs))
             parts += new
             found += sum(len(p[0]) for p in new)
-            if not found or (found < count and done < len(by_rank)):
+            if not found or (found < count and done < len(rank)):
                 continue  # the settle only takes points away: not enough yet
             rows = np.concatenate([p[0] for p in parts])
             pos = np.concatenate([p[1] for p in parts])
