@@ -2706,6 +2706,8 @@ class _RowPass:
     surface: object
     notes: list
     per_area: bool = False  # the count is a Density per m²: a row's share follows its ground
+    tiles: bool = False  # Sampling: Tiles, used for a pass that can (spacing, nothing past 90°)
+    up_idx: int = 2
 
 
 def _matching(tokens, protos, rules, members):
@@ -2822,9 +2824,14 @@ def _scatter_by_rows(triangles, protos, rules, total, seed, cfg):
                     avoid = before if avoid is None else _AvoidEither(avoid, before)
         if count <= 0 or not len(tris):
             continue
-        pos, nrm, drawn = _scatter_sized(
+        # Tiles drops points from above, so a pass whose slope band reaches past 90° (faces
+        # pointing down) is placed with Darts, as Max Slope does without rules.
+        faces_up = rule is None or rule.slope_max <= 90.0
+        place = _scatter_tiles if cfg.tiles and gap > 0.0 and faces_up else _scatter_sized
+        extra = {"up_idx": cfg.up_idx} if place is _scatter_tiles else {}
+        pos, nrm, drawn = place(
             tris, count, random.Random(seed + 7919 * g), gap, random.Random(seed + 13 + 7919 * g),
-            cfg.scale_min, cfg.scale_max, cfg.bias, mask=mask, avoid=avoid, vary=cfg.vary)
+            cfg.scale_min, cfg.scale_max, cfg.bias, mask=mask, avoid=avoid, vary=cfg.vary, **extra)
         n = len(drawn)
         if not n:
             continue
@@ -3731,13 +3738,12 @@ def execute(node):
                 if not avoid.active:
                     avoid = None
             if len(surf_tris) and any(r.active for r in rules.values()):
-                # A row with rules of its own: each such row is placed in its own pass. Tiles
-                # lays one pattern for every prototype, so it gives way to Darts here.
+                # A row with rules of its own: each such row is placed in its own pass, with
+                # the chunk's Sampling where the pass allows it.
                 cfg = _RowPass(world_up, chunk_spacing, auto_spacing, foot_each, scale_min, scale_max,
                                scale_bias, size_spacing, mask, avoid, surface_prim, notes,
-                               per_area=density_per_m2 > 0.0)
-                if sampling == "Tiles":
-                    notes.append("Rules Per Row places with Darts, not Tiles")
+                               per_area=density_per_m2 > 0.0,
+                               tiles=sampling == "Tiles" and max_slope <= 90.0, up_idx=up_idx)
                 positions, normals, sizes, by_rows = _scatter_by_rows(surf_tris, protos, rules, max_count,
                                                                       seed, cfg)
             elif len(surf_tris) and sampling == "Tiles" and spacing > 0 and max_slope <= 90.0:

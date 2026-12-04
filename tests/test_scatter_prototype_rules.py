@@ -281,14 +281,18 @@ def test_with_a_density_per_square_metre_a_row_gets_it_on_its_own_ground():
         assert grass == pytest.approx(0.1, rel=0.15)
 
 
-def test_keep_away_is_edge_to_edge_whatever_the_row_spacing():
+@pytest.mark.parametrize("sampling", ["Darts", "Tiles"])
+def test_keep_away_is_edge_to_edge_whatever_the_row_spacing(sampling):
     with Scene() as scene:
         stage = scene.get_stage()
         _grid(stage)
         _library(stage)
-        _scatter(scene, **{"0.rule_spacing": 6.0, "1.rule_away": "/lib/rock", "1.rule_away_distance": 0.0,
-                           "1.rule_spacing": 4.0})
+        made = _scatter(scene, **{"0.rule_spacing": 6.0, "1.rule_away": "/lib/rock", "1.rule_away_distance": 0.0,
+                                  "1.rule_spacing": 4.0})
+        scene.set(made, sampling=sampling)
         placed = _placed(stage)
+        assert len(placed[0]) > 10 and len(placed[1]) > 10
+        assert _min_distance(placed[0]) >= 5.99, "the rocks' own Spacing"
 
         gap = _min_distance(placed[1], placed[0])
         assert 0.99 <= gap < 1.4, "a cube's half plus a cube's half, not the rocks' Spacing"
