@@ -2604,6 +2604,11 @@ class _RowRules:
     near: tuple = ()
     near_radius: float = 3.0
 
+    def same(self, other) -> bool:
+        """Whether *other* has the same rules: consecutive rows that do share one pass."""
+        keys = ("fields", "slope_min", "slope_max", "spacing", "away", "away_distance", "near", "near_radius")
+        return all(getattr(self, k) == getattr(other, k) for k in keys)
+
     @property
     def active(self):
         """Whether the row has a rule: then it is placed in a pass of its own."""
@@ -2691,7 +2696,8 @@ def _matching(tokens, protos, rules, members):
 
 def _scatter_by_rows(triangles, protos, rules, total, seed, cfg):
     """Place each Prototypes row that has rules in a pass of its own, in row order, and the
-    rows without rules together in one pass where the first of them is.
+    rows without rules together in one pass where the first of them is. Consecutive rows with
+    the same rules share a pass: one layer of several assets, each with its own Mix and Scale.
 
     A row's rules narrow the chunk's: its Fields multiply the Density Field, its Slope band
     sits inside Max Slope, its Keep Away From adds to the chunk's. Its share of *total* is
@@ -2708,7 +2714,7 @@ def _scatter_by_rows(triangles, protos, rules, total, seed, cfg):
             if not shared:
                 groups.append((None, shared))
             shared.append(k)
-        elif groups and groups[-1][0] is rule:
+        elif groups and groups[-1][0] is not None and groups[-1][0].same(rule):
             groups[-1][1].append(k)
         else:
             groups.append((rule, [k]))

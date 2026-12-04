@@ -164,3 +164,29 @@ def test_a_row_field_is_in_the_cook_cache_key():
         values = np.asarray(UsdGeom.PrimvarsAPI(mesh.GetPrim()).GetPrimvar("inland").Get())
         UsdGeom.PrimvarsAPI(mesh.GetPrim()).GetPrimvar("inland").Set(Vt.FloatArray.FromNumpy(1.0 - values))
         assert scatter.cache_key(made) != before
+
+
+def test_consecutive_rows_with_the_same_rules_are_one_layer():
+    """Two rock assets, each its own row, keep the layer's spacing from each other too."""
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _grid(stage)
+        _library(stage)
+        _scatter(scene, **{"0.rule_spacing": 4.0, "1.rule_spacing": 4.0})
+
+        placed = _placed(stage)
+        assert len(placed[0]) > 10 and len(placed[1]) > 10
+        assert _min_distance(np.concatenate([placed[0], placed[1]])) >= 4.0 - 1e-3
+
+
+def test_a_share_can_be_a_count_over_100():
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _grid(stage)
+        _library(stage)
+        made = _scatter(scene, **{"0.proto_weight": 6000.0, "1.proto_weight": 2000.0})
+
+        rows = made.get_param("prototypes")
+        assert rows.get_indexed_param("proto_weight", 0).value == 6000.0
+        placed = _placed(stage)
+        assert len(placed[0]) == 3 * len(placed[1])
