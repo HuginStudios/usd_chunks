@@ -366,9 +366,18 @@ To switch it off, set [`USD_CHUNKS_OPEN_CACHE=0`](install.md#environment-variabl
 
 ### Baking keyed params
 
-A param can carry keys ([Key params](scripting.md#key-params)). A chunk that bakes a frame
-range reads them through the param's key source, so a param wired to a keyed one counts as
-keyed too:
+A param can carry keys ([Key params](scripting.md#key-params)). A chunk needs no code for
+them: when it has keyed params, its `execute` runs at the host's current frame, each keyed
+param's `value` reading that frame's value, and runs again as the frame changes. A param
+wired to a keyed one reads the frame's value too. What it writes is kept as a time sample at
+that frame, beside the frames cooked before, so a frame played again cooks nothing. On
+export, the frames of the stage's frame range still missing are cooked the same way.
+
+Each frame is a whole cook. A slow chunk, one that depends on the frame before (a solver,
+an IK seeded from its last solve), or one dragged interactively over a long range, reads its
+keys itself instead, and says so in its config with `reads_keys=True`:
+it is then cooked once, as usual. It reads them through the param's key source, so a param
+wired to a keyed one counts as keyed too:
 
 ``` py
 def execute(node):
@@ -384,6 +393,9 @@ def execute(node):
 `chunk.key_value(keys, frame)` gives the same for keys you already hold. Write the frames
 with `sim_bake.write_samples`, which authors them all in one change. Keys are not read live
 as the timeline plays yet: a chunk bakes its range when it cooks.
+
+The per-frame bake doesn't sample what a cook writes outside the chunk's own layer, prims that
+exist only at some frames, or params a cook sets on itself (Camera's Aim At turning Rotate).
 
 ### Long bakes: `sim_bake`
 

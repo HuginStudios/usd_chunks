@@ -775,6 +775,8 @@ def main():
 
 def config():
     return chunk.DefaultConfig(
+        # It bakes its keyed joints itself, in one cook.
+        reads_keys=True,
         category=chunk.StandardCategory.RIGS,
         icon="bone",
         description="""

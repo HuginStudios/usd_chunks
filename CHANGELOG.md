@@ -20,7 +20,17 @@ This file starts with the first release; development before that is in the commi
   a plain `@Node.param@` takes that one's keys, so one keyed param can animate many.
   `chunk.key_value(keys, frame)` gives the value keys hold at a frame. See "Baking keyed
   params" in `docs/writing-a-chunk.md`.
-- Transform bakes its keyed translate, rotate and scale across the keyed range, and Pose
+- Keys animate any chunk, as Houdini evaluates animated parameters: a chunk with keyed
+  params cooks at the host's current frame, each keyed param (and each param wired to one)
+  reading that frame's value, and keeps each frame it cooked as a time sample in its layer,
+  so a frame played again cooks nothing until something it depends on changes.
+  `Scene.export` and `Scene.commit` cook the frames of the stage's frame range still
+  missing. A camera's keyed focal
+  length or focus distance animates with no code in the Camera chunk. A chunk that bakes its
+  keys itself declares `reads_keys=True` in its config and is cooked once. See "Baking keyed
+  params" in `docs/writing-a-chunk.md`.
+- Transform bakes its keyed translate, rotate and scale across the keyed range (wired to a
+  keyed param too), and Pose
   Articulation bakes its keyed joints and their drive targets, so a solver downstream follows
   them. Pose Articulation's helpers for posing in memory (`rest_locals`, `posed_locals`,
   `rest_locals_reader`, `upstream_is_animated`) let a chunk downstream bake a range over

@@ -92,6 +92,7 @@ from usd_chunks.chunk_registry import installed_version, split_requirement
 from usd_chunks import asset_paths, chunk_cook, chunk_utils
 from usd_chunks.chunk_attributes import AttributeMetadata, CopyMode, SendMode
 from usd_chunks import chunk_core as _chunk_core
+from usd_chunks import key_bake as _key_bake
 
 if TYPE_CHECKING:
     from attr import Attribute
@@ -871,7 +872,10 @@ def set_key(param: ChunkParamBase, frame: float, value: Any) -> bool:
 
 
 def get_keys(param: ChunkParamBase) -> list:
-    """The param's keys as (frame, value), in frame order; empty when it has none."""
+    """The param's keys as (frame, value), in frame order; empty when it has none -- and
+    while a keyed chunk's frame is baked (key_bake), whose params read that frame's value."""
+    if _key_bake.baking():
+        return []
     owner = param.get_chunk()
     store = _chunk_core.KEY_STORE
     return store().param_keys(owner, param) if owner is not None and store is not None else []

@@ -52,6 +52,7 @@ from usd_chunks import (
     chunk_scheduler,
     cook_cache,
     cook_timings,
+    key_bake,
     layer_arcs,
     layer_reconcile,
     open_cache,
@@ -728,6 +729,8 @@ def cook(chunk, layer_of: Callable, stamp: Callable) -> bool:
         _mark_not_cooked(chunk, blocker)
         return False
 
+    # Keyed params, in a module that does not read keys itself: cooked at the frame (key_bake).
+    execute = key_bake.wrap(chunk, execute, cooking_into)
     try:
         _run(chunk, stage, ctx, execute, layer_of, stamp)
     except Exception as e:
@@ -1142,7 +1145,8 @@ def _run(chunk, stage, ctx, execute, layer_of, stamp) -> None:
                     # What a param drives is its own state, not the cook's
                     # output -- see ChunkBase.reauthor_driven_attrs.
                     if ctx.anonymous:
-                        chunk.reauthor_driven_attrs()
+                        with key_bake.driven_at_frame(chunk):
+                            chunk.reauthor_driven_attrs()
                     if skipping:
                         # What the reconcile changed, when nothing else wrote to the layer since
                         # the chunks below last saw it (_Writes): no second look at every spec.

@@ -96,7 +96,7 @@ def _keyed_samples(node):
     keyed = {}
     for name in _KEYABLE:
         param = node.get_param(name)
-        if param is not None and (keys := chunk.get_keys(param)):
+        if param is not None and (keys := chunk.get_keys(chunk.key_source(param))):
             keyed[name] = [(float(f), float(v)) for f, v in keys]
     if not keyed:
         return None
@@ -547,6 +547,8 @@ def main():
 
 def config():
     return chunk.DefaultConfig(
+        # It bakes its keys itself, one matrix per frame in one cook (_keyed_samples).
+        reads_keys=True,
         # No gizmos block: the handles are declared as gizmo= on the three groups in main().
         category=chunk.StandardCategory.TRANSFORM,
         icon="move",
