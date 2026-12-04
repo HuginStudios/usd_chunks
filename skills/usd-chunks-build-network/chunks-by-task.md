@@ -54,6 +54,7 @@ the network can't show, change or rebuild.
 - `remesh_proxy`: one closed proxy mesh for what decimation can't reduce (leaf cards, CAD assemblies).
 - `uv_unwrap`: automatic UVs (xatlas), e.g. on a proxy before baking.
 - `bake_textures`: bake a detailed asset's colour, roughness, metal and normals onto a low-poly mesh.
+- `terrain`: move ground up by a 0..1 field (a `noise_field` Fractal): hills, mountains, islands with beaches and craters, terraced cliffs. Presets.
 
 ## Materials and colour
 
