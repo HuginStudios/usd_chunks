@@ -32,12 +32,14 @@ from usd_chunks import chunk, chunk_stage, chunk_utils, mesh_math
 
 try:
     from scipy import ndimage
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
     from scipy.spatial import cKDTree
     from skimage.measure import marching_cubes
 
     _HAS_DEPS = True
 except ImportError:  # pragma: no cover - only on a machine without the wheels
-    ndimage = cKDTree = marching_cubes = None
+    ndimage = cKDTree = marching_cubes = coo_matrix = connected_components = None
     _HAS_DEPS = False
 
 logger = logging.getLogger(__name__)
@@ -47,6 +49,12 @@ logger = logging.getLogger(__name__)
 _SAMPLES_PER_VOXEL = 2.0
 #: Voxels past the push kept exact, and empty voxels round the grid's edge.
 _BAND = 3
+#: Pieces of the new surface with fewer points than this are specks left by the voxels, dropped.
+_SPECK = 64
+#: Attributes of the old mesh that count its points or faces: blocked, or they'd be read
+#: against the new ones (holes punched in random faces, velocities on the wrong points).
+_STALE = ("holeIndices", "velocities", "accelerations", "creaseIndices", "creaseLengths",
+          "creaseSharpnesses", "cornerIndices", "cornerSharpnesses")
 
 
 def _report(node, text: str) -> None:
@@ -80,6 +88,45 @@ def _per_corner(mesh: UsdGeom.Mesh, name: str, n_points: int, corners: np.ndarra
     return None
 
 
+def is_closed(points: np.ndarray, tris: np.ndarray) -> bool:
+    """Whether every edge is shared by exactly two triangles, with points at the same place
+    welded first (a mesh split along its UV seams is still closed)."""
+    size = float(np.ptp(points, axis=0).max()) if len(points) else 0.0
+    _, weld = np.unique(np.rint(points / max(size * 1e-6, 1e-12)).astype(np.int64), axis=0, return_inverse=True)
+    t = weld.reshape(-1)[tris]
+    edges = np.sort(np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]]), axis=1)
+    edges = edges[edges[:, 0] != edges[:, 1]]
+    if not len(edges):
+        return False
+    _, counts = np.unique(edges, axis=0, return_counts=True)
+    return bool((counts == 2).all())
+
+
+def signed_volume(points: np.ndarray, tris: np.ndarray) -> float:
+    """The volume the triangles enclose: negative when they face inward."""
+    a, b, c = points[tris[:, 0]], points[tris[:, 1]], points[tris[:, 2]]
+    return float(np.einsum("ij,ij->", a, np.cross(b, c)) / 6.0)
+
+
+def _drop_specks(verts: np.ndarray, faces: np.ndarray):
+    """The surface without pieces of fewer than _SPECK points (unless that is all there is)."""
+    n = len(verts)
+    rows = np.concatenate([faces[:, 0], faces[:, 1], faces[:, 2]])
+    cols = np.concatenate([faces[:, 1], faces[:, 2], faces[:, 0]])
+    count, label = connected_components(coo_matrix((np.ones(len(rows)), (rows, cols)), shape=(n, n)),
+                                        directed=False)
+    if count == 1:
+        return verts, faces
+    sizes = np.bincount(label, minlength=count)
+    keep = sizes >= min(_SPECK, int(sizes.max()))
+    if keep.all():
+        return verts, faces
+    kept_v = keep[label]
+    remap = np.cumsum(kept_v) - 1
+    kept_f = kept_v[faces[:, 0]]
+    return verts[kept_v], remap[faces[kept_f]]
+
+
 def sample_surface(points, tris, voxel):
     """Points over the triangles, about _SAMPLES_PER_VOXEL per voxel edge, plus the corners:
     `(samples, triangle of each, barycentrics of each)`. Seeded: the same mesh, the same
@@ -102,13 +149,16 @@ def sample_surface(points, tris, voxel):
     return samples, tri, bary
 
 
-def build(points, tris, normals, voxel, corner_push=None, height=0.0, smooth=0.6):
+def build(points, tris, normals, voxel, corner_push=None, height=0.0, smooth=0.6, closed=None):
     """The pushed solid's surface, or None when nothing is left: `(points, triangles, the old
     triangle and barycentrics nearest each new point, whether the mesh was closed)`.
 
     *normals* is each old triangle's outward normal, *corner_push* the -1..1 push at each
-    triangle corner (T, 3), or None for none.
+    triangle corner (T, 3), or None for none. *closed*: whether the mesh is closed, or None to
+    tell from its edges.
     """
+    if closed is None:
+        closed = is_closed(points, tris)
     samples, tri, bary = sample_surface(points, tris, voxel)
     field = None if corner_push is None else np.einsum("ij,ij->i", corner_push[tri], bary)
     reach = abs(height)
@@ -118,11 +168,12 @@ def build(points, tris, normals, voxel, corner_push=None, height=0.0, smooth=0.6
     occupied = np.zeros(shape, dtype=bool)
     cells = np.rint((samples - lo) / voxel).astype(np.int64)
     occupied[cells[:, 0], cells[:, 1], cells[:, 2]] = True
-    # Random samples can miss a voxel the surface only clips, and the fill leaks out through
-    # the gap: the shell is one voxel thicker for the fill, and its side read off the normals.
+    # Random samples can miss a voxel the surface only clips, and a region would leak out
+    # through the gap: the shell is one voxel thicker, and its side read off the normals.
     shell = ndimage.binary_dilation(occupied)
-    solid = ndimage.binary_fill_holes(shell)
-    closed = bool((solid & ~shell).any())
+    solid = _inside(shell, samples, tri, normals, lo, voxel)
+    closed = closed or bool(solid.any())
+    solid |= shell
 
     # Far from the surface, the distance in whole voxels is enough: no push reaches there.
     rough, nearest_cell = ndimage.distance_transform_edt(~occupied, return_indices=True)
@@ -165,12 +216,35 @@ def build(points, tris, normals, voxel, corner_push=None, height=0.0, smooth=0.6
     verts, faces, _n, _v = marching_cubes(-values, 0.0, spacing=(voxel,) * 3, allow_degenerate=False)
     if not len(faces):
         return None
+    verts, faces = _drop_specks(verts, faces)
     out = verts.astype(np.float64) + lo
     # marching_cubes winds a positive-inside field's faces inward; USD wants them
     # counter-clockwise seen from outside.
     faces = np.ascontiguousarray(faces[:, ::-1], dtype=np.int64)
     _d, which = cKDTree(samples).query(out, workers=-1)
     return out, faces, tri[which], bary[which], closed
+
+
+def _inside(shell, samples, tri, normals, lo, voxel) -> np.ndarray:
+    """The voxels inside the mesh and clear of its shell. Each region the shell closes off is
+    inside or out by the normals of the walls round it, so a hollow stays hollow; the region
+    round the grid's edge is outside."""
+    label, count = ndimage.label(~shell)
+    if count < 2:
+        return np.zeros(shell.shape, dtype=bool)
+    outside = np.unique(np.concatenate([label[0].ravel(), label[-1].ravel(), label[:, 0].ravel(),
+                                        label[:, -1].ravel(), label[:, :, 0].ravel(), label[:, :, -1].ravel()]))
+    # A region's voxels touching the shell, each voting by which side of its nearest sample it is.
+    edge = ~shell & ndimage.binary_dilation(shell)
+    idx = np.nonzero(edge)
+    centres = lo + np.stack(idx, axis=1) * voxel
+    _d, near = cKDTree(samples).query(centres, workers=-1)
+    facing = np.einsum("ij,ij->i", centres - samples[near], normals[tri[near]])
+    votes = np.bincount(label[idx], weights=np.where(facing < 0.0, 1.0, -1.0), minlength=count + 1)
+    inside = votes > 0.0
+    inside[0] = False
+    inside[outside] = False
+    return inside[label]
 
 
 def vertex_normals(points: np.ndarray, tris: np.ndarray) -> np.ndarray:
@@ -199,6 +273,10 @@ def _reshape(stage, prim, upstream_mesh, name, height, midpoint, resolution, smo
     left = upstream_mesh.GetOrientationAttr().Get() == UsdGeom.Tokens.leftHanded
     face_n = np.cross(world[tris[:, 1]] - world[tris[:, 0]], world[tris[:, 2]] - world[tris[:, 0]])
     face_n *= -1.0 if left else 1.0
+    closed = is_closed(world, tris)
+    # Wound inward, or mirrored by its transform: the normals are turned to face out.
+    if closed and signed_volume(world, tris) * (-1.0 if left else 1.0) < 0.0:
+        face_n = -face_n
     face_n /= np.maximum(np.linalg.norm(face_n, axis=1, keepdims=True), 1e-12)
 
     field = None
@@ -208,12 +286,20 @@ def _reshape(stage, prim, upstream_mesh, name, height, midpoint, resolution, smo
         note = f"no primvars:{name}"
     if values is None:
         height = 0.0
-    longest = float(np.ptp(world, axis=0).max())
+    # Voxels across the pushed shape, not the mesh: a big Height on a small mesh widens the
+    # voxel instead of growing the grid without end.
+    longest = float(np.ptp(world, axis=0).max()) + 2.0 * abs(height)
     voxel = max(longest, 1e-6) / max(int(resolution), 8)
     if values is not None:
         field = push(values[..., 0], midpoint)
-    built = build(world, tris, face_n, voxel, field, height, smooth)
+    built = build(world, tris, face_n, voxel, field, height, smooth, closed)
+    out = UsdGeom.Mesh(stage.OverridePrim(prim.GetPath()))
     if built is None:
+        # Nothing left: an empty mesh, not the old one showing through.
+        out.CreatePointsAttr().Set(Vt.Vec3fArray())
+        out.CreateFaceVertexCountsAttr().Set(Vt.IntArray())
+        out.CreateFaceVertexIndicesAttr().Set(Vt.IntArray())
+        out.CreateExtentAttr().Block()
         return 0, "nothing left: the push took the whole mesh in"
     out_world, faces, which_tri, which_bary, closed = built
     if not closed and not note:
@@ -221,7 +307,6 @@ def _reshape(stage, prim, upstream_mesh, name, height, midpoint, resolution, smo
 
     inv = np.linalg.inv(m)
     local = out_world @ inv[:3, :3] + inv[3, :3]
-    out = UsdGeom.Mesh(stage.OverridePrim(prim.GetPath()))
     vt = Vt.Vec3fArray.FromNumpy(local.astype(np.float32))
     out.CreatePointsAttr().Set(vt)
     out.CreateFaceVertexCountsAttr().Set(Vt.IntArray.FromNumpy(np.full(len(faces), 3, dtype=np.int32)))
@@ -231,16 +316,20 @@ def _reshape(stage, prim, upstream_mesh, name, height, midpoint, resolution, smo
     out.CreateSubdivisionSchemeAttr().Set(UsdGeom.Tokens.none)
     out.CreateNormalsAttr().Set(Vt.Vec3fArray.FromNumpy(vertex_normals(local, faces).astype(np.float32)))
     out.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
+    for attr_name in _STALE:
+        if (attr := upstream_mesh.GetPrim().GetAttribute(attr_name)) and attr.HasAuthoredValue():
+            out.GetPrim().GetAttribute(attr_name).Block()
 
     # Primvars onto the new points: each is read at the old surface point nearest a new one.
     api = UsdGeom.PrimvarsAPI(out.GetPrim())
     for pv in UsdGeom.PrimvarsAPI(upstream_mesh.GetPrim()).GetPrimvarsWithValues():
         pname = pv.GetPrimvarName()
-        if pname == "normals":
-            continue
-        carried = _per_corner(upstream_mesh, pname, len(pts), corners, tris)
         target = api.GetPrimvar(pname) or api.CreatePrimvar(pname, pv.GetTypeName())
-        if carried is None or pv.GetInterpolation() in (UsdGeom.Tokens.faceVarying, UsdGeom.Tokens.uniform):
+        carried = None if pname == "normals" else _per_corner(upstream_mesh, pname, len(pts), corners, tris)
+        # By corner (UVs) a value jumps at seams, so it can't be blended across one; the field
+        # is one number everywhere, so it comes along whatever its interpolation.
+        by_corner = pv.GetInterpolation() == UsdGeom.Tokens.faceVarying and pname != name
+        if carried is None or by_corner or pv.GetInterpolation() == UsdGeom.Tokens.uniform:
             # By face or by corner, from faces that are gone: blocked, not left mismatched.
             target.GetAttr().Block()
             if target.GetIndicesAttr():
@@ -248,7 +337,11 @@ def _reshape(stage, prim, upstream_mesh, name, height, midpoint, resolution, smo
             continue
         if pv.GetInterpolation() == UsdGeom.Tokens.constant:
             continue
-        blended = np.einsum("ij,ijk->ik", which_bary, carried[which_tri])
+        if np.asarray(pv.Get()).dtype.kind in "iub":
+            # Ids and flags: the nearest corner's, not a number between two of them.
+            blended = carried[which_tri, np.argmax(which_bary, axis=1)]
+        else:
+            blended = np.einsum("ij,ijk->ik", which_bary, carried[which_tri])
         type_name = pv.GetTypeName()
         try:
             value = type_name.type.pythonClass.FromNumpy(
@@ -353,6 +446,7 @@ def config():
             "\n"
             "Resolution [resolution] sets the detail, in voxels across the mesh. The new surface\n"
             "keeps the field and the per-point primvars; UVs are gone (shade with triplanar\n"
-            "mapping). An arch is a tube mesh along a curve, then Noise Field, then Rock."
+            "mapping), and GeomSubsets are turned off, so bind materials to the whole mesh. An\n"
+            "arch is a tube mesh along a curve, then Noise Field, then Rock."
         ),
     )
