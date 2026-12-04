@@ -312,13 +312,78 @@ def _sdf_type_and_value(val, colour: bool = False):
     return sdf_type, val
 
 
+def _row_field(list_group, field: str, index: int):
+    """One row's param at field, a path inside the row such as "proto_path" or "rules.slope".
+
+    A row holds proxies of the list's params; a group among them holds proxies of its own,
+    reached a name at a time.
+
+    Args:
+        list_group: The list.
+        field: The param's path inside a row, its names joined by ".".
+        index: The row.
+
+    Returns:
+        The row's param, or None when the row or a name on the path is missing.
+    """
+    if index >= len(list_group.proxy_params):
+        return None
+    found = list_group.proxy_params[index]
+    for name in field.split("."):
+        found = found.get_param(name) if found is not None else None
+    return found
+
+
+def _row_field_of(param) -> tuple | None:
+    """(list group, field, row index) when param is a param in one row of a list, else None.
+
+    field is the param's path inside the row ("rules.slope" for a slope in a row's Rules
+    group). The owner chain runs param -> container -> [group -> container ->] row -> list;
+    the containers carry no name.
+    """
+    names = []
+    owner = param
+    while owner is not None:
+        parent = owner.get_owner() if hasattr(owner, "get_owner") else None
+        if isinstance(parent, core.ChunkListGroupBase):
+            index = next((i for i, row in enumerate(parent.proxy_params) if row is owner), None)
+            if index is None or not names:
+                return None
+            return parent, ".".join(reversed(names)), index
+        if isinstance(owner, core.ChunkBase):
+            return None
+        if not isinstance(owner, core.NameSyncedContainer):
+            names.append(owner.name)
+        owner = parent
+    return None
+
+
+def _row_fields(row, prefix: str = "") -> Generator[tuple[str, core.ChunkParamBase], None, None]:
+    """(field, param) for every param a row holds, inside its groups too."""
+    for param in row.get_my_params():
+        field = f"{prefix}.{param.name}" if prefix else param.name
+        if isinstance(param, core.ChunkParamBase):
+            yield field, param
+        elif isinstance(param, core.ChunkGroupBase) and not isinstance(param, core.ChunkBase):
+            yield from _row_fields(param, field)  # a proxy reports its param's class
+
+
+def _list_array_of(chunk, param_path: str) -> tuple | None:
+    """(list group, field) when param_path ("rows.rules.slope") names a list's row array."""
+    parts = param_path.split(".")
+    for cut in range(len(parts) - 1, 0, -1):
+        if isinstance(found := chunk.get_param(".".join(parts[:cut])), core.ChunkListGroupBase):
+            return found, ".".join(parts[cut:])
+    return None
+
+
 def _store_row_expressions(attr: Usd.Attribute, list_group, template_name: str) -> None:
     """Keep a list group's row expressions with its array, one entry per row.
 
     The array holds resolved values, like any typed attr, so the text goes to customData
     under the same key chunk_utils.store_expression_text uses. A row with none gets "".
     """
-    rows = [list_group.get_indexed_param(template_name, i) for i in range(list_group.size)]
+    rows = [_row_field(list_group, template_name, i) for i in range(list_group.size)]
     texts = [r.raw_value if r is not None and chunk_utils.is_expression_text(r.raw_value) else "" for r in rows]
     if any(texts):
         attr.SetCustomDataByKey(chunk_utils.EXPR_TEXT_KEY, Vt.StringArray(texts))
@@ -332,7 +397,7 @@ def _restore_row_expressions(attr: Usd.Attribute, list_group, template_name: str
     if isinstance(texts, str):  # a plain expression, not row text
         return
     for i, text in enumerate(texts or ()):
-        if text and (row := list_group.get_indexed_param(template_name, i)):
+        if text and (row := _row_field(list_group, template_name, i)):
             row.value = text
 
 
@@ -2173,15 +2238,13 @@ class ChunkStageSync(metaclass=RegistrySingleton):
         field: a Wedge's 14 rows, set in a change block, were most of a generator's build.
         Kept per list and field, the last write asked for runs before the block cooks.
         """
-        owner = proxy_param.get_owner()
-        group = owner.get_owner() if owner is not None else None
-        list_group = group.get_owner() if group is not None else None
-        if chunk_cook.is_batching() and isinstance(list_group, core.ChunkListGroupBase):
-            name = proxy_param.name
+        found = _row_field_of(proxy_param) if chunk_cook.is_batching() else None
+        if found is not None:
+            list_group, name, _ = found
 
             def write() -> None:
                 # The first row, found when it runs: the row that asked may be gone by then.
-                first = list_group.get_indexed_param(name, 0) if list_group.size else None
+                first = _row_field(list_group, name, 0) if list_group.size else None
                 if first is not None:
                     self._sync_list_proxy_to_usd(first)
 
@@ -2191,14 +2254,11 @@ class ChunkStageSync(metaclass=RegistrySingleton):
 
     def _sync_list_proxy_to_usd(self, proxy_param) -> None:
         """Write the full array for a ListGroup template param when any proxy value changes."""
-        # Ownership chain: ProxyParam → NameSyncedContainer → ChunkGroupBase("0") → ChunkListGroupBase
-        container = proxy_param.get_owner()
-        proxy_group = container.get_owner() if container is not None else None
-        if not isinstance(proxy_group, core.ChunkGroupBase) or not proxy_group.name.isdigit():
+        # The param sits in a row, or in a group in a row: its field is its path in the row.
+        found = _row_field_of(proxy_param)
+        if found is None:
             return
-        list_group = proxy_group.get_owner()
-        if not isinstance(list_group, core.ChunkListGroupBase):
-            return
+        list_group, template_name, _ = found
         chunk = list_group.get_chunk()
         if chunk is None:
             return
@@ -2215,10 +2275,9 @@ class ChunkStageSync(metaclass=RegistrySingleton):
             return
         if not isinstance(proxy_param, core.ChunkParamBase):
             return  # a vector row: no array type holds its tuples
-        template_name = proxy_param.name
         values = [
             v for i in range(list_group.size)
-            if (px := list_group.get_indexed_param(template_name, i)) is not None
+            if (px := _row_field(list_group, template_name, i)) is not None
             # In the param's own number type: the array's type is taken from its values, and
             # a float row holding a whole number (or wired to an int) would make it int[].
             for v in [px._as_own_number(px.value)] if v is not None
@@ -2230,7 +2289,7 @@ class ChunkStageSync(metaclass=RegistrySingleton):
         sdf_type, usd_value = _sdf_type_and_value(values, colour=is_colour)
         if sdf_type is None:
             return
-        attr_name = f"{_INPUTS_PREFIX}{lg_path.replace('.', ':')}:{template_name}"
+        attr_name = f"{_INPUTS_PREFIX}{lg_path.replace('.', ':')}:{template_name.replace('.', ':')}"
         prev_write = chunk_notice._usd_write_active
         chunk_notice._usd_write_active = True
         try:
@@ -2256,7 +2315,7 @@ class ChunkStageSync(metaclass=RegistrySingleton):
         """
         for _, list_group in _iter_list_group_arrays(chunk):
             if list_group.size and list_group.proxy_params:
-                for proxy in list_group.proxy_params[0].get_my_params():
+                for _, proxy in _row_fields(list_group.proxy_params[0]):
                     self._sync_list_proxy_to_usd(proxy)
 
     def _on_dependency_added(self, notice, sender):
@@ -10049,31 +10108,27 @@ def _load_wire_inputs(prim: Usd.Prim, chunk: core.ChunkBase) -> None:
             continue
         param_path = name[len(_INPUTS_PREFIX):].replace(":", ".")
 
-        # List group arrays: inputs:list_name:param_name = StringArray([...])
-        # Detect by: parent resolves to a ChunkListGroupBase and value is a Vt array.
-        parts = param_path.split(".")
-        if len(parts) >= 2:
-            parent_path = ".".join(parts[:-1])
-            template_name = parts[-1]
-            parent = chunk.get_param(parent_path) if parent_path else None
-            if isinstance(parent, core.ChunkListGroupBase):
-                val = attr.Get()
-                if val is not None and hasattr(val, "__iter__") and not isinstance(val, str):
-                    values = list(val)
-                    if parent.size < len(values):
-                        parent.size = len(values)
-                    for i, v in enumerate(values):
-                        # Setting size/values above can reactively rebuild the list
-                        # (e.g. export_usd's stage-driven Layers to Export refresh
-                        # fires mid-restore and resizes to the loading stage's layer
-                        # count) -- re-check the bound every iteration or a shrink
-                        # leaves this loop indexing past the end.
-                        if i >= len(parent.get_my_params()):
-                            break
-                        if px := parent.get_indexed_param(template_name, i):
-                            px.value = v
-                    _restore_row_expressions(attr, parent, template_name)
-                continue
+        # List group arrays: inputs:list_name:param_name = StringArray([...]), one value per
+        # row; a param in a group in the row adds the group's name: inputs:list:group:param.
+        if (found := _list_array_of(chunk, param_path)) is not None:
+            parent, template_name = found
+            val = attr.Get()
+            if val is not None and hasattr(val, "__iter__") and not isinstance(val, str):
+                values = list(val)
+                if parent.size < len(values):
+                    parent.size = len(values)
+                for i, v in enumerate(values):
+                    # Setting size/values above can reactively rebuild the list
+                    # (e.g. export_usd's stage-driven Layers to Export refresh
+                    # fires mid-restore and resizes to the loading stage's layer
+                    # count) -- re-check the bound every iteration or a shrink
+                    # leaves this loop indexing past the end.
+                    if i >= len(parent.get_my_params()):
+                        break
+                    if px := _row_field(parent, template_name, i):
+                        px.value = v
+                _restore_row_expressions(attr, parent, template_name)
+            continue
 
         if param := chunk.get_param(param_path):
             param._connect_param_attr(attr)
@@ -10265,21 +10320,18 @@ def _restore_dynamic_params(prim: Usd.Prim, chunk: core.ChunkBase) -> None:
         # list's rows can be (re)created during execute (e.g. Export USD rebuilding its layer
         # rows), so restoring the saved per-row values here, after execute, is what makes them
         # survive a load.
-        parts = param_path.split(".")
-        if len(parts) >= 2:
-            parent = chunk.get_param(".".join(parts[:-1]))
-            if isinstance(parent, core.ChunkListGroupBase):
-                val = attr.Get()
-                if val is not None and hasattr(val, "__iter__") and not isinstance(val, str):
-                    values = list(val)
-                    if parent.size < len(values):
-                        parent.size = len(values)
-                    template_name = parts[-1]
-                    for i, v in enumerate(values):
-                        if px := parent.get_indexed_param(template_name, i):
-                            px.value = v
-                    _restore_row_expressions(attr, parent, template_name)
-                continue
+        if (found := _list_array_of(chunk, param_path)) is not None:
+            parent, template_name = found
+            val = attr.Get()
+            if val is not None and hasattr(val, "__iter__") and not isinstance(val, str):
+                values = list(val)
+                if parent.size < len(values):
+                    parent.size = len(values)
+                for i, v in enumerate(values):
+                    if px := _row_field(parent, template_name, i):
+                        px.value = v
+                _restore_row_expressions(attr, parent, template_name)
+            continue
 
         param = chunk.get_param(param_path)
         if param is None:

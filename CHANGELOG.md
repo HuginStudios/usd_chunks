@@ -73,6 +73,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A group inside a `ListGroup` row keeps each row's values: they are saved (as
+  `inputs:<list>:<group>:<param>`, one value per row) and come back on reopen. Before, the
+  params in such a group were never written, so they reset to their defaults.
 - A keyed network opens as it was saved: a chunk baking from keys, or wired to a param
   another chunk makes on load, cooks again once its wire resolves, and a param a chunk makes
   in its own cook gets its saved value, wire included, before the network is shown.
