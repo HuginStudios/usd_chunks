@@ -9,6 +9,7 @@ from pxr import Gf, Sdf, UsdGeom, Vt
 
 from usd_chunks import Scene, chunk_registry
 
+pytest.importorskip("pyfastnoiselite")
 terrain = importlib.import_module("chunks.modelling.terrain")
 
 
