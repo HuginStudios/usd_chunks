@@ -179,3 +179,68 @@ def test_the_island_shape_is_remembered():
     first = terrain.island(a, b, 40.0, 0.2, 7, beaches=2, beach_width=5.0)
     assert terrain.island(a.copy(), b.copy(), 40.0, 0.2, 7, beaches=2, beach_width=5.0) is first
     assert not first.flags.writeable
+
+
+def test_a_preset_leaves_nothing_of_the_last_one():
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _grid(stage, field=_ramp)
+        direct = scene.create.terrain(prim_path="/ground", preset="Cliff Island")
+        after = scene.create.terrain(prim_path="/ground", preset="Crater Lagoon")
+        scene.set(after, preset="Cliff Island")
+        for name in terrain._PRESET_PARAMS:
+            assert after.get_param(name).value == direct.get_param(name).value, name
+
+
+def test_picking_custom_and_then_the_same_preset_fills_it_again():
+    with Scene() as scene:
+        _grid(scene.get_stage(), field=_ramp)
+        made = scene.create.terrain(prim_path="/ground", preset="Rolling Hills")
+        scene.set(made, height=3.0)
+        scene.set(made, preset="Custom")
+        assert made.get_param("height").value == 3.0, "Custom changes nothing"
+        scene.set(made, preset="Rolling Hills")
+        assert made.get_param("height").value == 14.0
+
+
+def test_new_normals_replace_primvars_normals_when_the_mesh_has_them():
+    with Scene() as scene:
+        stage = scene.get_stage()
+        mesh, xs, _ = _grid(stage, field=_ramp)
+        flat = Vt.Vec3fArray([Gf.Vec3f(0, 0, 1)] * len(xs))
+        UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("normals", Sdf.ValueTypeNames.Normal3fArray,
+                                                UsdGeom.Tokens.vertex).Set(flat)
+        scene.create.terrain(prim_path="/ground", height=10.0, midpoint=0.5)
+
+        pv = UsdGeom.PrimvarsAPI(stage.GetPrimAtPath("/ground")).GetPrimvar("normals")
+        normals = np.asarray(pv.ComputeFlattened(), dtype=np.float64)
+        assert normals[:, 0].mean() < -0.1, "tilted away from the rising ramp, not left flat"
+
+
+def test_broken_faces_cook_instead_of_raising():
+    with Scene() as scene:
+        stage = scene.get_stage()
+        mesh, xs, _ = _grid(stage, field=_ramp)
+        mesh.GetFaceVertexCountsAttr().Set(list(mesh.GetFaceVertexCountsAttr().Get()) + [1])
+        mesh.GetFaceVertexIndicesAttr().Set(list(mesh.GetFaceVertexIndicesAttr().Get()) + [0])
+        made = scene.create.terrain(prim_path="/ground", height=10.0, terrace_step=2.0)
+        assert "points on 1 mesh" in made.get_param("readout").value
+
+        lines = UsdGeom.Mesh.Define(stage, "/lines")
+        lines.CreatePointsAttr([(0, 0, 0), (1, 0, 0), (1, 1, 0)])
+        lines.CreateFaceVertexCountsAttr([2])
+        lines.CreateFaceVertexIndicesAttr([0, 1])
+        scene.create.terrain(prim_path="/lines", height=1.0)
+
+
+def test_dragging_height_does_not_fill_the_memo():
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _grid(stage, n=81, width=260.0, x0=-130.0, y0=-130.0, field=lambda x, y: 0.5 + 0.4 * np.sin(x / 9.0))
+        made = scene.create.terrain(prim_path="/ground", preset="Cliff Island")
+        memo = chunk_registry.ChunkRegistry().get_chunk_module("terrain").module._MEMO
+        kept = len(memo)
+        assert kept, "the cook remembers the island"
+        for h in (20.0, 21.0, 22.0):
+            scene.set(made, height=h)
+        assert len(memo) == kept

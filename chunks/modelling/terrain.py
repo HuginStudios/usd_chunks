@@ -26,7 +26,7 @@ import threading
 from collections import OrderedDict
 
 import numpy as np
-from pxr import Usd, UsdGeom, Vt
+from pxr import Sdf, Usd, UsdGeom, Vt
 from pyfastnoiselite.pyfastnoiselite import FastNoiseLite, NoiseType
 from scipy import ndimage
 
@@ -139,7 +139,9 @@ def _spacing(flat: np.ndarray, counts: np.ndarray, indices: np.ndarray) -> float
     """The mesh's typical edge length across the ground (the median of each face's first edge)."""
     if not len(counts) or counts.sum() != len(indices) or indices.max(initial=-1) >= len(flat):
         return 0.0
-    starts = np.concatenate([[0], np.cumsum(counts)[:-1]])
+    starts = np.concatenate([[0], np.cumsum(counts)[:-1]])[counts >= 2]
+    if not len(starts):
+        return 0.0
     return float(np.median(np.linalg.norm(flat[indices[starts]] - flat[indices[starts + 1]], axis=1)))
 
 
@@ -180,7 +182,7 @@ def vertex_normals(points: np.ndarray, counts, indices, left_handed: bool = Fals
     counts = np.asarray(counts, dtype=np.int64)
     indices = np.asarray(indices, dtype=np.int64)
     normals = np.zeros_like(points)
-    if len(counts) and len(indices) == counts.sum() and indices.max(initial=-1) < len(points):
+    if len(counts) and counts.max() >= 3 and len(indices) == counts.sum() and indices.max(initial=-1) < len(points):
         starts = np.concatenate([[0], np.cumsum(counts)[:-1]])
         corners, faces = [], []
         for k in range(3, int(counts.max()) + 1):
@@ -226,6 +228,17 @@ def island(a: np.ndarray, b: np.ndarray, radius: float, wobble: float, seed: int
     args = (radius, wobble, seed, lean, angle, stretch, shoulder, peak, beaches, beach_angle, beach_spread,
             beach_size, beach_width, levels, level_walls, level_cover, crater, crater_floor, crater_rim, crater_walls)
     return _remembered(_key("island", a, b, *(float(x) for x in args)), lambda: _island_once(a, b, *args))
+
+
+def island_unkept(a: np.ndarray, b: np.ndarray, **shape) -> np.ndarray:
+    """island() at points that move with every edit, worked out and not remembered."""
+    names = ("radius", "wobble", "seed", "lean", "angle", "stretch", "shoulder", "peak", "beaches",
+             "beach_angle", "beach_spread", "beach_size", "beach_width", "levels", "level_walls",
+             "level_cover", "crater", "crater_floor", "crater_rim", "crater_walls")
+    defaults = island.__defaults__
+    full = dict(zip(names[-len(defaults):], defaults, strict=True))
+    full.update(shape)
+    return _island_once(a, b, *(full[n] for n in names))
 
 
 def _island_once(a, b, radius, wobble, seed, lean, angle, stretch, shoulder, peak, beaches, beach_angle,
@@ -417,8 +430,10 @@ def execute(node) -> None:
         _report(node, "no meshes found")
         return
 
-    def base_at(qa, qb, flat):
-        return flat + island_h * island(qa, qb, **shape) if island_h else flat
+    def base_at(qa, qb, flat, keep=True):
+        if not island_h:
+            return flat
+        return flat + island_h * (island(qa, qb, **shape) if keep else island_unkept(qa, qb, **shape))
 
     smooth = None
     peak_h = water
@@ -474,7 +489,9 @@ def execute(node) -> None:
                 toward = np.where(toward > 0.0, toward, 1.0)
                 reach = np.clip(0.5 * step / np.maximum(rise, 1e-6), e, 2.0 * step)
                 ua, ub = a + da / toward * reach, b + db / toward * reach
-                uphill = coarse_at(ua, ub, base_at(ua, ub, flat))
+                # Where it reads moves with Height, so it is worked out each time, not
+                # remembered: kept, every drag would add another copy of the island.
+                uphill = coarse_at(ua, ub, base_at(ua, ub, flat, keep=False))
                 stepped = np.minimum(ledges, np.maximum(coarse, uphill)) + (h - coarse)
                 # The summit keeps its own shape: cut down to a ledge all round, its tip would
                 # stand alone as a thin spire.
@@ -491,10 +508,19 @@ def execute(node) -> None:
             out.CreateExtentAttr().Set(UsdGeom.PointBased.ComputeExtent(vt))
             # Smooth normals of the new shape: the old ones would light the hills as if flat, and
             # a material reading the normal needs them authored in Storm.
-            normals = vertex_normals(moved, counts, indices,
-                                     mesh.GetOrientationAttr().Get() == UsdGeom.Tokens.leftHanded)
-            out.CreateNormalsAttr().Set(Vt.Vec3fArray.FromNumpy(normals.astype(np.float32)))
-            out.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
+            normals = Vt.Vec3fArray.FromNumpy(vertex_normals(
+                moved, counts, indices, mesh.GetOrientationAttr().Get() == UsdGeom.Tokens.leftHanded
+            ).astype(np.float32))
+            pv_normals = UsdGeom.PrimvarsAPI(mesh).GetPrimvar("normals")
+            if pv_normals and pv_normals.HasAuthoredValue():
+                # primvars:normals wins over the normals attribute: write the new ones there.
+                pv = UsdGeom.PrimvarsAPI(out).CreatePrimvar("normals", Sdf.ValueTypeNames.Normal3fArray,
+                                                            UsdGeom.Tokens.vertex)
+                pv.Set(normals)
+                pv.BlockIndices()
+            else:
+                out.CreateNormalsAttr().Set(normals)
+                out.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
             meshes += 1
             points += len(world)
             lo, hi = min(lo, float(world[:, up].min())), max(hi, float(world[:, up].max()))
@@ -657,18 +683,26 @@ PRESETS = {
 }
 
 
+#: Every param a preset sets. A preset leaves none of them as the last preset set it: the
+#: ones it doesn't name go back to their defaults.
+_PRESET_PARAMS = sorted({name for values in PRESETS.values() if values for name in values} | {"water_level"})
+
+
 def _apply_preset(owner, notice, sender):
     """Picking a preset fills the params; each stays editable afterwards."""
     menu = notice.data
-    values = PRESETS.get(menu.value)
     # Only a change of preset sets the params: the menu's notices also arrive when the chunk is
     # made or cooked, after a script's own values were set.
-    if values is None or getattr(menu, "applied", None) == menu.value:
+    if getattr(menu, "applied", None) == menu.value:
         return
-    menu.applied = menu.value
+    menu.applied = menu.value  # Custom too, so picking the same preset again re-applies it
+    values = PRESETS.get(menu.value)
+    if values is None:
+        return
     node = menu.get_chunk()
-    for name, value in values.items():
-        node.get_param(name).value = value
+    for name in _PRESET_PARAMS:
+        param = node.get_param(name)
+        param.value = values[name] if name in values else param.default_value
 
 
 def config():
@@ -690,5 +724,5 @@ def config():
         Lagoon and Sunken Crater for a grid about 260 units across, over Noise Field's Island
         Cliffs; Rolling Hills and Mountain Range over Noise Field's presets of the same name.
         """,
-        requirements=["numpy>=2,<3", "scipy>=1.11", "pyfastnoiselite>=0.0.7"],
+        requirements=["numpy>=2,<3", "scipy>=1.11,<2", "pyfastnoiselite>=0.0.7"],
     )
