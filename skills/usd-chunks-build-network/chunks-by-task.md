@@ -50,6 +50,7 @@ the network can't show, change or rebuild.
 
 ## Modelling tools
 
+- `rock`: push a closed mesh's surface out and in by a 0..1 field, rebuilt as one solid: boulders, sea stacks, arches.
 - `poly_reduce`: fewer triangles on a heavy mesh, keeping its silhouette, UV seams and materials.
 - `remesh_proxy`: one closed proxy mesh for what decimation can't reduce (leaf cards, CAD assemblies).
 - `uv_unwrap`: automatic UVs (xatlas), e.g. on a proxy before baking.

@@ -432,7 +432,7 @@ def main() -> chunk.Chunk:
 def config():
     return chunk.DefaultConfig(
         category=chunk.StandardCategory.MODELLING,
-        icon="mountain",
+        icon="sphere",
         requirements=["numpy>=2,<3", "scipy>=1.11,<2", "scikit-image>=0.22,<1"],
         description=(
             "Shapes rocks, boulders, sea stacks and arches: pushes a mesh's surface by any 0..1 field.\n"
