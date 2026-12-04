@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 
 import numpy as np
 import pytest
@@ -29,9 +30,13 @@ def _values(stage, path="/ground", name="density"):
     return np.asarray(UsdGeom.PrimvarsAPI(stage.GetPrimAtPath(path)).GetPrimvar(name).Get(), dtype=np.float64)
 
 
+#: Fractal's noise: no wheel for Python 3.14 yet, where these tests skip.
+needs_noise = pytest.mark.skipif(importlib.util.find_spec("pyfastnoiselite") is None,
+                                 reason="pyfastnoiselite is not installed")
 FRACTAL = dict(pattern="Fractal", size=20.0, octaves=6, roughness=0.5, warp=0.4, erosion=0.2, ridges=0.3, seed=5)
 
 
+@needs_noise
 def test_fractal_paints_the_primvar_and_changes_nothing_else():
     with Scene() as scene:
         stage = scene.get_stage()
@@ -50,6 +55,7 @@ def test_fractal_paints_the_primvar_and_changes_nothing_else():
         assert sorted(spec.properties.keys()) == ["primvars:shape"], "the chunk's layer holds the field only"
 
 
+@needs_noise
 def test_fractal_is_one_field_across_neighbouring_meshes():
     with Scene() as scene:
         stage = scene.get_stage()
@@ -61,6 +67,7 @@ def test_fractal_is_one_field_across_neighbouring_meshes():
         assert np.allclose(left[:, -1], right[:, 0]), "the shared edge gets one value"
 
 
+@needs_noise
 def test_ground_space_ignores_height_and_3d_does_not():
     with Scene() as scene:
         stage = scene.get_stage()
@@ -73,6 +80,7 @@ def test_ground_space_ignores_height_and_3d_does_not():
         assert not np.allclose(_values(stage, "/low", "solid"), _values(stage, "/high", "solid"))
 
 
+@needs_noise
 def test_ground_space_follows_a_y_up_stage():
     with Scene() as scene:
         z_up = scene.get_stage()
@@ -86,6 +94,7 @@ def test_ground_space_follows_a_y_up_stage():
         assert np.array_equal(_values(y_up, "/y"), expected), "the same ground plane, whichever axis is up"
 
 
+@needs_noise
 def test_fractal_settings_change_the_field():
     base = noise.fractal_once(np.array([[0.1, 1.3, 2.7], [0.4, -0.8, 5.1]]), 3, 6, 0.5)
     for change in (dict(seed=4), dict(octaves=3), dict(roughness=0.8), dict(warp=0.5), dict(erosion=0.4),
@@ -95,6 +104,7 @@ def test_fractal_settings_change_the_field():
         assert not np.allclose(base, other), change
 
 
+@needs_noise
 def test_fractal_is_remembered_and_read_only():
     coords = np.random.default_rng(2).uniform(-5, 5, (2, 1000))
     first = noise.fractal(coords, 9, 5, 0.5, 0.3)
@@ -115,7 +125,7 @@ def test_patches_is_still_the_default_pattern():
                            atol=1e-6)
 
 
-@pytest.mark.parametrize("pattern", ["Patches", "Fractal"])
+@pytest.mark.parametrize("pattern", ["Patches", pytest.param("Fractal", marks=needs_noise)])
 def test_only_geomsubsets_keeps_the_noise_to_those_faces(pattern):
     with Scene() as scene:
         stage = scene.get_stage()
@@ -134,6 +144,7 @@ def test_only_geomsubsets_keeps_the_noise_to_those_faces(pattern):
         assert mesh.GetPrim().GetAttribute("primvars:density").GetTypeName() == Sdf.ValueTypeNames.FloatArray
 
 
+@needs_noise
 @pytest.mark.parametrize("name", ["Island Cliffs", "Rolling Hills", "Mountain Range"])
 def test_a_preset_fills_its_values_and_they_stay_editable(name):
     with Scene() as scene:
@@ -157,6 +168,7 @@ def test_custom_changes_nothing():
         assert made.get_param("size").value == pytest.approx(3.5) and made.get_param("pattern").value == "Patches"
 
 
+@needs_noise
 def test_picking_custom_and_then_the_same_preset_fills_it_again():
     with Scene() as scene:
         _grid(scene.get_stage())
@@ -167,6 +179,7 @@ def test_picking_custom_and_then_the_same_preset_fills_it_again():
         assert made.get_param("seed").value == 7
 
 
+@needs_noise
 def test_only_the_picked_pattern_settings_show():
     hidden = chunk.ChunkFlags.State.HIDDEN
     with Scene() as scene:
@@ -179,6 +192,7 @@ def test_only_the_picked_pattern_settings_show():
         assert made.get_param("threshold").has_state(hidden)
 
 
+@needs_noise
 def test_a_seed_past_a_c_int_wraps_instead_of_raising():
     with Scene() as scene:
         stage = scene.get_stage()
