@@ -118,6 +118,19 @@ def test_a_pinned_cubic_curve_reaches_its_ends() -> None:
 # UVs
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize("line", [_line(), _arc()], ids=["line", "arc"])
+def test_a_tube_faces_outward(line) -> None:
+    """Each face's winding (right-handed) points away from the curve it was swept round. An
+    inside-out tube shades dark in a renderer and is pushed inward by anything that moves
+    points along their normals (a displacement, Solidify)."""
+    points, _normals, _st, counts, indices = _sweep_one(line, radius=0.5, sides=8)
+    quads = points[indices.reshape(-1, 4)]
+    facing = np.cross(quads[:, 1] - quads[:, 0], quads[:, 2] - quads[:, 0])
+    centre = quads.mean(axis=1)
+    nearest = line[np.argmin(((centre[:, None] - line[None]) ** 2).sum(-1), axis=1)]
+    assert ((facing * (centre - nearest)).sum(-1) > 0).all()
+
+
 def test_u_runs_once_around_the_tube_without_a_reversed_seam() -> None:
     """The seam ring is duplicated so u can run a clean 0..1. Sharing one vertex there would
     make it hold both ends at once and the texture would run backwards down that column."""

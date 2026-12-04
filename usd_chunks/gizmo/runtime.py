@@ -32,6 +32,7 @@ from typing import Any
 import attrs
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdUI
 
+from usd_chunks import chunk_cook
 from usd_chunks import chunk_core as core
 from usd_chunks import chunk_naming
 from usd_chunks import chunk_notice
@@ -75,6 +76,7 @@ class GizmoDesc:
     editmode: tuple = (core.GIZMO_DEFAULT_EDIT_MODE,)
     offset: tuple | None = None   # where the handle sits relative to the anchor
     size: float | None = None     # relative size hint; None means the host decides
+    marker: str | None = None     # a manipulator drawn as this shape while its chunk is selected
 
 
 # ---------------------------------------------------------------------------
@@ -528,6 +530,8 @@ def _record_matches(prim: Usd.Prim, chunk: core.ChunkBase, gizmo) -> bool:
 
     if token("type") != gizmo.type or token("axis") != gizmo.axis:
         return False
+    if token("marker") != getattr(gizmo, "marker", None):
+        return False
     literal = str(gizmo.anchor).startswith("/")
     if literal != (token("anchorSource") is None):
         return False
@@ -616,6 +620,8 @@ def _author_one(stage: Usd.Stage, prim: Usd.Prim, chunk: core.ChunkBase, gizmo) 
         _uniform_token(prim, _attr_name(gizmo.name, "axis")).Set(gizmo.axis)
     if gizmo.space and gizmo.space != "local":
         _uniform_token(prim, _attr_name(gizmo.name, "space")).Set(gizmo.space)
+    if getattr(gizmo, "marker", None):
+        _uniform_token(prim, _attr_name(gizmo.name, "marker")).Set(gizmo.marker)
 
     _author_offset(prim, chunk, gizmo)
 
@@ -762,6 +768,7 @@ def _read_gizmos(prim: Usd.Prim, chunk=None) -> list:
         modes = tuple(mode_attr.Get() or ()) if mode_attr else ()
         offset_attr = prim.GetAttribute(_attr_name(name, "offset"))
         size_attr = prim.GetAttribute(_attr_name(name, "size"))
+        marker_attr = prim.GetAttribute(_attr_name(name, "marker"))
         offset = offset_attr.Get() if offset_attr else None
         size = size_attr.Get() if size_attr else None
 
@@ -778,6 +785,7 @@ def _read_gizmos(prim: Usd.Prim, chunk=None) -> list:
             editmode=modes or (core.GIZMO_DEFAULT_EDIT_MODE,),
             offset=tuple(offset) if offset is not None else None,
             size=float(size) if size is not None else None,
+            marker=(marker_attr.Get() if marker_attr else None) or None,
         ))
     return descs
 
@@ -1576,10 +1584,18 @@ def apply_bindings(chunk: core.ChunkBase, name: str, value: Any) -> None:
     # than that waits for a timer, and a later write replaces it before it fires.
     drag.waiting[gizmo.name] = value
     if drag.slow:
+        if drag.cook <= FOLLOW_COOK and time.monotonic() - drag.last >= drag.cook:
+            # Slow, but not too slow to follow: cook again once as long has passed as the
+            # last cook took, so the viewport spends half its time drawing the handle.
+            _write_waiting(drag)
+            return
         # Cooks too slow to follow the mouse: cook when the handle rests, or on release.
         _cook_at_rest(drag)
         return
-    if time.monotonic() - drag.last >= DRAG_INTERVAL:
+    # Measured from when the last cook began, so a cook's own time counts toward the
+    # interval. From when it ended, a 45 ms cook ran every 78 ms -- twelve a second, not the
+    # twenty it could manage.
+    if time.monotonic() - drag.began >= DRAG_INTERVAL:
         # Due: write now, in this tick, whatever the timer is doing. A host timer can
         # starve while input keeps coming -- on Windows a Qt timer fires only once the
         # queue is free of mouse moves -- so while the mouse moves, the ticks themselves
@@ -1592,7 +1608,7 @@ def apply_bindings(chunk: core.ChunkBase, name: str, value: Any) -> None:
             _write_waiting(drag)
             return
         drag.scheduled = True
-        delay = max(0.0, DRAG_INTERVAL - (time.monotonic() - drag.last))
+        delay = max(0.0, DRAG_INTERVAL - (time.monotonic() - drag.began))
         cancel = scene.call_later(lambda: _write_later(drag), delay)
         if drag.scheduled:  # a host with no event loop ran it already
             drag.cancel = cancel
@@ -1604,11 +1620,19 @@ def apply_bindings(chunk: core.ChunkBase, name: str, value: Any) -> None:
 #: which is what makes a slow chunk trail further and further behind the cursor.
 DRAG_INTERVAL = 1.0 / 30.0
 
-#: Seconds a cook may take and still run while the handle moves. A longer one blocks the
-#: viewport for that long, so the handle freezes on every cook; past it, the drag stops
-#: cooking and cooks once, where the handle is let go. The host keeps drawing its handle
-#: from the mouse meanwhile, so the handle follows and the result catches up on release.
+#: Seconds a cook may take and still run at the full DRAG_INTERVAL rate while the handle
+#: moves. A longer one blocks the viewport for that long, so the handle would freeze on
+#: every cook; past it, the drag cooks less often (FOLLOW_COOK) or not until it rests.
 SLOW_COOK = 0.05
+
+#: Seconds a slow cook may take and still follow the mouse, at a lower rate: the drag waits
+#: as long as the last cook took before cooking again, so the handle keeps half the
+#: viewport's time. A posed robot with a live physics settle (about 60 ms) follows the
+#: cursor at a dozen updates a second instead of freezing until the mouse stops. Past it,
+#: the drag stops cooking and cooks once, where the handle rests or is let go. The host
+#: keeps drawing its handle from the mouse meanwhile, so the handle follows and the result
+#: catches up on release.
+FOLLOW_COOK = 0.25
 
 #: Seconds a handle held still waits, in a drag too slow to cook live, before it cooks
 #: where it rests. Each tick starts the wait again, so moving the mouse never freezes it.
@@ -1627,22 +1651,32 @@ class _Drag:
     #: Whether a timer is set to write `waiting`, and how to cancel it.
     scheduled: bool = False
     cancel: Any = None
-    #: Whether a write in this drag took longer than SLOW_COOK; it then waits for the release.
+    #: Whether a write in this drag took longer than SLOW_COOK; it then cooks less often
+    #: (FOLLOW_COOK) or waits for the handle to rest.
     slow: bool = False
+    #: How long the last write took to cook, in seconds.
+    cook: float = 0.0
+    #: When the last write began cooking (time.monotonic): DRAG_INTERVAL counts from it.
+    began: float = -math.inf
+    #: How many writes `cook` averages; 0 takes the next one as it is.
+    timed: int = 0
 
 
 #: The open drags, by id() of their chunk (a chunk is not hashable).
 _drags: dict[int, _Drag] = {}
 
-#: Whether a chunk's last drag found its cooks slow, by id(): (weakref to it, slow). The
-#: next drag starts from it, so only the first drag on a slow chunk freezes for one cook
-#: to find out; its release cook is timed again and keeps this up to date.
+#: Whether a chunk's last drag found its cooks slow, by id(): (weakref to it, slow, cook
+#: seconds). The next drag starts from it, so only the first drag on a slow chunk freezes
+#: for one cook to find out; its release cook is timed again and keeps this up to date.
 _slow: dict[int, tuple] = {}
 
 
-def _was_slow(chunk: core.ChunkBase) -> bool:
-    ref, slow = _slow.get(id(chunk), (None, False))
-    return slow and ref is not None and ref() is chunk
+def _was_slow(chunk: core.ChunkBase) -> tuple[bool, float]:
+    """(slow, how long its last cook took) from the chunk's last drag."""
+    ref, slow, cook = _slow.get(id(chunk), (None, False, 0.0))
+    if ref is None or ref() is not chunk:
+        return False, 0.0
+    return slow, cook
 
 
 def _write_waiting(drag: _Drag) -> None:
@@ -1651,7 +1685,7 @@ def _write_waiting(drag: _Drag) -> None:
         drag.cancel()
     drag.scheduled, drag.cancel = False, None
     waiting, drag.waiting = drag.waiting, {}
-    began = time.monotonic()
+    began = drag.began = time.monotonic()
     try:
         for name, value in waiting.items():
             gizmo = find_gizmo(drag.chunk, name)
@@ -1659,8 +1693,16 @@ def _write_waiting(drag: _Drag) -> None:
                 _write(drag.chunk, gizmo, value)
     finally:
         drag.last = time.monotonic()
-        if drag.last - began > SLOW_COOK:
-            drag.slow = True
+        took = drag.last - began
+        # A running average over the drag's cooks, not the last one alone: one in five cooks
+        # of a 35 ms chunk spiked past SLOW_COOK (a collection, a redraw), and each spike
+        # made the next cook wait as long again. The first cook of a drag is taken as it is.
+        drag.cook = took if drag.timed == 0 else 0.5 * (drag.cook + took)
+        drag.timed += 1
+        # Judged on every cook, not once for the drag: one cook just over SLOW_COOK held a
+        # 45 ms chunk to the slower FOLLOW_COOK pace for the rest of the drag. A cook too
+        # slow to follow at all never runs mid-drag again, so it stays slow until release.
+        drag.slow = drag.cook > SLOW_COOK
 
 
 def _cook_at_rest(drag: _Drag) -> None:
@@ -1695,7 +1737,8 @@ def _write_later(drag: _Drag) -> None:
 
 
 def _drag_started(chunk: core.ChunkBase) -> None:
-    _drags[id(chunk)] = _Drag(chunk, slow=_was_slow(chunk))
+    slow, cook = _was_slow(chunk)
+    _drags[id(chunk)] = _Drag(chunk, slow=slow, cook=cook)
 
 
 def _drag_stopped(chunk: core.ChunkBase) -> None:
@@ -1705,16 +1748,93 @@ def _drag_stopped(chunk: core.ChunkBase) -> None:
         return
     if drag.waiting:
         drag.slow = False  # timed afresh: the release cook says how slow it is now
+        drag.timed = 0
         _write_waiting(drag)
-    _slow[id(chunk)] = (weakref.ref(chunk), drag.slow)
+    _slow[id(chunk)] = (weakref.ref(chunk), drag.slow, drag.cook)
 
 
 core.GIZMO_START_HOOKS.append(_drag_started)
 core.GIZMO_STOP_HOOKS.append(_drag_stopped)
 
 
+def _keyed_params(chunk: core.ChunkBase) -> list:
+    """The chunk's params a drag has to key rather than set: (param, its value now, its raw
+    value now, its key source). A keyed param is its own source; a param wired to another
+    (core.key_source) has that one's, keyed or not. Empty when there
+    are none or there is no key store."""
+    store = core.KEY_STORE
+    if store is None:
+        return []
+    found = []
+    # Vectors too, which _iter_chunk_params leaves to _iter_chunk_vectors: a keyed position
+    # is one.
+    for _path, param in itertools.chain(chunk_stage._iter_chunk_params(chunk),
+                                        chunk_stage._iter_chunk_vectors(chunk)):
+        source = core.key_source(param)
+        if source is not param or store().param_keys(chunk, param):
+            found.append((param, param.value, param.raw_value, source))
+    return found
+
+
+def _current_frame(chunk: core.ChunkBase) -> float | None:
+    """The host's current frame, or None when there is no host to ask."""
+    scene = chunk.get_scene()
+    try:
+        frame = float(scene.get_current_frame()) if scene is not None else None
+    except (NotImplementedError, TypeError, ValueError):
+        return None
+    # The default time (NaN) is no frame to key at.
+    return frame if frame is not None and math.isfinite(frame) else None
+
+
+def _key_what_moved(keyed: list, frame: float | None) -> None:
+    """Auto-key: a param the drag moved is keyed at the current frame, on its key source, with
+    the value it was moved to; the param itself goes back to what it was.
+
+    A keyed param's samples override its slider, so a drag that only sets the slider moves
+    nothing on screen: dragging a keyed path up or down did nothing. Keyed, it moves the
+    curve where the playhead is, as an animator expects; the slider stays the value the
+    chunk shows at the default time, as set_key leaves it.
+
+    A param wired to another keeps its wire -- the drag wrote a number over
+    it -- and the channel takes the move: keyed at the frame if it is keyed, set if not, or
+    with no frame to key at.
+    """
+    store = core.KEY_STORE()
+    for param, before, raw, source in keyed:
+        moved = param.value
+        if moved == before:
+            continue
+        wired = source is not param
+        if wired:
+            param.value = raw  # the wire back
+        owner = source.get_chunk()
+        if frame is not None and owner is not None and store.param_keys(owner, source) \
+                and store.set_param_key(owner, source, frame, moved):
+            source.get_attribute_sender("value").execute()
+        elif wired:
+            source.value = moved
+        else:
+            continue  # its own keys, no frame: the drag set the slider, as it always has
+        if not wired:
+            param.value = before
+            param.get_attribute_sender("value").execute()
+
+
 def _write(chunk: core.ChunkBase, gizmo, value: Any) -> None:
-    """apply_bindings' write: through a solve hook, or into the driver params."""
+    """apply_bindings' write: through a solve hook, or into the driver params. A keyed param
+    the write moves is keyed at the current frame instead, and a wired one moves its source
+    (_key_what_moved), all in one cook."""
+    keyed = _keyed_params(chunk)
+    if not keyed:
+        _write_params(chunk, gizmo, value)
+        return
+    with chunk_cook.batched_solve():
+        _write_params(chunk, gizmo, value)
+        _key_what_moved(keyed, _current_frame(chunk))
+
+
+def _write_params(chunk: core.ChunkBase, gizmo, value: Any) -> None:
     name = gizmo.name
     if _dispatch_solve_hook(chunk, name, value):
         chunk.send_self(chunk_notice.ChunkNoticeAlias.GIZMO_CHANGED, name)

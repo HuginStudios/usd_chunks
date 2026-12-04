@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import difflib
 import functools
+import itertools
 import logging
 import math
 import os
@@ -2579,6 +2580,101 @@ class ChunkStageSync(metaclass=RegistrySingleton):
                     # saved value at all, so a save/reload restores the pre-edit number.
                     # _drive_from_storage already read the old value above; safe to clear now.
                     param._var_selections = ()
+
+    # -- keys -----------------------------------------------------------------------------
+    # A param's keys are time samples on its own inputs: attribute, beside the default that
+    # holds its plain value: a chunk that bakes a range (Pose Articulation, a solver) reads
+    # them for each frame it writes. No frame is ambient and nothing cooks per frame; the
+    # live evaluation of keys is still to come (see the keyframing notes). The value, set
+    # as always, stays the attribute's default, so an unkeyed param is exactly as before.
+
+    def param_attr(self, chunk: core.ChunkBase, param: core.ChunkParamBase) -> Usd.Attribute | None:
+        """The param's inputs: attribute on its chunk prim, made if it has none yet."""
+        # A vector has a sync of its own: through the scalars' it got no attribute while it
+        # was at its default, and keying one there quietly did nothing.
+        if isinstance(param, core.ChunkVectorBase):
+            self._sync_vector_input(chunk, param, force=True)
+        else:
+            self._sync_param_input(chunk, param, force=True)
+        path = getattr(param, "_param_attr_path", None)
+        if not path or self._stage is None:
+            return None
+        attr = self._stage.GetAttributeAtPath(Sdf.Path(path))
+        return attr if attr and attr.IsValid() else None
+
+    def set_param_key(self, chunk: core.ChunkBase, param: core.ChunkParamBase, frame: float, value) -> bool:
+        """Key param at frame. False when it has no attribute to key (no chunk prim yet)."""
+        attr = self.param_attr(chunk, param)
+        if attr is None:
+            return False
+        self._write_keys(chunk, attr, lambda: attr.Set(chunk_utils.as_attr_value(attr, value), Usd.TimeCode(frame)))
+        return True
+
+    def _keyed_attr(self, chunk: core.ChunkBase, param: core.ChunkParamBase) -> Usd.Attribute | None:
+        """The param's inputs: attribute, without making one.
+
+        Bound (`_param_attr_path`) once the param has been changed or keyed in this session.
+        A param a chunk lofts at runtime and that was keyed in a saved network is not bound
+        on reopen -- its value is still the default -- yet its keys are in the file on the
+        attribute its name gives, and the chunk's first cook, as the network opens, has to
+        find them there.
+        """
+        # The stage, not `initialized`: initialize() sets the stage, then loads the network,
+        # and only then says it is initialized -- every cook during the load (the keyed
+        # chunks' first bakes) found no keys. Before initialize() there is no stage at all.
+        if not getattr(self, "_stage", None):
+            return None
+        path = getattr(param, "_param_attr_path", None)
+        if not path:
+            # Not _chunk_prim_paths: a chunk cooking as the network opens is not in it yet.
+            prim_path = get_chunk_prim_path(chunk)
+            # Vectors too: a Vector param made at runtime can be keyed.
+            param_path = next((p for p, q in itertools.chain(_iter_chunk_params(chunk), _iter_chunk_vectors(chunk))
+                               if q is param), None)
+            if not prim_path or param_path is None:
+                return None
+            path = f"{prim_path}.{_INPUTS_PREFIX}{param_path.replace('.', ':')}"
+        attr = self._stage.GetAttributeAtPath(Sdf.Path(path))
+        return attr if attr and attr.IsValid() else None
+
+    def param_keys(self, chunk: core.ChunkBase, param: core.ChunkParamBase) -> list:
+        """The param's keys, as (frame, value), in frame order. Empty when it has none."""
+        attr = self._keyed_attr(chunk, param)
+        if attr is None:
+            return []
+        return [(time, attr.Get(Usd.TimeCode(time))) for time in attr.GetTimeSamples()]
+
+    def clear_param_key(self, chunk: core.ChunkBase, param: core.ChunkParamBase, frame: float) -> bool:
+        """Remove the key at frame. False when the param has none there."""
+        attr = self._keyed_attr(chunk, param)
+        if attr is None or float(frame) not in attr.GetTimeSamples():
+            return False
+        self._write_keys(chunk, attr, lambda: attr.ClearAtTime(Usd.TimeCode(frame)))
+        return True
+
+    def clear_param_keys(self, chunk: core.ChunkBase, param: core.ChunkParamBase) -> None:
+        """Remove every key, leaving the param's value as it is."""
+        attr = self._keyed_attr(chunk, param)
+        if attr is None:
+            return
+
+        def clear():
+            for time in attr.GetTimeSamples():
+                attr.ClearAtTime(Usd.TimeCode(time))
+
+        self._write_keys(chunk, attr, clear)
+
+    def _write_keys(self, chunk, attr, write) -> None:
+        """Run write in the attr's home layer, as the framework's own write: the param
+        listening to the attr must not take a key for a change of its value."""
+        home = chunk_utils.get_attr_home_layer(attr) or chunk_utils.get_bookkeeping_layer(self._stage, chunk)
+        prev_write = chunk_notice._usd_write_active
+        chunk_notice._usd_write_active = True
+        try:
+            with Usd.EditContext(self._stage, home):
+                write()
+        finally:
+            chunk_notice._usd_write_active = prev_write
 
     def _store_in_saved_attr(self, chunk, param, attr, raw, is_expr, prim) -> None:
         """Write param's current value into an attr it is about to be bound to.
@@ -8463,14 +8559,27 @@ def _load_chunks(
                 # Fire CHUNK_LOADED for all loaded chunks (UI notification) and restore
                 # params that were created dynamically inside execute (e.g. show_attribute).
                 lofted = []
+                # Chunks with params made in CHUNK_LOADED anywhere, inside groups included (an
+                # params a chunk makes at load can sit in a group): what a wire may have waited for.
+                grew = set()
+                restored = []
                 for prim, added in deferred:
                     n_params = len(added.get_my_params())
+                    n_deep = _param_count(added)
                     chunk_notice.send_notice(
                         chunk_notice.ChunkNoticeAlias.CHUNK_LOADED, added, data=added
                     )
+                    before = _raw_values(added)
                     _restore_dynamic_params(prim, added)
                     if len(added.get_my_params()) > n_params:
                         lofted.append((prim, added))
+                    if _param_count(added) > n_deep:
+                        grew.add(added.name)
+                    elif _raw_values(added) != before:
+                        # Params its cook made (Pose Articulation's joint sliders) got their
+                        # saved values -- a wire to a keyed param among them -- only now,
+                        # after that cook ran with the defaults.
+                        restored.append(added)
 
                 # A chunk that lofts its params in CHUNK_LOADED (mtlx_shader from its
                 # nodedef) cooked above without them: a MaterialX Shader authored a bare
@@ -8499,7 +8608,7 @@ def _load_chunks(
                 # listener. A `.value` read stayed correct, which is why sweeps and exports
                 # were right while the UI never updated: the value was fine and only the
                 # notification was missing.
-                _resolve_pending_expressions(deferred, warn=True)
+                wired_late = _resolve_pending_expressions(deferred, warn=True)
 
                 # Register every loaded chunk with the sync, as _on_param_added does for one
                 # created live. When a file is opened at startup the sync is not yet
@@ -8510,6 +8619,29 @@ def _load_chunks(
                 if getattr(sync, "_chunk_prim_paths", None) is not None:
                     for prim, added in deferred:
                         sync._chunk_prim_paths.track(added, str(prim.GetPath()))
+
+                # A chunk wired to a param made in CHUNK_LOADED cooked above without it: a
+                # chunk baking frames, wired to a keyed param another chunk makes at load, baked
+                # with no keys, and nothing cooked it again -- its cook never read the channel, so the
+                # channel's arrival skipped it. Those are the wires that resolved only in that
+                # last pass, and any wire naming a chunk whose params grew in CHUNK_LOADED (a
+                # scalar's listener can be in place before the param it waits for exists).
+                # Cook them once more, in one solve, each marked as its own change so a solve
+                # from above cannot skip it. After the sync knows every chunk's prim: a
+                # channel's keys are found there.
+                for c in [*_wired_to(deferred, grew), *restored]:
+                    if not any(c is late for late in wired_late):
+                        wired_late.append(c)
+                if wired_late:
+                    for added in wired_late:
+                        chunk_cook.mark_cook_stale(added)
+                    with chunk_cook.solving():
+                        for added in sorted(wired_late, key=lambda c: cook_keys.get(id(c), 0)):
+                            if unseen(added) or not chunk_cook.is_cook_stale(added):
+                                continue
+                            if id(added) in top_level_chunk_ids or can_execute_sub_chunks:
+                                added.execute()
+                                chunk_cook.mark_own_change(added)
 
                 # Last, after CHUNK_LOADED and the restores above: those can cook again (Render
                 # Settings recooks once its renderer groups exist), and a cook solves up the
@@ -9972,7 +10104,36 @@ def _with_their_groups(chunks) -> list[core.ChunkBase]:
     return list(found.values())
 
 
-def _resolve_pending_expressions(deferred, warn: bool) -> None:
+def _raw_values(c) -> list:
+    """Each param's raw value (an expression as its text), inside groups too, for telling
+    whether a restore changed any."""
+    # As text: a raw value can be an array, whose == is elementwise.
+    return [repr(getattr(param, "raw_value", None))
+            for _path, param in [*_iter_chunk_params(c), *_iter_chunk_vectors(c)]]
+
+
+def _param_count(c) -> int:
+    """How many params the chunk has, inside its groups too (vectors as one each)."""
+    return sum(1 for _ in _iter_chunk_params(c)) + sum(1 for _ in _iter_chunk_vectors(c))
+
+
+def _wired_to(deferred, names: set) -> list:
+    """The chunks (of deferred, with their groups' insides) with an @node.param@ expression
+    naming one of `names`, in load order."""
+    if not names:
+        return []
+    out = []
+    for c in _with_their_groups(c for _, c in deferred):
+        for _path, param in [*_iter_chunk_params(c), *_iter_chunk_vectors(c), *_iter_list_rows(c)]:
+            raw = getattr(param, "raw_value", None)
+            if (isinstance(raw, str) and chunk_utils.has_expression(raw)
+                    and any(node in names for node, _ in chunk_utils.parse_expression(raw))):
+                out.append(c)
+                break
+    return out
+
+
+def _resolve_pending_expressions(deferred, warn: bool) -> list:
     """Re-assign every @node.param@ expression that still has no live-update listener.
 
     `_load_wire_inputs` (via `_connect_param_attr`) resolves expressions as each chunk
@@ -9987,9 +10148,14 @@ def _resolve_pending_expressions(deferred, warn: bool) -> None:
 
     warn only on the last pass. Reporting from an earlier one would flag every expression
     that is merely waiting for a chunk further down the file.
+
+    Returns the chunks with an expression that resolved in this pass, in load order.
     """
+    resolved = []
     for c in _with_their_groups(c for _, c in deferred):
-        for path, param in [*_iter_chunk_params(c), *_iter_list_rows(c)]:
+        # Vectors too: a Vector wired to a Vector param another chunk makes in its
+        # CHUNK_LOADED callback came back with no listener.
+        for path, param in [*_iter_chunk_params(c), *_iter_chunk_vectors(c), *_iter_list_rows(c)]:
             raw = getattr(param, "raw_value", None)
             if (
                 isinstance(raw, str)
@@ -9997,12 +10163,16 @@ def _resolve_pending_expressions(deferred, warn: bool) -> None:
                 and not getattr(param, "_expression_connections", None)
             ):
                 param.value = raw
-                if warn and not getattr(param, "_expression_connections", None):
+                if getattr(param, "_expression_connections", None):
+                    if not any(r is c for r in resolved):
+                        resolved.append(c)
+                elif warn:
                     logger.warning(
                         "load_chunks: expression %r on %s.%s refers to a param "
                         "that does not exist; it will not update live",
                         raw, c.name, path,
                     )
+    return resolved
 
 
 def _rebuild_runtime_params(prim: Usd.Prim, chunk: core.ChunkBase) -> None:
@@ -10477,3 +10647,7 @@ def _restore_lofted_on(stage: Usd.Stage, contexts: list[core.ChunkBase]) -> None
     # Outermost first: each hands its saved value to the level below, which hands it on.
     for _, context_param in sorted(restored, key=lambda item: item[0]):
         context_param._loft_fwd(None, None)
+
+
+# chunk.set_key and its kin reach the keys through this (see chunk_core.KEY_STORE).
+core.KEY_STORE = ChunkStageSync

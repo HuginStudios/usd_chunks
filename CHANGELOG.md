@@ -9,10 +9,74 @@ This file starts with the first release; development before that is in the commi
 
 ## [Unreleased]
 
+### Added
+
+- Keys on params, a first step towards animation in chunks: `chunk.set_key(param, frame,
+  value)`, `chunk.get_keys`, `chunk.is_keyed`, `chunk.clear_key(param, frame)` and
+  `chunk.clear_keys`, on number and vector params. Keys are time samples on the param's
+  `inputs:` attribute, beside its value, so they are saved in the network. Keying cooks the
+  chunk again, as a new value does. See "Key params" in `docs/scripting.md`.
+- `chunk.key_source(param)` and `chunk.value_at(param, frame)`: a param wired to another with
+  a plain `@Node.param@` takes that one's keys, so one keyed param can animate many.
+  `chunk.key_value(keys, frame)` gives the value keys hold at a frame. See "Baking keyed
+  params" in `docs/writing-a-chunk.md`.
+- Keys animate any chunk, as Houdini evaluates animated parameters: a chunk with keyed
+  params cooks at the host's current frame, each keyed param (and each param wired to one)
+  reading that frame's value, and keeps each frame it cooked as a time sample in its layer,
+  so a frame played again cooks nothing until something it depends on changes.
+  `Scene.export` and `Scene.commit` cook the frames of the stage's frame range still
+  missing. A camera's keyed focal
+  length or focus distance animates with no code in the Camera chunk. A chunk that bakes its
+  keys itself declares `reads_keys=True` in its config and is cooked once. A chunk that bakes
+  a range says which frames with a `baked_frames(node)` hook, and the keyed chunks above it
+  cook those frames first: the RBD Solver and the Particle Solver do, so they follow a keyed
+  pose. See "Baking keyed params" in `docs/writing-a-chunk.md`.
+- Transform's keyed translate, rotate and scale (wired to a keyed param too), and Pose
+  Articulation's keyed joints with their drive targets, are cooked per frame like any chunk's,
+  so a solver downstream follows them. Pose Articulation's helpers for posing in memory (`rest_locals`, `posed_locals`,
+  `rest_locals_reader`, `upstream_is_animated`) let a chunk downstream bake a range over
+  keyed joints.
+- A keyed param's field is green, as in Houdini, brighter while the timeline is on one of its
+  keys, with its key frames as the tooltip. Its right-click menu has Set Key (Replace Key on
+  a key's frame), Clear Key and Clear All Keys.
+- Dragging a keyed param's handle keys it at the current frame, with the value it was dragged
+  to; its slider stays as it was. On a param wired to another, the drag keys the source and
+  the wire stays.
+- `chunk.Gizmo(..., marker="cube")`: a translate, rotate or scale handle drawn as a shape
+  ("cube" or "sphere") at its anchor whenever its chunk is selected, like a one-number handle,
+  so it can be seen and clicked. For a handle on a locator the chunk makes, which nothing in
+  the scene draws. The marker is recorded on the chunk prim with the handle's other settings,
+  for the host to draw; a marker on a shape handle, or an unknown shape, fails at load.
+- Pose Articulation writes each joint's start state (`PhysicsJointStateAPI`, mirroring its
+  drive target, time samples included), so a posed robot starts in that pose in PhysX
+  instead of snapping to rest on the first step. `write_joint_state(joint, axis)` does the
+  same for a chunk that writes its own drive targets.
+- Pose Articulation's Max Force caps each joint motor it targets
+  (`drive:<axis>:physics:maxForce`): how hard a gripper squeezes. 0, the default, keeps what
+  is authored upstream.
+
 ### Changed
 
 - Mesh: a Grid builds about 30 times faster (700 x 700 points: 2.2 s to 0.08 s), with the same
   points, faces and UVs as before.
+- A handle drag whose cooks take 50-250 ms keeps cooking while the mouse moves, as often as
+  leaves the viewport half its time, instead of freezing until the handle rests or is let
+  go. Slower cooks still wait for the rest or the release. Whether a drag is slow is judged
+  on a running average of its cooks, so one spike does not slow it, and the 1/30 s between
+  drag cooks counts from when the last one began, so a 45 ms cook runs about twice as often.
+
+### Fixed
+
+- A keyed network opens as it was saved: a chunk baking from keys, or wired to a param
+  another chunk makes on load, cooks again once its wire resolves, and a param a chunk makes
+  in its own cook gets its saved value, wire included, before the network is shown.
+- Pose Articulation's joint handles sit on the joints as the arm is drawn, at any frame,
+  instead of at the pose of the default time.
+- Curves to Mesh's tubes face outward. They were built inside out: they shaded dark in a
+  renderer that lights one side, and a displacement or anything else that moves points along
+  their normals pushed them inward. Ribbons are unchanged.
+- Pose Articulation no longer treats URDF Import's world anchor (Fixed Base) as a joint to
+  pose: no drive target or state is written on it.
 
 ## [1.0.0-rc.3] - 2026-12-01
 
