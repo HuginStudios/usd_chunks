@@ -364,6 +364,52 @@ stack always cooks. So does a module that sets `cook_on_open=True`.
 
 To switch it off, set [`USD_CHUNKS_OPEN_CACHE=0`](install.md#environment-variables).
 
+### Baking keyed params
+
+A param can carry keys ([Key params](scripting.md#key-params)). A chunk needs no code for
+them: when it has keyed params, its `execute` runs at the host's current frame, each keyed
+param's `value` reading that frame's value, and runs again as the frame changes. A param
+wired to a keyed one reads the frame's value too. What it writes is kept as a time sample at
+that frame, beside the frames cooked before, so a frame played again cooks nothing. On
+export, the frames of the stage's frame range still missing are cooked the same way.
+
+Each frame is a whole cook. A slow chunk, one that depends on the frame before (a solver,
+an IK seeded from its last solve), or one dragged interactively over a long range, reads its
+keys itself instead, and says so in its config with `reads_keys=True`:
+it is then cooked once, as usual. It reads them through the param's key source, so a param
+wired to a keyed one counts as keyed too:
+
+``` py
+def execute(node):
+    param = node.get_param("height")
+    keys = chunk.get_keys(chunk.key_source(param))
+    if not keys:
+        ...  # not keyed: author param.value, as usual
+    for frame in range(int(keys[0][0]), int(keys[-1][0]) + 1):
+        height = chunk.value_at(param, frame)   # linear between keys, held outside them
+        ...
+```
+
+`chunk.key_value(keys, frame)` gives the same for keys you already hold. Write the frames
+with `sim_bake.write_samples`, which authors them all in one change.
+
+A chunk that bakes a range of frames reads the frames of the chunks above it, and those may
+be keyed and not cooked at those frames yet. Say which frames it bakes with a
+`baked_frames(node)` hook in the module, returning `(first, last)`, or None for none: before
+it cooks, each keyed chunk above it cooks those frames it has no sample of.
+
+``` py
+def baked_frames(node):
+    start = node.get_param("start_frame").value
+    return start, start + node.get_param("frame_count").value - 1
+```
+
+The RBD Solver and the Particle Solver do this, so a robot posed with keyed joints in Pose
+Articulation is followed through the solve.
+
+The per-frame bake doesn't sample what a cook writes outside the chunk's own layer, prims that
+exist only at some frames, or params a cook sets on itself (Camera's Aim At turning Rotate).
+
 ### Long bakes: `sim_bake`
 
 A simulation that takes seconds or minutes must not stop the host. Write the bake as a

@@ -147,6 +147,14 @@ QLabel[chunkExpression="true"] {
     color: #7fb2e5;
     font-style: italic;
 }
+QLineEdit[chunkKeyed="true"] {
+    background-color: #3d6b35;
+    color: #f0f7ec;
+}
+QLineEdit[chunkKeyed="true"][chunkOnKey="true"] {
+    background-color: #5fb84c;
+    color: #0e1a0b;
+}
 QLabel[chunkOverride="true"] {
     color: #e0b060;
 }
@@ -185,6 +193,14 @@ QLineEdit:focus, QComboBox:focus {
 }
 NumberField {
     padding: 1px 2px;
+}
+QLineEdit[chunkKeyed="true"] {
+    background-color: #3d6b35;
+    color: #f0f7ec;
+}
+QLineEdit[chunkKeyed="true"][chunkOnKey="true"] {
+    background-color: #5fb84c;
+    color: #0e1a0b;
 }
 QComboBox::drop-down {
     subcontrol-origin: padding;
@@ -1797,6 +1813,32 @@ class _ElidedLabel(QtWidgets.QLabel):
             super().setText(shown)
 
 
+#: The rows showing a keyed param: only these are looked at again when the frame changes.
+_KEYED_ROWS: weakref.WeakSet[LabeledWidget] = weakref.WeakSet()
+
+
+def _current_frame() -> float | None:
+    """The host's current frame, or None without a host that knows one."""
+    scene = getattr(chunk_registry.ChunkRegistry(), "scene", None)
+    if scene is None:
+        return None
+    try:
+        return float(scene.get_current_frame())
+    except (NotImplementedError, AttributeError, TypeError, ValueError):
+        return None
+
+
+def refresh_key_marks() -> None:
+    """Re-mark the keyed params' fields for the current frame: brighter on a key. A host
+    calls it when its timeline moves (usdview: the frame slider); a scene with no keyed param
+    shown costs nothing."""
+    for row in list(_KEYED_ROWS):
+        try:
+            row.refresh_key_mark()
+        except RuntimeError:  # the Qt object went before the Python one
+            _KEYED_ROWS.discard(row)
+
+
 class LabeledWidget(QtWidgets.QWidget):
     def __init__(self, widget, parent=None, inline: bool = False):
         """A param's row: its widget plus an optional label.
@@ -2081,12 +2123,50 @@ class LabeledWidget(QtWidgets.QWidget):
                 self.label.style().unpolish(self.label)
                 self.label.style().polish(self.label)
             self.label.setToolTip(str(raw) if expr else "")
+            self._sync_key_mark(expr)
         # A wire locks the field (chunk_utils.is_wire_locked); set_enabled folds that in, so
         # re-applying the state locks it when a wire lands and frees it when one is pulled.
         locked = chunk_utils.is_wire_locked(self.widget.param)
         if getattr(self, "_wire_locked", False) != locked:
             self._wire_locked = locked
             self.widget.update_from_state()
+
+    def _sync_key_mark(self, expr: bool) -> None:
+        """Show that this param is keyed (chunk.set_key): its value field turns green, as a
+        keyed param's does in Houdini, with its key frames as the tooltip there and on the
+        label. The field shows the param's plain value -- the keys are baked by the chunk
+        across their range -- so without this a keyed slider looks exactly like any other."""
+        try:
+            keys = chunk.get_keys(self.widget.param)
+        except ReferenceError:
+            return
+        keyed = bool(keys)
+        tip = ""
+        # Brighter on a key's own frame, as Houdini's field is: the timeline sits on a key.
+        frame = _current_frame() if keyed else None
+        on_key = frame is not None and any(abs(frame - f) < 1e-6 for f, _ in keys)
+        if keyed:
+            frames = ", ".join(f"{f:g}" for f, _ in keys)
+            tip = f"Keyed at frame{'s' if len(keys) > 1 else ''} {frames}"
+            _KEYED_ROWS.add(self)
+        else:
+            _KEYED_ROWS.discard(self)
+        fields = ([self.widget] if isinstance(self.widget, QtWidgets.QLineEdit)
+                  else self.widget.findChildren(QtWidgets.QLineEdit))
+        for field in fields:
+            if field.property("chunkKeyed") != keyed or field.property("chunkOnKey") != on_key:
+                field.setProperty("chunkKeyed", keyed)
+                field.setProperty("chunkOnKey", on_key)
+                field.style().unpolish(field)
+                field.style().polish(field)
+            field.setToolTip(tip)
+        if keyed and not expr and self.label is not None:
+            self.label.setToolTip(tip)
+
+    def refresh_key_mark(self) -> None:
+        """Re-mark the field for the frame the timeline is on now (refresh_key_marks)."""
+        if isinstance(self.widget, ChunkParamWidgetBase):
+            self._sync_key_mark(bool(self.label is not None and self.label.property("chunkExpression")))
 
     def mouseMoveEvent(self, event: QtGui.QMouseEvent) -> None:
         if self.should_show_tooltip():
@@ -2171,6 +2251,29 @@ class LabeledWidget(QtWidgets.QWidget):
             context = pc() if pc else None
         return context
 
+    def _add_key_actions(self, menu: QtWidgets.QMenu, param) -> dict:
+        """Key actions for param at the timeline's current frame: {action: what it does}.
+
+        Set Key (Replace Key, on a key's own frame) keys the param's current value there;
+        Clear Key takes that frame's key away; Clear All Keys all of them. Without a host
+        frame there is no frame to key at, so only Clear All Keys is offered.
+        """
+        actions = {}
+        keys = chunk.get_keys(param)
+        frame = _current_frame()
+        on_key = frame is not None and any(abs(frame - f) < 1e-6 for f, _ in keys)
+        if frame is not None or keys:
+            menu.addSeparator()
+        if frame is not None:
+            label = f"{'Replace' if on_key else 'Set'} Key at Frame {frame:g}"
+            actions[menu.addAction(label)] = lambda: chunk.set_key(param, frame, param.value)
+            if on_key:
+                actions[menu.addAction(f"Clear Key at Frame {frame:g}")] = (
+                    lambda: chunk.clear_key(param, frame))
+        if keys:
+            actions[menu.addAction(f"Clear All Keys ({len(keys)})")] = lambda: chunk.clear_keys(param)
+        return actions
+
     def contextMenuEvent(self, event: QtGui.QContextMenuEvent) -> None:
         if not isinstance(self.widget, ChunkParamWidgetBase):
             # A vector (Focus Point, Clipping Range) is a group of fields: lofted, cleared and so
@@ -2246,12 +2349,19 @@ class LabeledWidget(QtWidgets.QWidget):
             else:
                 expr_action = menu.addAction("Set Expression...")
 
+        # Keys, for a number that is not an expression: keyed and driven are one or the other.
+        key_actions = self._add_key_actions(menu, param) if (
+            (ChunkFlags.ParamType.FLOAT in t or ChunkFlags.ParamType.INT in t) and not has_expr
+        ) else {}
+
         if not menu.actions():
             event.ignore()
             return
 
         if action := menu.exec_(event.globalPos()):
-            if loft_action and action == loft_action:
+            if action in key_actions:
+                key_actions[action]()
+            elif loft_action and action == loft_action:
                 chunk_stage.loft_param_to_context(param, context)
             elif unloft_action and action == unloft_action:
                 # Next tick: unlofting deletes this widget, which is still inside its own event.

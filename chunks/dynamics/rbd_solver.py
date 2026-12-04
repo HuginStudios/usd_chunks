@@ -4791,8 +4791,18 @@ def main() -> chunk.Chunk:
 
 
 
+def baked_frames(node):
+    """The frames it simulates: keyed chunks above it cook them first (key_bake)."""
+    is_i = chunk.is_param_t(int)
+    start = node.get_param("start_frame", is_i).value
+    count = max(2, node.get_param("frame_count", is_i).value)
+    return start, start + count - 1
+
+
 def config() -> chunk.DefaultConfig:
     return chunk.DefaultConfig(
+        # A simulation bakes its own range in order: never cooked frame by frame for a key.
+        reads_keys=True,
         category=chunk.StandardCategory.DYNAMICS,
         icon="cube",
         description=(
