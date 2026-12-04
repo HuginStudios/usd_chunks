@@ -2621,8 +2621,24 @@ def _names(text):
     return tuple(t for t in re.split(r"[\s,]+", (text or "").strip()) if t)
 
 
+#: The row params Rules Per Row shows and hides.
+_RULE_PARAMS = ("rule_fields", "rule_slope_min", "rule_slope_max", "rule_spacing", "rule_away",
+                "rule_away_distance", "rule_near", "rule_near_radius")
+
+
+def _on_row_rules_changed(owner, notice, sender):
+    """Show the rule params in every row only while Rules Per Row is on."""
+    chunk_obj = owner.get_chunk()
+    rows = chunk_obj.get_param("prototypes") if chunk_obj else None
+    if rows is None:
+        return
+    for name in _RULE_PARAMS:
+        _set_hidden(rows.get_param(name), not owner.value)
+
+
 def _row_rules(node):
-    """Each Prototypes row's rules, by row index."""
+    """Each Prototypes row's rules, by row index. Read whether Rules Per Row is on or not: the
+    caller decides what an off switch with rules set means."""
     rows = node.get_param("prototypes", chunk.is_inst(chunk.ListGroup))
     if rows is None:
         return {}
@@ -3394,7 +3410,8 @@ def cache_key(node):
     return (
         ("surface", _hash_prims(scratch, surfaces, primvar=node.get_param("density_primvar").value or None)),
         ("fields", tuple(_hash_prims(scratch, surfaces, primvar=name)
-                         for r in _row_rules(node).values() for name in r.fields)),
+                         for r in _row_rules(node).values() for name in r.fields)
+         if node.get_param("row_rules").value else ()),
         ("avoid", _hash_prims(scratch, paths("avoid_prims"))),
         ("near", _hash_prims(scratch, paths("near_prims"), prune_instancers=True)),
         ("placed", _hash_prims(scratch, paths("points_prim")), _hash_painted(scratch, paths("points_prim"))),
@@ -3505,6 +3522,11 @@ def execute(node):
     missing: list[str] = []
     specs = _resolve_prototypes(node, scratch_stage, missing)
     rules = _row_rules(node)
+    rule_notes = []
+    if not node.get_param("row_rules").value:
+        if any(r.active for r in rules.values()):
+            rule_notes.append("rows have rules, but Rules Per Row is off")
+        rules = {}
     # A script's chunk cooks once before it is wired (chunk_scene.place), when the surface
     # and prototypes it names are above it in a moment but not yet: scattering then placed
     # nothing, and said "surface prim not found" for a network that was right -- every
@@ -3547,6 +3569,7 @@ def execute(node):
     points_input = node.get_param("points_prim").value
     notes = [n for n in (_painted_points_problem(scratch_stage, points_input),
                          _density_problem(surface_prim, node.get_param("density_primvar").value)) if n]
+    notes += rule_notes
     placed, placed_normals = _painted_points(scratch_stage, points_input, world_up)
     placed_ids = _painted_ids(scratch_stage, points_input, len(placed))
     placed_toward, placed_scale = _painted_extras(scratch_stage, points_input, len(placed))
@@ -4161,6 +4184,18 @@ def main():
         flags=_PF.LABELED, tooltip="How far from those rows' instances this row still grows."))
     protos.size = 1
     chunk_api.add_param(protos)
+    row_rules = chunk.Checkbox(
+        "row_rules", "Rules Per Row", default_value=False, flags=_PF.LABELED,
+        tooltip="Give each Prototypes row rules of its own: Fields, a slope band, its own Spacing, "
+        "and rows above it to keep away from or stay near. A row with a rule is placed in a pass of "
+        "its own, in row order; rows next to each other with the same rules are one layer. Surface "
+        "mode only. Off: every row scatters together, as without rules.")
+    # Hidden until it is on: a new chunk's rows look as they did before rules existed. On
+    # create, and so on reopen, the callback shows them if the saved switch is on.
+    for name in _RULE_PARAMS:
+        protos.get_param(name).set_state(chunk.ChunkFlags.State.HIDDEN)
+    row_rules.add_callback(_on_row_rules_changed, send_on_create=True)
+    chunk_api.add_param(row_rules)
     chunk_api.add_param(
         chunk.Checkbox(
             "hide_sources",
@@ -4675,12 +4710,14 @@ def config():
             "percentages are exact quotas, not probabilities -- except on points with ids (a\n"
             "Vine's leaves), where each point keeps its own pick as the cloud grows.\n"
             "\n"
-            "Rules per row (Surface mode): Fields [rule_fields] (0..1 primvars from field chunks,\n"
-            "multiplied), a slope band [rule_slope_min, rule_slope_max], its own Spacing\n"
-            "[rule_spacing], Keep Away From [rule_away] and Stay Near [rule_near] rows above it by\n"
-            "their Prim. A row with any rule is placed in its own pass, in row order, so one\n"
-            "Scatter Points can lay out a whole island: crags on steep inland faces, boulders in\n"
-            "hollows, trees away from the rocks, bushes near the trees.\n"
+            "Rules Per Row [row_rules] (Surface mode) gives each row rules of its own: Fields\n"
+            "[rule_fields] (0..1 primvars from field chunks, multiplied), a slope band\n"
+            "[rule_slope_min, rule_slope_max], its own Spacing [rule_spacing], and Keep Away From\n"
+            "[rule_away] / Stay Near [rule_near] rows above it, named by their Prim. A row with a\n"
+            "rule is placed in a pass of its own, in row order, and rows next to each other with\n"
+            "the same rules are one layer. So one Scatter Points can lay out a whole island: crags\n"
+            "on steep inland faces, boulders in hollows, trees away from the rocks, bushes near\n"
+            "the trees. A row's Prim can list several prims, all with its rules.\n"
             "\n"
             "Modes:\n"
             "  Surface  area-weighted sampling on the faces, Poisson-disk spacing.\n"

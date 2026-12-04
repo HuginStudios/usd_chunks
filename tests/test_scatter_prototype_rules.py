@@ -9,9 +9,9 @@ from __future__ import annotations
 import importlib
 
 import numpy as np
-from pxr import Sdf, UsdGeom, Vt
+from pxr import Usd, Sdf, UsdGeom, Vt
 
-from usd_chunks import Scene
+from usd_chunks import Scene, chunk
 
 scatter = importlib.import_module("chunks.modelling.scatter_points")
 
@@ -48,9 +48,9 @@ def _library(stage):
         UsdGeom.Cube.Define(stage, f"/lib/{name}").GetSizeAttr().Set(1.0)
 
 
-def _scatter(scene, **rows):
+def _scatter(scene, row_rules=True, **rows):
     """Scatter Points on /ground with rows rock (0) and grass (1), each instance at scale 1."""
-    params = {"prototypes.0.proto_path": "/lib/rock", "prototypes.1.proto_path": "/lib/grass"}
+    params = {"row_rules": row_rules, "prototypes.0.proto_path": "/lib/rock", "prototypes.1.proto_path": "/lib/grass"}
     params.update({f"prototypes.{k}": v for k, v in rows.items()})
     return scene.create.scatter_points(surface_prim="/ground", inst_path="/inst", max_count=400,
                                        auto_spacing=False, spacing=0.0, scale_min=1.0, scale_max=1.0,
@@ -190,3 +190,58 @@ def test_a_share_can_be_a_count_over_100():
         assert rows.get_indexed_param("proto_weight", 0).value == 6000.0
         placed = _placed(stage)
         assert len(placed[0]) == 3 * len(placed[1])
+
+
+def test_with_rules_per_row_off_the_rules_are_ignored_and_the_readout_says_so():
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _grid(stage, field=lambda x, y: (x < 0).astype(float))
+        _library(stage)
+        made = _scatter(scene, row_rules=False, **{"0.rule_fields": "inland"})
+
+        assert _placed(stage)[0][:, 0].max() > 5.0, "rocks everywhere: the field rule is off"
+        assert "Rules Per Row is off" in made.get_param("readout").value
+
+
+def test_the_rule_params_show_only_while_rules_per_row_is_on():
+    hidden = chunk.ChunkFlags.State.HIDDEN
+    with Scene() as scene:
+        _library(scene.get_stage())
+        made = _scatter(scene, row_rules=False)
+        rows = made.get_param("prototypes")
+        assert all(rows.get_indexed_param("rule_spacing", i).has_state(hidden) for i in range(2))
+        assert not rows.get_indexed_param("proto_scale", 0).has_state(hidden)
+
+        scene.set(made, row_rules=True)
+        assert not any(rows.get_indexed_param("rule_spacing", i).has_state(hidden) for i in range(2))
+
+
+def test_rules_survive_a_save_and_reopen(tmp_path):
+    from usd_chunks.chunk_script import Scene as ScriptScene
+
+    inputs = Usd.Stage.CreateNew(str(tmp_path / "inputs.usda"))
+    _grid(inputs, field=lambda x, y: (x < 0).astype(float))
+    _library(inputs)
+    inputs.GetRootLayer().Save()
+    path = str(tmp_path / "rules.usda")
+    with Scene() as scene:
+        stage = scene.get_stage()
+        stage.GetRootLayer().subLayerPaths.append(inputs.GetRootLayer().identifier)
+        _scatter(scene, **{"0.rule_fields": "inland", "0.rule_spacing": 3.0, "1.rule_away": "/lib/rock"})
+        before = _placed(stage)
+        scene.save(path)
+
+    again = ScriptScene.open(path)
+    try:
+        made = again.get_chunk("ScatterPoints")
+        rows = made.get_param("prototypes")
+        assert made.get_param("row_rules").value is True
+        assert rows.get_indexed_param("rule_fields", 0).value == "inland"
+        assert rows.get_indexed_param("rule_spacing", 0).value == 3.0
+        assert rows.get_indexed_param("rule_away", 1).value == "/lib/rock"
+        assert not rows.get_indexed_param("rule_fields", 0).has_state(chunk.ChunkFlags.State.HIDDEN)
+        after = _placed(again.get_stage())
+        assert len(before[0]) > 10 and len(before[1]) > 10
+        assert all(np.allclose(before[k], after[k]) for k in (0, 1)), "the same layout"
+    finally:
+        again.close()
