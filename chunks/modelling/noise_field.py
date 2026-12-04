@@ -317,6 +317,35 @@ def execute(node) -> None:
         _report(node, f"{where} · {100.0 * lit / max(total, 1):.0f}% covered")
 
 
+#: Tested looks for the Fractal pattern, sized in scene units. The island cliffs are the noise
+#: of the arch demo's island (a grid about 260 units across); Terrain's Cliff Island, Crater
+#: Lagoon and Sunken Crater presets shape it. Rolling Hills and Mountain Range are open land.
+_FRACTAL = dict(pattern=FRACTAL, space=GROUND)
+PRESETS = {
+    "Custom": None,
+    "Island Cliffs": dict(_FRACTAL, seed=7, size=45.0, octaves=8, roughness=0.47, warp=0.35, erosion=0.08,
+                          ridges=0.55),
+    "Rolling Hills": dict(_FRACTAL, seed=3, size=110.0, octaves=5, roughness=0.35, warp=0.2, erosion=0.0,
+                          ridges=0.0),
+    "Mountain Range": dict(_FRACTAL, seed=11, size=160.0, octaves=7, roughness=0.45, warp=0.2, erosion=0.0,
+                           ridges=0.9),
+}
+
+
+def _apply_preset(owner, notice, sender):
+    """Picking a preset fills the params; each stays editable afterwards."""
+    menu = notice.data
+    values = PRESETS.get(menu.value)
+    # Only a change of preset sets the params: the menu's notices also arrive when the chunk is
+    # made or cooked, after a script's own values were set.
+    if values is None or getattr(menu, "applied", None) == menu.value:
+        return
+    menu.applied = menu.value
+    node = menu.get_chunk()
+    for name, value in values.items():
+        node.get_param(name).value = value
+
+
 def main() -> chunk.Chunk:
     chunk_api = chunk.Chunk("Noise Field")
     labeled = chunk.ChunkFlags.ParamFlags.LABELED
@@ -335,6 +364,10 @@ def main() -> chunk.Chunk:
         tooltip="Names of GeomSubsets that get the noise, comma separated; everything else is 0. "
         "Empty paints the whole mesh.",
     ))
+    preset = chunk.Menu("preset", "Preset", menu_items=list(PRESETS), default_value="Custom", flags=labeled,
+                        tooltip="A tested Fractal look: fills the params below, which stay editable.")
+    preset.add_callback(_apply_preset, send_on_create=False)
+    chunk_api.add_param(preset)
     chunk_api.add_param(chunk.Menu(
         "pattern", "Pattern", menu_items=[PATCHES, FRACTAL], default_value=PATCHES, flags=labeled,
         tooltip="Patches: soft blobs cut at Threshold, for scattering. Fractal: layered noise for land "
@@ -396,6 +429,8 @@ def config() -> chunk.DefaultConfig:
         Roughness how strong the small ones are, Warp meanders it, Erosion streaks the slopes
         and Ridges folds it into crests. Space Ground reads it across the up axis (land), 3D
         at the whole position (rock). Feed it to Terrain or Rock to move the points by it.
+        Preset fills in a tested look (it stays editable): Island Cliffs, the noise under
+        Terrain's island presets, and Rolling Hills and Mountain Range for open land.
         """,
         requirements=["numpy>=2,<3", "pyfastnoiselite>=0.0.7"],
     )

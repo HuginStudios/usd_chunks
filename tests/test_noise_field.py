@@ -130,3 +130,25 @@ def test_only_geomsubsets_keeps_the_noise_to_those_faces(pattern):
         assert values[[10, 11, 14, 15]].min() > 0.0
         assert np.count_nonzero(values) == 4
         assert mesh.GetPrim().GetAttribute("primvars:density").GetTypeName() == Sdf.ValueTypeNames.FloatArray
+
+
+@pytest.mark.parametrize("name", ["Island Cliffs", "Rolling Hills", "Mountain Range"])
+def test_a_preset_fills_its_values_and_they_stay_editable(name):
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _grid(stage)
+        made = scene.create.noise_field(prim_path="/ground")
+        made.get_param("preset").value = name
+        for param, value in noise.PRESETS[name].items():
+            assert made.get_param(param).value == pytest.approx(value), param
+        assert _values(stage).std() > 0.0
+        made.get_param("seed").value = 99
+        assert made.get_param("seed").value == 99 and made.get_param("preset").value == name
+
+
+def test_custom_changes_nothing():
+    with Scene() as scene:
+        _grid(scene.get_stage())
+        made = scene.create.noise_field(prim_path="/ground", size=3.5)
+        made.get_param("preset").value = "Custom"
+        assert made.get_param("size").value == pytest.approx(3.5) and made.get_param("pattern").value == "Patches"
