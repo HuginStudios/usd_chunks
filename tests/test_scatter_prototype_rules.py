@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib
 
 import numpy as np
+import pytest
 from pxr import Usd, Sdf, UsdGeom, Vt
 
 from usd_chunks import Scene, chunk
@@ -245,3 +246,58 @@ def test_rules_survive_a_save_and_reopen(tmp_path):
         assert all(np.allclose(before[k], after[k]) for k in (0, 1)), "the same layout"
     finally:
         again.close()
+
+
+def test_rows_in_different_passes_keep_the_chunk_spacing_from_each_other():
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _grid(stage, field=lambda x, y: np.ones_like(x))
+        _library(stage)
+        # A field that allows everywhere: it only puts the rocks in a pass of their own.
+        made = _scatter(scene, **{"0.rule_fields": "inland"})
+        scene.set(made, auto_spacing=True, max_count=600)
+        placed = _placed(stage)
+
+        assert len(placed[0]) > 50 and len(placed[1]) > 50
+        assert _min_distance(placed[1], placed[0]) >= 0.99, "grass not inside a rock: footprints apart"
+
+
+def test_with_a_density_per_square_metre_a_row_gets_it_on_its_own_ground():
+    with Scene() as scene:
+        stage = scene.get_stage()
+        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+        mesh = _grid(stage, n=61, width=60.0)
+        pts = np.array(mesh.GetPointsAttr().Get())
+        pts[:, 2] = np.where(pts[:, 0] > 0.0, pts[:, 0] * 1.5, 0.0)  # a flat half and a 56° half
+        mesh.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(pts))
+        _library(stage)
+        made = _scatter(scene, **{"0.rule_slope_min": 40.0, "1.rule_slope_max": 20.0})
+        scene.set(made, density=0.2, max_count=100000)
+        placed = _placed(stage)
+
+        steep_area, flat_area = 30.0 * 60.0 / np.cos(np.arctan(1.5)), 30.0 * 60.0
+        rocks, grass = len(placed[0]) / steep_area, len(placed[1]) / flat_area
+        assert rocks == pytest.approx(0.1, rel=0.15), "half the density (its Mix), on the steep half"
+        assert grass == pytest.approx(0.1, rel=0.15)
+
+
+def test_keep_away_is_edge_to_edge_whatever_the_row_spacing():
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _grid(stage)
+        _library(stage)
+        _scatter(scene, **{"0.rule_spacing": 6.0, "1.rule_away": "/lib/rock", "1.rule_away_distance": 0.0,
+                           "1.rule_spacing": 4.0})
+        placed = _placed(stage)
+
+        gap = _min_distance(placed[1], placed[0])
+        assert 0.99 <= gap < 1.4, "a cube's half plus a cube's half, not the rocks' Spacing"
+
+
+def test_the_readout_says_when_keep_away_names_no_row():
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _grid(stage)
+        _library(stage)
+        made = _scatter(scene, **{"1.rule_away": "rock"})
+        assert "Keep Away From names no row" in made.get_param("readout").value

@@ -351,9 +351,13 @@ class _AvoidSet:
     A *footprint* (`_Footprint`) adds the ground under meshes: a point there is near too.
     """
 
-    def __init__(self, points, distance, radii=None, extra_max=0.0, footprint=None):
+    def __init__(self, points, distance, radii=None, extra_max=0.0, footprint=None, edge=False):
+        """*edge*: the radii may be below zero, taking back some of each candidate's own half
+        spacing (which near() adds), so a distance can be held edge to edge exactly."""
         points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
         radii = np.zeros(len(points)) if radii is None else np.asarray(radii, dtype=np.float64)
+        self._edge = edge
+        self._extra_max = extra_max
         self._dist = distance + (float(radii.max()) if len(radii) else 0.0)
         self._base = distance
         # One cell spans the furthest a point can reach, so a query only ever looks one cell out.
@@ -367,6 +371,8 @@ class _AvoidSet:
     @property
     def active(self):
         """Whether anything can be near: a reach past zero, or ground to keep off."""
+        if self._edge:
+            return bool(len(self._points)) and self._dist + self._extra_max > 0.0
         return self._dist > 0.0 or self._footprint is not None
 
     def _key(self, pt):
@@ -383,12 +389,15 @@ class _AvoidSet:
 
     def _near_points(self, pts, extra, kdtree):
         out = np.zeros(len(pts), dtype=bool)
-        if self._dist <= 0.0 or not len(self._points) or not len(pts):
+        if not len(self._points) or not len(pts):
             return out
-        if self._tree is None:
-            self._tree = kdtree(self._points)
         ext = np.maximum(extra, 0.0)
         reach = self._dist + ext
+        if (self._dist <= 0.0 and not self._edge) or reach.max() <= 0.0:
+            return out
+        reach = np.maximum(reach, 0.0)
+        if self._tree is None:
+            self._tree = kdtree(self._points)
         # Every pair within the widest reach, as arrays (_within), then each point held to its
         # own below: a ball query per point built a Python list each, 19 of GrassValley's 85 s
         # on the woodland vista. A hair wider, so the query's own rounding can't drop a point
@@ -399,7 +408,7 @@ class _AvoidSet:
         q, e = pts[owner], self._points[flat]
         d2 = (q[:, 0] - e[:, 0]) ** 2 + (q[:, 1] - e[:, 1]) ** 2 + (q[:, 2] - e[:, 2]) ** 2
         lim = reach[owner] * reach[owner]
-        bad = (d2 < lim) & (d2 < (self._base + self._radii[flat] + ext[owner]) ** 2)
+        bad = (d2 < lim) & (d2 < np.maximum(self._base + self._radii[flat] + ext[owner], 0.0) ** 2)
         out[owner[bad]] = True
         return out
 
@@ -408,13 +417,13 @@ class _AvoidSet:
             reach = np.asarray([self._base + max(extra, 0.0)])
             if self._footprint.near_many(np.asarray([pt], dtype=np.float64), reach, None)[0]:
                 return True
-        if self._dist <= 0.0:
+        reach = self._dist + max(extra, 0.0)
+        if (self._dist <= 0.0 and not self._edge) or reach <= 0.0:
             return False
         if self._grid is None:
             self._grid = {}
             for p, r in zip(self._points, self._radii):
                 self._grid.setdefault(self._key(p), []).append((p, r))
-        reach = self._dist + max(extra, 0.0)
         r = int(math.ceil(reach / self._cell))
         kx, ky, kz = self._key(pt)
         lim = reach * reach
@@ -423,7 +432,7 @@ class _AvoidSet:
                 for dz in range(-r, r + 1):
                     for ex, er in self._grid.get((kx + dx, ky + dy, kz + dz), ()):
                         d2 = (pt[0] - ex[0]) ** 2 + (pt[1] - ex[1]) ** 2 + (pt[2] - ex[2]) ** 2
-                        if d2 < lim and d2 < (self._base + er + max(extra, 0.0)) ** 2:
+                        if d2 < lim and d2 < max(self._base + er + max(extra, 0.0), 0.0) ** 2:
                             return True
         return False
 
@@ -2696,6 +2705,7 @@ class _RowPass:
     avoid: object  # the chunk's Keep Away From
     surface: object
     notes: list
+    per_area: bool = False  # the count is a Density per m²: a row's share follows its ground
 
 
 def _matching(tokens, protos, rules, members):
@@ -2717,7 +2727,13 @@ def _scatter_by_rows(triangles, protos, rules, total, seed, cfg):
 
     A row's rules narrow the chunk's: its Fields multiply the Density Field, its Slope band
     sits inside Max Slope, its Keep Away From adds to the chunk's. Its share of *total* is
-    its Mix %, as when no row has rules; its Spacing can leave it with fewer.
+    its Mix %, as when no row has rules; its Spacing can leave it with fewer. With a Density
+    per m², the share is of the ground the row's slope band and Stay Near leave it, so a row
+    on a few steep faces gets the density asked for there, not the whole surface's count.
+
+    Rows in different passes keep the chunk's spacing from each other, as rows in one pass
+    do: their footprints apart with Auto Spacing, Spacing apart without it, free at 0. So grass
+    placed after rocks doesn't grow inside them. A row's own Spacing is only between its own.
 
     Returns positions and normals (Vt.Vec3fArray), the scales drawn (a list) and each
     instance's prototype index (an int array).
@@ -2739,6 +2755,8 @@ def _scatter_by_rows(triangles, protos, rules, total, seed, cfg):
     foot = np.asarray(cfg.foot, dtype=np.float64)
     pos_parts, nrm_parts, scales, assign = [], [], [], []
     placed = {}  # prototype index -> (points, radii)
+    spaced = []  # (points, half spacing) of every pass so far
+    all_area = float(np.sum(triangles.areas())) if cfg.per_area and len(triangles) else 0.0
 
     def placed_by(tokens):
         ks = _matching(tokens, protos, rules, list(placed))
@@ -2781,11 +2799,27 @@ def _scatter_by_rows(triangles, protos, rules, total, seed, cfg):
             if rule.away:
                 pts, rad = placed_by(rule.away)
                 if len(pts):
-                    # Edge to edge: the sampler adds each candidate's half spacing, so what that
-                    # leaves of this row's own half footprint is added here.
-                    reach = rule.away_distance + max(0.0, 0.5 * widest - 0.5 * gap)
-                    own = _AvoidSet(pts, reach, rad, extra_max=gap * 0.5)
+                    # Edge to edge: the sampler adds each candidate's half spacing, so each
+                    # point's reach is what's left of the distance and this row's half
+                    # footprint once that is taken off.
+                    reach = rad + rule.away_distance + 0.5 * widest - 0.5 * gap
+                    own = _AvoidSet(pts, 0.0, reach, extra_max=gap * 0.5, edge=True)
                     avoid = own if avoid is None else _AvoidEither(avoid, own)
+                elif not _matching(rule.away, protos, rules, range(len(protos))):
+                    cfg.notes.append(f"{label}: Keep Away From names no row")
+            if cfg.per_area and all_area > 0.0 and tris is not triangles:
+                count = int(round(count * float(np.sum(tris.areas())) / all_area))
+        # The chunk's half spacing for this pass, at Scale Max.
+        own_half = 0.5 * (widest if cfg.auto_spacing else cfg.spacing)
+        if spaced:
+            pts = np.concatenate([q for q, _ in spaced])
+            half = np.concatenate([h for _, h in spaced])
+            # The sampler adds this row's half gap; the reach is what's left once it is.
+            reach = half + own_half - 0.5 * gap
+            if len(pts) and (half.max(initial=0.0) > 0.0 or own_half > 0.0):
+                before = _AvoidSet(pts, 0.0, reach, extra_max=gap * 0.5, edge=True)
+                if before.active:
+                    avoid = before if avoid is None else _AvoidEither(avoid, before)
         if count <= 0 or not len(tris):
             continue
         pos, nrm, drawn = _scatter_sized(
@@ -2802,6 +2836,8 @@ def _scatter_by_rows(triangles, protos, rules, total, seed, cfg):
         for k in members:
             sel = which == k
             placed[k] = (pts[sel], radii[sel])
+        scale_share = np.asarray(drawn, dtype=np.float64) / max(cfg.scale_max, 1e-9) if cfg.vary else np.ones(n)
+        spaced.append((pts, radii if cfg.auto_spacing else 0.5 * cfg.spacing * scale_share))
         pos_parts.append(pts)
         nrm_parts.append(np.asarray(nrm, dtype=np.float64).reshape(-1, 3))
         scales.extend(drawn)
@@ -3410,7 +3446,7 @@ def cache_key(node):
     return (
         ("surface", _hash_prims(scratch, surfaces, primvar=node.get_param("density_primvar").value or None)),
         ("fields", tuple(_hash_prims(scratch, surfaces, primvar=name)
-                         for r in _row_rules(node).values() for name in r.fields)
+                         for name in sorted({f for r in _row_rules(node).values() for f in r.fields}))
          if node.get_param("row_rules").value else ()),
         ("avoid", _hash_prims(scratch, paths("avoid_prims"))),
         ("near", _hash_prims(scratch, paths("near_prims"), prune_instancers=True)),
@@ -3698,7 +3734,10 @@ def execute(node):
                 # A row with rules of its own: each such row is placed in its own pass. Tiles
                 # lays one pattern for every prototype, so it gives way to Darts here.
                 cfg = _RowPass(world_up, chunk_spacing, auto_spacing, foot_each, scale_min, scale_max,
-                               scale_bias, size_spacing, mask, avoid, surface_prim, notes)
+                               scale_bias, size_spacing, mask, avoid, surface_prim, notes,
+                               per_area=density_per_m2 > 0.0)
+                if sampling == "Tiles":
+                    notes.append("Rules Per Row places with Darts, not Tiles")
                 positions, normals, sizes, by_rows = _scatter_by_rows(surf_tris, protos, rules, max_count,
                                                                       seed, cfg)
             elif len(surf_tris) and sampling == "Tiles" and spacing > 0 and max_slope <= 90.0:
