@@ -2134,8 +2134,8 @@ class LabeledWidget(QtWidgets.QWidget):
     def _sync_key_mark(self, expr: bool) -> None:
         """Show that this param is keyed (chunk.set_key): its value field turns green, as a
         keyed param's does in Houdini, with its key frames as the tooltip there and on the
-        label. The field shows the param's plain value -- the keys are baked by the chunk
-        across their range -- so without this a keyed slider looks exactly like any other."""
+        label. The field shows the keys' value at the current frame, which moves as the
+        timeline does, so without this a keyed slider looks exactly like any other."""
         try:
             keys = chunk.get_keys(self.widget.param)
         except ReferenceError:

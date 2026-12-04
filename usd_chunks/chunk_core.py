@@ -2113,6 +2113,9 @@ class ChunkUsdAttributeSupport(AttributesBase):
             raw = self.raw_value
             is_expr = isinstance(raw, str) and chunk_utils.has_expression(raw)
             val = notice.data.value
+            # A keyed param reads the keys' value at the current frame (key_bake): what it
+            # saves is its slider, and what it drives takes the frame's value.
+            stored = raw if key_bake.live_value(self) is not key_bake.MISSING else val
             refused = None  # (locked layer, the value USD still composes) for a refused edit
             wires_changed = False
             if val is not None:
@@ -2162,24 +2165,26 @@ class ChunkUsdAttributeSupport(AttributesBase):
                                 # which the write below replaces.
                                 had_expr = not is_expr and bool(chunk_utils.read_expression_text(usd_attr))
                                 if not is_expr:
-                                    current = usd_attr.Get(0)
+                                    # The default, which the write below sets: a keyed attr's
+                                    # value at a time is a key's, not the slider's.
+                                    current = usd_attr.Get()
                                     # Don't write a string to a typed (numeric) attr -- an unresolved
                                     # forwarded value can arrive as text and raise a type-mismatch.
-                                    bad_str = isinstance(val, str) and not chunk_utils.attr_holds_text(usd_attr)
+                                    bad_str = isinstance(stored, str) and not chunk_utils.attr_holds_text(usd_attr)
                                     # And the other way round: a number for a String attr.
                                     # A wire used to make a number param's attr a String
                                     # (to hold its expression), and the first plain number
                                     # typed in once the wire was gone could not be written.
                                     # A file saved like that is healed here, where it hurts.
                                     if (
-                                        not isinstance(val, str)
+                                        not isinstance(stored, str)
                                         and usd_attr.GetTypeName() == Sdf.ValueTypeNames.String
-                                        and (typed := chunk_utils.SDF_TYPE_MAP.get(type(val))) is not None
+                                        and (typed := chunk_utils.SDF_TYPE_MAP.get(type(stored))) is not None
                                     ):
                                         chunk_utils.retype_attr(usd_attr, typed)
                                         current = None
-                                    if not bad_str and current != val:
-                                        usd_attr.Set(val)
+                                    if not bad_str and current != stored:
+                                        usd_attr.Set(stored)
                                 if is_expr:
                                     chunk_root = str(usd_attr.GetPrim().GetParent().GetPath())
                                     conns = []
@@ -2970,8 +2975,10 @@ class ChunkParamBase(Generic[ValueT], ChunkCommon, ChunkUsdAttributeSupport):
 
     @override
     def __getattribute__(self, name: str) -> Any:
-        if name == "value" and key_bake.AT and id(self) in key_bake.AT:
-            return key_bake.AT[id(self)]  # a keyed param, at the frame being baked
+        if name == "value" and key_bake.AT:
+            frame_value = key_bake.live_value(self)
+            if frame_value is not key_bake.MISSING:
+                return frame_value  # a keyed param: the keys' value at the current frame
         if name == "value" and "value" in self.__dict__:
             raw = self.__dict__["value"]
             if isinstance(raw, str) and chunk_utils.has_expression(raw):
@@ -4208,6 +4215,8 @@ class ChunkVectorBase(ChunkContainerBase, ChunkUsdAttributeSupport):
             raw = self.raw_value
             is_expr = isinstance(raw, str) and chunk_utils.has_expression(raw)
             val = self.value
+            # Keyed: the slider is saved, and what it drives takes the frame's value (key_bake).
+            stored = raw if key_bake.live_value(self) is not key_bake.MISSING else val
             # _set_children_blocked sets this while assigning each child in turn, to
             # avoid writing a partial tuple to the storage attr on the first (still
             # mid-assignment) bubble -- that write would otherwise be the one that lazily
@@ -4251,10 +4260,10 @@ class ChunkVectorBase(ChunkContainerBase, ChunkUsdAttributeSupport):
                             if not usd_attr:
                                 pass  # no layer of this stage to write it in: see above
                             elif not is_expr:
-                                current = usd_attr.Get(0)
-                                if current != val:
+                                current = usd_attr.Get()  # the default the write sets, not a key
+                                if current != stored:
                                     with chunk_utils.edit_context_for(stage, self._var_selections, home):
-                                        usd_attr.Set(chunk_utils.as_attr_value(usd_attr, val))
+                                        usd_attr.Set(chunk_utils.as_attr_value(usd_attr, stored))
                             else:
                                 chunk_root = str(usd_attr.GetPrim().GetParent().GetPath())
                                 usd_attr.SetConnections([
@@ -4302,8 +4311,10 @@ class ChunkVectorBase(ChunkContainerBase, ChunkUsdAttributeSupport):
     @property
     def value(self):
         """The components' values as a tuple, or the resolved expression if one is set."""
-        if key_bake.AT and id(self) in key_bake.AT:
-            return key_bake.AT[id(self)]  # keyed, at the frame being baked
+        if key_bake.AT:
+            frame_value = key_bake.live_value(self)
+            if frame_value is not key_bake.MISSING:
+                return frame_value  # keyed: the keys' value at the current frame
         if self._expr_value is not None and chunk_utils.has_expression(self._expr_value):
             return self._resolve_expression_tuple(self._expr_value)
         return tuple(x.value for x in self.get_my_params() if isinstance(x, ChunkParamBase))
@@ -4531,8 +4542,9 @@ class ChunkConfig(AttributesBase):
     # can see: the clock, an unseeded random, a web request.
     cook_on_open: bool = attrs.field(default=False)
     # The module reads its params' keys itself (chunk.value_at) and bakes them in one cook: a
-    # solver, or an IK seeded from its last frame. Otherwise a chunk with keyed params is
-    # cooked at each frame played or exported, and keeps each as time samples (key_bake).
+    # solver, or an IK seeded from its last frame. Its params read their sliders, and a frame
+    # change does not cook it. Otherwise a keyed param reads the keys' value at the current
+    # frame, and a frame change cooks its chunk as a new value does (key_bake).
     reads_keys: bool = attrs.field(default=False)
     # Param values a chunk of this module gets when it is made new -- from a menu or a script
     # (MenuEntry.create) -- and not when a saved one is loaded. For a better default that must

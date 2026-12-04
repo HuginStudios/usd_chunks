@@ -519,8 +519,9 @@ def _flush() -> None:
                     changes = changes + _pending.pop(chunk)[0]
                 # Decided here, not when the solve reached it: the chunks above it
                 # have cooked by now (upstream first) and handed down what changed.
-                # A chunk cooked for a frame reads new values there, whatever its inputs did.
-                if not key_bake.frame_cook(chunk) and skip_cook.should_skip(chunk, changes, states):
+                # A chunk that bakes a frame range is not cooked for a frame change: a new
+                # frame is no reason to simulate again (key_bake.holds).
+                if key_bake.holds(chunk) or skip_cook.should_skip(chunk, changes, states):
                     # Its layer already holds the result -- as stale as it was.
                     chunk._cook_stale = was_stale
                     continue
@@ -730,12 +731,12 @@ def cook(chunk, layer_of: Callable, stamp: Callable) -> bool:
         _mark_not_cooked(chunk, blocker)
         return False
 
-    # A chunk baking a frame range: the keyed chunks above it cook the frames it reads first.
-    key_bake.fill_above(chunk)
-    # Keyed params, in a module that does not read keys itself: cooked at the frame (key_bake).
-    execute = key_bake.wrap(chunk, execute, cooking_into)
+    # Keyed params read the keys' value at the current frame (key_bake).
+    key_bake.refresh(chunk)
     try:
-        _run(chunk, stage, ctx, execute, layer_of, stamp)
+        # A chunk baking a frame range: the animated chunks above it hold that range.
+        with key_bake.inputs_sampled(chunk):
+            _run(chunk, stage, ctx, execute, layer_of, stamp)
     except Exception as e:
         _set_failed(chunk, True)
         below = chunk_scheduler.downstream_closure(chunk.get_dag_node())
@@ -1148,8 +1149,7 @@ def _run(chunk, stage, ctx, execute, layer_of, stamp) -> None:
                     # What a param drives is its own state, not the cook's
                     # output -- see ChunkBase.reauthor_driven_attrs.
                     if ctx.anonymous:
-                        with key_bake.driven_at_frame(chunk):
-                            chunk.reauthor_driven_attrs()
+                        chunk.reauthor_driven_attrs()
                     if skipping:
                         # What the reconcile changed, when nothing else wrote to the layer since
                         # the chunks below last saw it (_Writes): no second look at every spec.

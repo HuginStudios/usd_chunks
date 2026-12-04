@@ -855,13 +855,13 @@ def set_key(param: ChunkParamBase, frame: float, value: Any) -> bool:
     chunk.set_key(pose.get_param("gripper_link"), 50, 35.0)
     ```
 
-    For a chunk that bakes a frame range -- Pose Articulation writes the pose at every frame
-    between its first and last key, and the RBD Solver follows it. Between keys the value is
-    interpolated linearly, before the first and after the last it holds. The param's value
-    (its slider) is unchanged, and is what the chunk shows at the default time; its row is
-    marked keyed. The chunk cooks again, as it does for a new value. Keys are not yet read
-    live as the timeline plays: nothing cooks per frame. Returns False when the param has no
-    chunk prim to key on yet.
+    Between keys the value is interpolated linearly, before the first and after the last it
+    holds. In a host with a timeline the param's value is the keys' value at the current
+    frame, and each frame change sets it, as moving the slider does: the chunk and the chunks
+    below it cook (key_bake). The slider value saved in the file is unchanged, and is what the
+    chunk reads with no timeline -- a script's Scene; its row is marked keyed. The chunk cooks
+    again, as it does for a new value. Returns False when the param has no chunk prim to key
+    on yet.
     """
     owner = param.get_chunk()
     store = _chunk_core.KEY_STORE
@@ -872,10 +872,7 @@ def set_key(param: ChunkParamBase, frame: float, value: Any) -> bool:
 
 
 def get_keys(param: ChunkParamBase) -> list:
-    """The param's keys as (frame, value), in frame order; empty when it has none -- and
-    while a keyed chunk's frame is baked (key_bake), whose params read that frame's value."""
-    if _key_bake.baking():
-        return []
+    """The param's keys as (frame, value), in frame order; empty when it has none."""
     owner = param.get_chunk()
     store = _chunk_core.KEY_STORE
     return store().param_keys(owner, param) if owner is not None and store is not None else []
@@ -938,6 +935,9 @@ def _keys_changed(param: ChunkParamBase) -> None:
     its sender cooked its own chunk but told nothing wired to it: a Vector wired to a keyed
     one never re-baked. It says VALUE_CHANGED as well.
     """
+    # The value at the current frame first, so what hears of the change reads the new keys.
+    if (owner := param.get_chunk()) is not None:
+        _key_bake.refresh(owner)
     sender = param.get_attribute_sender("value")
     sender.execute()
     if isinstance(param, ChunkVectorBase):

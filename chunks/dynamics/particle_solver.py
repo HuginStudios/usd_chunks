@@ -1936,7 +1936,8 @@ def main():
 
 
 def baked_frames(node):
-    """The frames it simulates: keyed chunks above it cook them first (key_bake)."""
+    """The frames it simulates: while it cooks, the animated chunks above it hold them as
+    time samples (key_bake)."""
     is_i = chunk.is_param_t(int)
     start = node.get_param("start_frame", is_i).value
     count = max(2, node.get_param("frame_count", is_i).value)

@@ -168,8 +168,7 @@ Blocks can nest. An inner block joins the outermost one.
 A number or vector param can be keyed: set its value at a frame, and a chunk that reads the
 keys animates between them. This is a first step towards animation in chunks. Keys are
 stored as time samples on the param's `inputs:` attribute, beside its value, so they are
-saved in the network. The value you see in the param's field stays its value at the default
-time.
+saved in the network.
 
 ``` py
 from usd_chunks import chunk
@@ -184,25 +183,33 @@ chunk.clear_keys(tx)      # all of them
 ```
 
 Keying cooks the chunk again, as a new value does, and any chunk's keys animate it, as
-Houdini evaluates animated parameters. In a host with a timeline (usdview), a chunk with
-keyed params cooks at the current frame, and what it writes becomes a time sample at that
-frame in its layer, beside the frames cooked before. Moving the timeline cooks only frames
-with no sample yet, and a frame whose keyed values match one already cooked takes its result
-without cooking. A change of a param, a key or a chunk above it drops the samples, and they
-are cooked again as frames are played. `scene.export()` and `scene.commit()` cook the frames
-of the stage's frame range (Stage Settings' Start and End Frame) still missing, so the file
-has a sample at every frame: a camera's keyed focal length zooms in a render, a light's keyed
-intensity fades. A script's Scene has no timeline, so until an export the chunk shows its
-sliders' values. Each frame is a whole cook, so this suits quick chunks: a camera, a light,
-a material, a Transform, a Pose Articulation's joints. A solver below keyed chunks has them
-cook the frames it simulates first, so it follows a keyed pose.
+Houdini evaluates animated parameters. In a host with a timeline (usdview), a keyed param's
+value is the keys' value at the current frame, and moving the timeline sets it the way moving
+the slider does: the chunk cooks, and so does every chunk below it. A grid whose width is
+keyed grows as you scrub, and a Scatter Points on it scatters over the grid of that frame. A
+frame whose keyed values are the last one's cooks nothing. Each new frame is a cook of
+everything it animates, so a slow chunk below a key makes scrubbing slow, as it does in
+Houdini.
+
+The stage holds the current frame. `scene.export()` and `scene.commit()` cook every animated
+chunk, keyed or below a keyed one, at each frame of the stage's frame range (Stage Settings'
+Start and End Frame), so the file has a sample at every frame: a camera's keyed focal length
+zooms in a render, a light's keyed intensity fades, the scatter on the growing grid spreads.
+A script's Scene has no timeline, so until an export its chunks cook with the sliders'
+values. A solver below keyed chunks has them hold the frames it simulates as samples while it
+cooks, so it follows a keyed pose, and scrubbing does not simulate again.
+
+A keyed param's slider value, the one saved in the file, is kept apart from its keys:
+`param.value` reads the frame's value and `param.raw_value` the slider. Setting a keyed
+param's value sets its slider, which the keys override while there is a frame.
 
 A param wired to another with a plain `@Node.param@` takes that param's keys: key one param,
 and every param wired to it is animated with it.
 
 In the UI a keyed param's field is green, brighter on one of its key frames, with the key
-frames as its tooltip. Right-click it for Set Key, Clear Key and Clear All Keys at the current
-frame. Dragging a keyed param's handle in the viewport keys it at the current frame. On a
+frames as its tooltip. It shows the value at the current frame, and a value typed into it
+keys it at the current frame. Right-click it for Set Key, Clear Key and Clear All Keys at the
+current frame. Dragging a keyed param's handle in the viewport keys it at the current frame. On a
 wired param it keys the param the wire comes from, and the wire stays.
 
 ## Connect chunks

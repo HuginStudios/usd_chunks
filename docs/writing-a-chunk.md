@@ -367,17 +367,16 @@ To switch it off, set [`USD_CHUNKS_OPEN_CACHE=0`](install.md#environment-variabl
 ### Baking keyed params
 
 A param can carry keys ([Key params](scripting.md#key-params)). A chunk needs no code for
-them: when it has keyed params, its `execute` runs at the host's current frame, each keyed
-param's `value` reading that frame's value, and runs again as the frame changes. A param
-wired to a keyed one reads the frame's value too. What it writes is kept as a time sample at
-that frame, beside the frames cooked before, so a frame played again cooks nothing. On
-export, the frames of the stage's frame range still missing are cooked the same way.
+them: in a host with a timeline, a keyed param's `value` is the keys' value at the current
+frame, and a frame change cooks the chunk as a new slider value does, and the chunks below it
+with it. A param wired to a keyed one reads the frame's value too. On export, every animated
+chunk is cooked at each frame of the stage's frame range and written as time samples.
 
-Each frame is a whole cook. A slow chunk, one that depends on the frame before (a solver,
-an IK seeded from its last solve), or one dragged interactively over a long range, reads its
-keys itself instead, and says so in its config with `reads_keys=True`:
-it is then cooked once, as usual. It reads them through the param's key source, so a param
-wired to a keyed one counts as keyed too:
+Each frame is a whole cook. A chunk that depends on the frame before (a solver, an IK seeded
+from its last solve), or bakes a range in one cook, reads its keys itself instead, and says
+so in its config with `reads_keys=True`: its params read their sliders, it is cooked once, as
+usual, and a frame change does not cook it. It reads the keys through the param's key source,
+so a param wired to a keyed one counts as keyed too:
 
 ``` py
 def execute(node):
@@ -393,10 +392,11 @@ def execute(node):
 `chunk.key_value(keys, frame)` gives the same for keys you already hold. Write the frames
 with `sim_bake.write_samples`, which authors them all in one change.
 
-A chunk that bakes a range of frames reads the frames of the chunks above it, and those may
-be keyed and not cooked at those frames yet. Say which frames it bakes with a
-`baked_frames(node)` hook in the module, returning `(first, last)`, or None for none: before
-it cooks, each keyed chunk above it cooks those frames it has no sample of.
+A chunk that bakes a range of frames reads the frames of the chunks above it, which hold only
+the current frame. Say which frames it bakes with a `baked_frames(node)` hook in the module,
+returning `(first, last)`, or None for none: while it cooks, each animated chunk above it
+(keyed, or below a keyed one) holds those frames as time samples, with its sliders' values as
+the defaults, and afterwards it is back on the current frame.
 
 ``` py
 def baked_frames(node):
@@ -407,8 +407,10 @@ def baked_frames(node):
 The RBD Solver and the Particle Solver do this, so a robot posed with keyed joints in Pose
 Articulation is followed through the solve.
 
-The per-frame bake doesn't sample what a cook writes outside the chunk's own layer, prims that
-exist only at some frames, or params a cook sets on itself (Camera's Aim At turning Rotate).
+Sampling a range doesn't sample what a cook writes outside the chunk's own layer, a chunk with
+a file layer of its own (`interactive=True`), relationships or metadata. Prims can't come and
+go with the frame: an attribute that exists at only some frames takes the value of the layers
+below it at the others.
 
 ### Long bakes: `sim_bake`
 

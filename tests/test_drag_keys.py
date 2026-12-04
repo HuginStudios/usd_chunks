@@ -43,7 +43,8 @@ def test_dragging_a_keyed_param_keys_it_at_the_current_frame(keyed, monkeypatch)
 
     assert chunk.get_keys(move.get_param("tz")) == [(1.0, 0.0), (6.0, 8.0), (11.0, 10.0)]
     assert _at(scene, 6)[2] == pytest.approx(8.0), "the prim moves where the playhead is"
-    assert move.get_param("tz").value == pytest.approx(0.0), "the slider stays as it was"
+    assert move.get_param("tz").raw_value == pytest.approx(0.0), "the slider stays as it was"
+    assert move.get_param("tz").value == pytest.approx(8.0), "at the frame, the new key's value"
 
 
 def test_an_unkeyed_param_is_set_as_before(keyed, monkeypatch) -> None:

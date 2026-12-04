@@ -1,6 +1,6 @@
-"""Keys on any param, as Houdini evaluates animated parameters (key_bake): a chunk whose module
-does not read keys cooks at the host's current frame, again as the frame changes, and an
-export writes it at every frame of the stage's frame range.
+"""Keys on any param, as Houdini evaluates animated parameters (key_bake): a keyed param reads
+the keys' value at the host's current frame, a frame change cooks its chunk as a new value
+does, and an export writes it at every frame of the stage's frame range.
 
 A camera's focal length keyed from 24 to 85 mm zooms, though the Camera chunk knows nothing
 of keys.
@@ -66,14 +66,14 @@ def test_live_it_cooks_at_the_current_frame(camera, monkeypatch) -> None:
     _zoom(cam)
     stage = scene.get_stage()
     _at_frame(scene, monkeypatch, 6.0)
-    assert _focal(stage, 6) == pytest.approx(54.5, rel=1e-4), "linear between the keys"
-    assert _samples(stage) == [], "one frame cooked: one value, no samples"
+    assert _focal(stage) == pytest.approx(54.5, rel=1e-4), "linear between the keys"
 
     _at_frame(scene, monkeypatch, 30.0)
-    assert _samples(stage) == [6.0, 30.0], "each frame cooked is kept as a sample"
-    assert _focal(stage, 6) == pytest.approx(54.5, rel=1e-4)
-    assert _focal(stage, 30) == pytest.approx(85.0, rel=1e-4), "held after the last key"
-    assert cam.get_param("focalLength").value == pytest.approx(50.0), "the slider keeps its value"
+    assert _focal(stage) == pytest.approx(85.0, rel=1e-4), "held after the last key"
+    assert _samples(stage) == [], "the stage holds the current frame: no samples"
+    focal = cam.get_param("focalLength")
+    assert focal.value == pytest.approx(85.0), "the param reads the frame's value"
+    assert focal.raw_value == pytest.approx(50.0), "the slider keeps its value"
 
 
 def _count_cooks(cam, monkeypatch) -> list:
@@ -90,43 +90,35 @@ def _count_cooks(cam, monkeypatch) -> list:
     return ran
 
 
-def test_a_frame_played_again_cooks_nothing(camera, monkeypatch) -> None:
-    """Its sample is already in the layer."""
+def test_each_frame_played_cooks(camera, monkeypatch) -> None:
+    """A frame change is a new value: the chunk cooks, as for a slider moved by hand."""
     scene, cam = camera
     _zoom(cam)
     ran = _count_cooks(cam, monkeypatch)
     for frame in (6.0, 7.0, 6.0, 7.0):
         _at_frame(scene, monkeypatch, frame)
-    assert len(ran) == 3, "frames 6 and 7 once each, and the sliders once for the defaults"
-    assert _focal(scene.get_stage(), 7) == pytest.approx(24.0 + 61.0 * 0.6, rel=1e-4)
+    assert ran == pytest.approx([54.5, 24.0 + 61.0 * 0.6] * 2, rel=1e-4)
+    assert _focal(scene.get_stage()) == pytest.approx(24.0 + 61.0 * 0.6, rel=1e-4)
 
 
-def test_a_frame_with_the_values_of_one_cooked_runs_nothing(camera, monkeypatch) -> None:
-    """After the last key the values hold: those frames take the last key's result."""
+def test_a_frame_with_the_same_values_cooks_nothing(camera, monkeypatch) -> None:
+    """After the last key the values hold: moving on changes no value, so nothing cooks."""
     scene, cam = camera
     _zoom(cam)
     ran = _count_cooks(cam, monkeypatch)
-    _at_frame(scene, monkeypatch, 1.0)
-    _at_frame(scene, monkeypatch, 11.0)
-    for frame in (12.0, 20.0):
+    for frame in (11.0, 12.0, 20.0):
         _at_frame(scene, monkeypatch, frame)
-    assert len(ran) == 3, "frames 1 and 11, and the sliders once"
-    assert _samples(scene.get_stage()) == [1.0, 11.0, 12.0, 20.0]
-    assert _focal(scene.get_stage(), 20) == pytest.approx(85.0, rel=1e-4)
+    assert ran == pytest.approx([85.0])
+    assert _focal(scene.get_stage()) == pytest.approx(85.0, rel=1e-4)
 
 
-def test_a_change_drops_the_samples(camera, monkeypatch) -> None:
+def test_a_new_key_cooks_the_current_frame(camera, monkeypatch) -> None:
     scene, cam = camera
     _zoom(cam)
-    ran = _count_cooks(cam, monkeypatch)
     _at_frame(scene, monkeypatch, 6.0)
-    _at_frame(scene, monkeypatch, 7.0)
-    chunk.set_key(cam.get_param("focalLength"), 11, 100.0)  # cooks frame 7 with the new key
-    assert _samples(scene.get_stage()) == []
-    ran.clear()
-    _at_frame(scene, monkeypatch, 6.0)
-    assert len(ran) == 2, "frame 6, sampled before the change, cooks again (and the sliders)"
-    assert _focal(scene.get_stage(), 6) == pytest.approx(24.0 + 76.0 / 2, rel=1e-4)
+    chunk.set_key(cam.get_param("focalLength"), 11, 100.0)
+    assert cam.get_param("focalLength").value == pytest.approx(24.0 + 76.0 / 2)
+    assert _focal(scene.get_stage()) == pytest.approx(24.0 + 76.0 / 2, rel=1e-4)
 
 
 def test_export_writes_every_frame_of_the_stage_range(camera, tmp_path, monkeypatch) -> None:
@@ -134,10 +126,8 @@ def test_export_writes_every_frame_of_the_stage_range(camera, tmp_path, monkeypa
     _zoom(cam)
     _frame_range(scene, 1, 12)
     _at_frame(scene, monkeypatch, 6.0)
-    ran = _count_cooks(cam, monkeypatch)
     out = tmp_path / "zoom.usda"
     scene.export(str(out))
-    assert len(ran) == 11, "1-11 but 6, cooked already, and the sliders; 12 holds 11's values"
 
     exported = Usd.Stage.Open(str(out))
     attr = exported.GetPrimAtPath(CAM).GetAttribute("focalLength")
@@ -146,6 +136,8 @@ def test_export_writes_every_frame_of_the_stage_range(camera, tmp_path, monkeypa
     assert _focal(exported, 6) == pytest.approx(54.5, rel=1e-4)
     assert _focal(exported, 12) == pytest.approx(85.0, rel=1e-4)
     assert exported.GetPrimAtPath(CAM).GetAttribute("fStop").GetNumTimeSamples() == 0
+    assert _samples(scene.get_stage()) == [], "afterwards the stage holds the current frame again"
+    assert _focal(scene.get_stage()) == pytest.approx(54.5, rel=1e-4)
 
 
 def test_a_turn_is_exported_at_every_frame(camera, tmp_path) -> None:
@@ -186,13 +178,14 @@ def test_clearing_the_keys_cooks_the_slider_again(camera, monkeypatch) -> None:
     assert _focal(scene.get_stage(), 6) == pytest.approx(50.0, rel=1e-4)
 
 
-def test_keys_do_not_leak_into_other_reads(camera, monkeypatch) -> None:
+def test_the_slider_and_the_keys_stay_apart(camera, monkeypatch) -> None:
     scene, cam = camera
     param = cam.get_param("focalLength")
     chunk.set_key(param, 1, 24.0)
     chunk.set_key(param, 3, 35.0)
     _at_frame(scene, monkeypatch, 2.0)
-    assert param.value == pytest.approx(50.0)
+    assert param.value == pytest.approx(29.5)
+    assert param.raw_value == pytest.approx(50.0)
     assert chunk.get_keys(param) == [(1.0, 24.0), (3.0, 35.0)]
 
 
