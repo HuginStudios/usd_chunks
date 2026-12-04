@@ -13,7 +13,7 @@ Two patterns:
   bends it by a slower noise so ridges meander; **Erosion** damps each octave where the ones
   before it are steep (Quilez's derivative fBm), so slopes come out smooth and streaked;
   **Ridges** folds it into sharp crests. About 0..1, 0.5 the middle. Read on the ground plane
-  (across the up axis) for land, or in 3D for rock. Terrain or Rock moves the points by it.
+  (across the up axis) for land, or in 3D for rock. A shaper chunk moves the points by it.
 
 Both are read at each point's world position, so two meshes side by side get one continuous
 field, and moving a mesh slides it through the noise. **Size** is the width of the biggest
@@ -218,7 +218,6 @@ def fractal_once(coords: np.ndarray, seed: int, octaves: int = 6, roughness: flo
     dims = len(c)
     if warp > 0.0:
         shifts = ((0.0, 0.0, 0.0), (17.3, -9.1, 5.7), (-4.2, 11.9, -13.6))
-        # In the plane the two warps read the same points as Terrain Noise's did, to the last bit.
         bent = [sampler(seed + 101 * (k + 1))(c * 0.5 + np.array(shifts[k][:dims])[:, None]) for k in range(dims)]
         c = c + warp * np.stack(bent)
     sample = sampler(seed)
@@ -347,11 +346,10 @@ def execute(node) -> None:
         _report(node, f"{where} · {100.0 * lit / max(total, 1):.0f}% covered")
 
 
-#: Tested looks for the Fractal pattern, sized in scene units. Island Cliffs suits a grid about
-#: 260 units across, under Terrain's Cliff Island, Crater Lagoon and Sunken Crater presets.
-#: Rolling Hills and Mountain Range are open land. Each writes primvars:shape, the Field
-#: Terrain and Rock read by default.
-_FRACTAL = dict(pattern=FRACTAL, space=GROUND, primvar="shape")
+#: Tested looks for the Fractal pattern, sized in scene units. Island Cliffs suits an island
+#: about 260 units across; Rolling Hills and Mountain Range are open land. The Primvar is left
+#: as it is: a preset renaming it would cut off whatever reads the old name.
+_FRACTAL = dict(pattern=FRACTAL, space=GROUND)
 PRESETS = {
     "Custom": None,
     "Island Cliffs": dict(_FRACTAL, seed=7, size=45.0, octaves=8, roughness=0.47, warp=0.35, erosion=0.08,
@@ -393,6 +391,19 @@ def _on_pattern_changed(owner, notice, sender):
                 param.set_state(chunk.ChunkFlags.State.HIDDEN)
 
 
+def restore_params(node, prim) -> None:
+    """On open, before the saved values are read back: the preset saved counts as applied.
+
+    _apply_preset tells a pick from a repeat by what it last applied, which a reopened chunk
+    has not seen; a host panel sending the menu's notice again would fill the preset in over
+    the edits made after it.
+    """
+    menu = node.get_param("preset")
+    attr = prim.GetAttribute("inputs:preset")
+    if menu is not None and attr and attr.HasAuthoredValue():
+        menu.applied = attr.Get()
+
+
 def main() -> chunk.Chunk:
     chunk_api = chunk.Chunk("Noise Field")
     labeled = chunk.ChunkFlags.ParamFlags.LABELED
@@ -404,7 +415,7 @@ def main() -> chunk.Chunk:
     chunk_api.add_param(chunk.LineEdit(
         "primvar", "Primvar", default_value="density", flags=labeled,
         tooltip="Name of the float primvar written. Wire it into a Scatter Points' Density Field, or "
-        "Terrain's or Rock's Field.",
+        "the Field of a chunk that moves points by it.",
     ))
     chunk_api.add_param(chunk.LineEdit(
         "subsets", "Only GeomSubsets", flags=labeled,
@@ -478,10 +489,10 @@ def config() -> chunk.DefaultConfig:
         with 0.5 the middle: Size is the width of the biggest feature, Detail the octaves,
         Roughness how strong the small ones are, Warp meanders it, Erosion streaks the slopes
         and Ridges folds it into crests. Space Ground reads it across the up axis (land), 3D
-        at the whole position (rock). Feed it to Terrain or Rock to move the points by it.
-        Preset fills in a tested look (it stays editable): Island Cliffs, the noise under
-        Terrain's island presets, and Rolling Hills and Mountain Range for open land. Fractal
-        needs pyfastnoiselite, asked for the first time it cooks.
+        at the whole position (rock), for a chunk that moves the points by a field. Preset
+        fills in a tested look (it stays editable, and keeps Primvar): Island Cliffs for an
+        island, Rolling Hills and Mountain Range for open land. Fractal needs pyfastnoiselite,
+        asked for the first time it cooks.
         """,
         requirements=["numpy>=2,<3"],
         optional_requirements=["pyfastnoiselite>=0.0.7"],

@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import types
 
 import numpy as np
 import pytest
 from pxr import Gf, Sdf, UsdGeom, UsdShade
 
-from usd_chunks import Scene, chunk
+from usd_chunks import Scene, chunk, chunk_registry
 
 noise = importlib.import_module("chunks.modelling.noise_field")
 
@@ -155,7 +156,7 @@ def test_a_preset_fills_its_values_and_they_stay_editable(name):
         for param, value in noise.PRESETS[name].items():
             expected = value if isinstance(value, str) else pytest.approx(value)
             assert made.get_param(param).value == expected, param
-        assert _values(stage, name="shape").std() > 0.0, "the Field Terrain and Rock read by default"
+        assert _values(stage, name="density").std() > 0.0, "a preset keeps the Primvar it was given"
         made.get_param("seed").value = 99
         assert made.get_param("seed").value == 99 and made.get_param("preset").value == name
 
@@ -213,3 +214,25 @@ def test_patches_paints_without_pyfastnoiselite(monkeypatch):
         assert _values(stage).max() > 0.0, "Patches still paints"
         scene.set(made, pattern="Fractal")
         assert "needs pyfastnoiselite" in made.get_param("readout").value
+
+
+@needs_noise
+def test_a_reopened_preset_keeps_the_edits_made_after_it(tmp_path):
+    """A host panel can send the preset's notice again on open; the saved preset counts as
+    applied, so it doesn't fill in over Seed."""
+    path = str(tmp_path / "net.usda")
+    with Scene() as scene:
+        _grid(scene.get_stage())
+        made = scene.create.noise_field(prim_path="/ground", preset="Island Cliffs")
+        scene.set(made, seed=99)
+        scene.save(path)
+
+    again = Scene.open(path)
+    try:
+        made = again.get_chunks()[0]
+        menu = made.get_param("preset")
+        module = chunk_registry.ChunkRegistry().get_chunk_module("noise_field").module
+        module._apply_preset(menu, types.SimpleNamespace(data=menu), None)
+        assert made.get_param("seed").value == 99
+    finally:
+        again.close()
