@@ -192,10 +192,25 @@ class UsdviewScene(chunk_scene.SceneSender):
         app_ctrl = getattr(self.usdviewAPI, "_UsdviewApi__appController", None)
         frame_slider = getattr(getattr(app_ctrl, "_ui", None), "frameSlider", None)
         if frame_slider is not None:
-            # Keyed params take the keys' value at the new frame, as a slider moved by hand:
-            # their chunks and the chunks below cook (key_bake). Then the fields are re-marked.
-            frame_slider.valueChanged.connect(lambda _index: key_bake.frame_changed(self))
-            frame_slider.valueChanged.connect(lambda _index: chunk_qt_widgets.refresh_key_marks())
+            self._follow_frame_slider(frame_slider)
+
+    def _follow_frame_slider(self, frame_slider) -> None:
+        """Have _on_frame_slider run on each frame change, after usdview's own slot.
+
+        usdview's slot sets dataModel.currentFrame, which get_current_frame reads. This runs
+        while usdview is still building its window, before it connects that slot, and Qt
+        calls slots in the order they were connected: connected here, ours read the frame
+        the slider was leaving, and a key at frame 200 showed at 199 scrubbing back. So it
+        connects once usdview is up.
+        """
+        _after_startup(lambda: frame_slider.valueChanged.connect(self._on_frame_slider))
+
+    def _on_frame_slider(self, _index: int) -> None:
+        """The timeline moved. Keyed params take the keys' value at the new frame, as a slider
+        moved by hand: their chunks and the chunks below cook (key_bake). Then the fields
+        are re-marked."""
+        key_bake.frame_changed(self)
+        chunk_qt_widgets.refresh_key_marks()
 
     def get_current_frame(self) -> float:
         # usdview keeps a Usd.TimeCode, which float() refuses: the keyed-row marks and a
