@@ -57,6 +57,8 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- Scatter Points, Sampling Tiles: a Count well below what the ground holds cooks about twice as
+  fast (4,000 stones over a 260 m island: 22 s to 10 s), with the same layout as before.
 - A handle drag whose cooks take 50-250 ms keeps cooking while the mouse moves, as often as
   leaves the viewport half its time, instead of freezing until the handle rests or is let
   go. Slower cooks still wait for the rest or the release. Whether a drag is slow is judged

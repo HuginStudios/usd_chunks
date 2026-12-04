@@ -244,3 +244,64 @@ def test_sampling_is_saved_with_the_network(tmp_path):
         name = s.name
     saved = Sdf.Layer.FindOrOpen(path).ExportToString()
     assert name in saved and '"Tiles"' in saved
+
+
+def _hills(n=24, side=SIDE, height=18.0):
+    """A bumpy heightfield as a triangle soup: slopes facing every way, so every band and the
+    3D settle take part."""
+    xs = np.linspace(0.0, side, n)
+    gx, gy = np.meshgrid(xs, xs, indexing="ij")
+    gz = height * np.sin(gx / side * 3.0 * np.pi) * np.cos(gy / side * 2.0 * np.pi)
+    p = np.stack([gx, gy, gz], axis=-1)
+    a, b, c, d = p[:-1, :-1].reshape(-1, 3), p[1:, :-1].reshape(-1, 3), p[1:, 1:].reshape(-1, 3), p[:-1, 1:].reshape(-1, 3)
+    v0, v1, v2 = np.concatenate([a, a]), np.concatenate([b, c]), np.concatenate([c, d])
+    n_ = np.cross(v1 - v0, v2 - v0)
+    return sp._TriangleSoup(v0, v1, v2, n_ / np.linalg.norm(n_, axis=1)[:, None])
+
+
+def test_a_smaller_count_keeps_the_first_of_a_bigger_ones_layout():
+    """The count keeps the earliest-ranked instances, so a scatter can stop dropping points
+    once it has kept Count of them: a smaller count is the start of a bigger one."""
+    full, _, full_sc = _tiles(_hills())
+    for count in (1, 37, len(full) // 3, len(full) - 1):
+        pos, _, sc = _tiles(_hills(), count=count)
+        assert np.array_equal(pos, full[:count]) and np.array_equal(sc, full_sc[:count])
+
+
+@pytest.mark.parametrize("count", [25, 10_000_000])
+def test_dropping_in_short_runs_keeps_the_same_layout(monkeypatch, count):
+    """However many runs of ranks the points are dropped in, the layout is the same."""
+    once = _tiles(_hills(), count=count)
+    monkeypatch.setattr(sp, "_TILE_BLOCK", 97)  # runs of a few hundred points, many runs
+    runs = _tiles(_hills(), count=count)
+    assert all(np.array_equal(x, y) for x, y in zip(once, runs))
+
+
+@pytest.mark.parametrize("band", [0, 9, 14, 30, 53])
+def test_the_copies_left_unlaid_have_no_point_near_the_band(band):
+    """_copies_reaching leaves out only copies of the tile with no point in the band's cells,
+    and keeps the box's order: checked against laying every copy in the box."""
+    gen = np.random.default_rng(band)
+    side, cell, origin, wide = 7.0, 0.9, np.array([-3.0, 2.0]), 80
+    s, q = divmod(band, sp._TILE_ASPECTS)
+    k = 1.0 - s * sp._TILE_BAND_STEP
+    fall = np.array([np.cos(2 * np.pi * q / sp._TILE_ASPECTS), np.sin(2 * np.pi * q / sp._TILE_ASPECTS)])
+    squash = np.eye(2) - (1.0 - k) * np.outer(fall, fall)
+    unsquash = np.eye(2) - (1.0 - 1.0 / k) * np.outer(fall, fall)
+    cells = np.unique(gen.integers(0, 60, 300) * wide + gen.integers(0, 60, 300))
+    tile = gen.random((400, 2)) * side
+    box = np.array([[origin[0], origin[1]], [origin[0] + 60 * cell, origin[1]],
+                    [origin[0], origin[1] + 60 * cell], [origin[0] + 60 * cell, origin[1] + 60 * cell]]) @ unsquash.T
+    ia = np.arange(int(np.floor(box[:, 0].min() / side)), int(np.floor(box[:, 0].max() / side)) + 1)
+    ib = np.arange(int(np.floor(box[:, 1].min() / side)), int(np.floor(box[:, 1].max() / side)) + 1)
+    every = np.stack(np.meshgrid(ia, ib, indexing="ij"), axis=-1).reshape(-1, 2)
+    reached = []
+    for copy in every:
+        at = np.floor(((copy * side + tile) @ squash.T - origin) / cell).astype(np.int64)
+        ok = (at[:, 1] >= 0) & (at[:, 1] < wide)
+        if np.isin(at[ok, 0] * wide + at[ok, 1], cells).any():
+            reached.append(tuple(copy))
+    kept = [tuple(c) for c in sp._copies_reaching(cells, wide, cell, origin, unsquash, side, ia, ib)]
+    assert set(reached) <= set(kept)
+    order = {tuple(c): i for i, c in enumerate(every)}
+    assert [order[c] for c in kept] == sorted(order[c] for c in kept)
