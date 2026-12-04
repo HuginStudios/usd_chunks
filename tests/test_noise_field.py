@@ -1,0 +1,132 @@
+"""Noise Field paints a 0..1 primvar and nothing else; its Fractal pattern is land and rock noise."""
+from __future__ import annotations
+
+import importlib
+
+import numpy as np
+import pytest
+from pxr import Gf, Sdf, UsdGeom, UsdShade
+
+from usd_chunks import Scene
+
+noise = importlib.import_module("chunks.modelling.noise_field")
+
+
+def _grid(stage, path="/ground", n=24, width=40.0, x0=0.0, up="Z", lift=0.0):
+    """A flat n x n grid *width* across, starting at x0 along X, *lift* up."""
+    UsdGeom.SetStageUpAxis(stage, up)
+    mesh = UsdGeom.Mesh.Define(stage, path)
+    xs = np.linspace(x0, x0 + width, n)
+    pts = [Gf.Vec3f(x, y, lift) if up == "Z" else Gf.Vec3f(x, lift, y) for y in np.linspace(0, width, n) for x in xs]
+    mesh.CreatePointsAttr(pts)
+    quads = [(j * n + i, j * n + i + 1, (j + 1) * n + i + 1, (j + 1) * n + i) for j in range(n - 1) for i in range(n - 1)]
+    mesh.CreateFaceVertexCountsAttr([4] * len(quads))
+    mesh.CreateFaceVertexIndicesAttr([v for q in quads for v in q])
+    return mesh
+
+
+def _values(stage, path="/ground", name="density"):
+    return np.asarray(UsdGeom.PrimvarsAPI(stage.GetPrimAtPath(path)).GetPrimvar(name).Get(), dtype=np.float64)
+
+
+FRACTAL = dict(pattern="Fractal", size=20.0, octaves=6, roughness=0.5, warp=0.4, erosion=0.2, ridges=0.3, seed=5)
+
+
+def test_fractal_paints_the_primvar_and_changes_nothing_else():
+    with Scene() as scene:
+        stage = scene.get_stage()
+        mesh = _grid(stage)
+        material = UsdShade.Material.Define(stage, "/look")
+        UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
+        before = np.asarray(mesh.GetPointsAttr().Get())
+        made = scene.create.noise_field(prim_path="/ground", primvar="shape", **FRACTAL)
+
+        values = _values(stage, name="shape")
+        assert len(values) == len(before) and values.std() > 0.02
+        assert 0.0 < values.min() and values.max() < 1.0, "about 0..1"
+        assert np.array_equal(np.asarray(mesh.GetPointsAttr().Get()), before), "no point moves"
+        assert UsdShade.MaterialBindingAPI(mesh.GetPrim()).ComputeBoundMaterial()[0].GetPath() == "/look"
+        spec = made.get_edit_context().GetPrimAtPath("/ground")
+        assert sorted(spec.properties.keys()) == ["primvars:shape"], "the chunk's layer holds the field only"
+
+
+def test_fractal_is_one_field_across_neighbouring_meshes():
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _grid(stage, "/left", x0=0.0)
+        _grid(stage, "/right", x0=40.0)
+        scene.create.noise_field(prim_path="/left, /right", **FRACTAL)
+
+        left, right = _values(stage, "/left").reshape(24, 24), _values(stage, "/right").reshape(24, 24)
+        assert np.allclose(left[:, -1], right[:, 0]), "the shared edge gets one value"
+
+
+def test_ground_space_ignores_height_and_3d_does_not():
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _grid(stage, "/low")
+        _grid(stage, "/high", lift=7.0)
+        scene.create.noise_field(prim_path="/low, /high", primvar="ground", **FRACTAL)
+        scene.create.noise_field(prim_path="/low, /high", primvar="solid", space="3D", **FRACTAL)
+
+        assert np.array_equal(_values(stage, "/low", "ground"), _values(stage, "/high", "ground"))
+        assert not np.allclose(_values(stage, "/low", "solid"), _values(stage, "/high", "solid"))
+
+
+def test_ground_space_follows_a_y_up_stage():
+    with Scene() as scene:
+        z_up = scene.get_stage()
+        _grid(z_up, "/z")
+        scene.create.noise_field(prim_path="/z", **FRACTAL)
+        expected = _values(z_up, "/z")
+    with Scene() as scene:
+        y_up = scene.get_stage()
+        _grid(y_up, "/y", up="Y")
+        scene.create.noise_field(prim_path="/y", **FRACTAL)
+        assert np.array_equal(_values(y_up, "/y"), expected), "the same ground plane, whichever axis is up"
+
+
+def test_fractal_settings_change_the_field():
+    base = noise.fractal_once(np.array([[0.1, 1.3, 2.7], [0.4, -0.8, 5.1]]), 3, 6, 0.5)
+    for change in (dict(seed=4), dict(octaves=3), dict(roughness=0.8), dict(warp=0.5), dict(erosion=0.4),
+                   dict(ridges=0.6)):
+        kw = dict(seed=3, octaves=6, roughness=0.5) | change
+        other = noise.fractal_once(np.array([[0.1, 1.3, 2.7], [0.4, -0.8, 5.1]]), **kw)
+        assert not np.allclose(base, other), change
+
+
+def test_fractal_is_remembered_and_read_only():
+    coords = np.random.default_rng(2).uniform(-5, 5, (2, 1000))
+    first = noise.fractal(coords, 9, 5, 0.5, 0.3)
+    again = noise.fractal(coords.copy(), 9, 5, 0.5, 0.3)
+    assert again is first and not first.flags.writeable
+    assert np.array_equal(first, noise.fractal_once(coords, 9, 5, 0.5, 0.3))
+
+
+def test_patches_is_still_the_default_pattern():
+    with Scene() as scene:
+        stage = scene.get_stage()
+        mesh = _grid(stage)
+        made = scene.create.noise_field(prim_path="/ground", size=6.0, threshold=0.5, softness=0.3, seed=2)
+
+        assert made.get_param("pattern").value == "Patches"
+        world = np.asarray(mesh.GetPointsAttr().Get(), dtype=np.float64)
+        assert np.allclose(_values(stage), noise.field(world, size=6.0, threshold=0.5, softness=0.3, seed=2),
+                           atol=1e-6)
+
+
+@pytest.mark.parametrize("pattern", ["Patches", "Fractal"])
+def test_only_geomsubsets_keeps_the_noise_to_those_faces(pattern):
+    with Scene() as scene:
+        stage = scene.get_stage()
+        mesh = _grid(stage, n=4)
+        subset = UsdGeom.Subset.Define(stage, "/ground/top")
+        subset.CreateElementTypeAttr(UsdGeom.Tokens.face)
+        subset.CreateIndicesAttr([8])          # the last face: points 10, 11, 14, 15
+        scene.create.noise_field(prim_path="/ground", subsets="top", pattern=pattern, size=3.0, threshold=0.0,
+                                 softness=0.0)
+
+        values = _values(stage)
+        assert values[[10, 11, 14, 15]].min() > 0.0
+        assert np.count_nonzero(values) == 4
+        assert mesh.GetPrim().GetAttribute("primvars:density").GetTypeName() == Sdf.ValueTypeNames.FloatArray
