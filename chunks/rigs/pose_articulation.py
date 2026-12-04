@@ -592,57 +592,6 @@ def apply_pose(stage, roots, values, root_path, node, write_targets=True):
     return posed
 
 
-def _keyed(node) -> dict:
-    """Each keyed slider's keys, by joint: {name: [(frame, value), ...]}. Empty when none is.
-    A slider wired to another param has that param's keys (chunk.key_source)."""
-    keyed = {}
-    for param in _lofted(node):
-        keys = chunk.get_keys(chunk.key_source(param))
-        if keys:
-            keyed[param.name] = [(float(f), float(v)) for f, v in keys]
-    return keyed
-
-
-def apply_keyed_pose(stage, roots, values, keyed, node, write_targets=True):
-    """The pose at every frame from the first key to the last, as time samples: the link
-    transforms and the drive targets. The sliders' plain pose (apply_pose) stays the default.
-
-    A whole range in one cook: nothing here is read per
-    frame. The RBD Solver downstream follows the targets frame by frame -- a gripper keyed to
-    close at frame 40 closes there, under its motor.
-    """
-    first = int(math.floor(min(keys[0][0] for keys in keyed.values())))
-    last = int(math.ceil(max(keys[-1][0] for keys in keyed.values())))
-    upstream = rest_locals(roots, node)
-    my_op = chunk_utils.xform_op_name(node)
-    transforms, targets = {}, {}
-    posable = [link for link in _posable(roots)]
-    for frame in range(first, last + 1):
-        at = dict(values)
-        at.update({name: chunk.key_value(keys, frame) for name, keys in keyed.items()})
-        local, _, frames = posed_locals(roots, at, upstream)
-        for prim, matrix in local.items():
-            transforms.setdefault(prim, []).append((frame, matrix * upstream[prim].GetInverse()))
-        for link in posable:
-            if link in frames and link.name in keyed:
-                targets.setdefault(link, []).append((frame, at[link.name]))
-    for prim, samples in transforms.items():
-        attr = prim.GetAttribute(my_op)
-        if attr and attr.IsValid():
-            sim_bake.write_samples(attr, samples)
-    if write_targets:
-        for link, samples in targets.items():
-            prim = _joint_prim(link)
-            if prim is None:
-                continue
-            axis = "angular" if link.joint.kind == "revolute" else "linear"
-            attr = UsdPhysics.DriveAPI.Apply(prim, axis).CreateTargetPositionAttr()
-            # The slider's value is the default, as for an unkeyed joint: the links' default
-            # pose, which a solver measures the keyed targets from.
-            sim_bake.write_samples(attr, samples, default=float(values.get(link.name, 0.0)))
-    return last - first + 1
-
-
 def execute(node):
     # Guarded so a cook cannot start a second one. A value change already cooks the chunk,
     # so calling execute() from the callback below as well made one slider move cook twice
@@ -686,12 +635,8 @@ def _execute(node):
     # per variant.
 
     write = bool(targets.value) if targets else True
-    keyed = _keyed(node)
     with Usd.EditContext(stage, chunk_utils.edit_target(stage, layer)):
         posed = apply_pose(stage, roots, values, root_path, node, write_targets=write)
-        if keyed:
-            # Keyed sliders (chunk.set_key): the pose across their range, on top.
-            apply_keyed_pose(stage, roots, values, keyed, node, write_targets=write)
         force = node.get_param("max_force")
         if write and force is not None and force.value > 0.0:
             _write_max_force(roots, float(force.value))

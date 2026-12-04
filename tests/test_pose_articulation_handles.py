@@ -12,7 +12,7 @@ import math
 import pytest
 from pxr import Gf, Sdf, Usd, UsdGeom
 
-from usd_chunks import Scene, chunk
+from usd_chunks import Scene, chunk, key_bake
 from usd_chunks.gizmo import runtime as chunk_gizmo
 
 URDF = """<robot name="arm">
@@ -46,7 +46,7 @@ def _drawn_at(scene, desc, frame) -> Gf.Vec3d:
     return world.Transform(Gf.Vec3d(*desc.offset))
 
 
-def test_the_elbow_handle_follows_a_keyed_shoulder(tmp_path) -> None:
+def test_the_elbow_handle_follows_a_keyed_shoulder(tmp_path, monkeypatch) -> None:
     path = tmp_path / "arm.urdf"
     path.write_text(URDF, encoding="utf-8")
     with Scene.new() as scene:
@@ -60,6 +60,9 @@ def test_the_elbow_handle_follows_a_keyed_shoulder(tmp_path) -> None:
         assert elbow.anchor == (Sdf.Path("/World/robot/fore"),), "on its own link, not the root"
         assert elbow.type == "cube"
 
+        for frame in (1.0, 11.0):  # the timeline plays both frames: each is cooked (key_bake)
+            monkeypatch.setattr(scene, "get_current_frame", lambda f=frame: f, raising=False)
+            key_bake.frame_changed(scene)
         assert _drawn_at(scene, elbow, 1) == pytest.approx(Gf.Vec3d(0.0, 0.0, 0.45), abs=1e-5)
         turned = math.radians(30.0)
         assert _drawn_at(scene, elbow, 11) == pytest.approx(

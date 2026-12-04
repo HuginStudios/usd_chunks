@@ -183,9 +183,19 @@ chunk.clear_key(tx, 48)   # one key
 chunk.clear_keys(tx)      # all of them
 ```
 
-Keying cooks the chunk again, as a new value does. Transform bakes its keyed translate,
-rotate and scale across the keyed range, and Pose Articulation bakes its keyed joints, with
-their drive targets, so a solver downstream follows them.
+Keying cooks the chunk again, as a new value does, and any chunk's keys animate it, as
+Houdini evaluates animated parameters. In a host with a timeline (usdview), a chunk with
+keyed params cooks at the current frame, and what it writes becomes a time sample at that
+frame in its layer, beside the frames cooked before. Moving the timeline cooks only frames
+with no sample yet, and a frame whose keyed values match one already cooked takes its result
+without cooking. A change of a param, a key or a chunk above it drops the samples, and they
+are cooked again as frames are played. `scene.export()` and `scene.commit()` cook the frames
+of the stage's frame range (Stage Settings' Start and End Frame) still missing, so the file
+has a sample at every frame: a camera's keyed focal length zooms in a render, a light's keyed
+intensity fades. A script's Scene has no timeline, so until an export the chunk shows its
+sliders' values. Each frame is a whole cook, so this suits quick chunks: a camera, a light,
+a material, a Transform, a Pose Articulation's joints. A solver below keyed chunks has them
+cook the frames it simulates first, so it follows a keyed pose.
 
 A param wired to another with a plain `@Node.param@` takes that param's keys: key one param,
 and every param wired to it is animated with it.

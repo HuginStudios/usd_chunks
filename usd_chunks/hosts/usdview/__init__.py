@@ -18,7 +18,7 @@ from usd_chunks.frontends.qt import layer_stack as chunk_qt_layer_stack
 from usd_chunks.frontends.qt import undo as chunk_qt_undo
 from usd_chunks.frontends.qt import autosave as chunk_qt_autosave
 from usd_chunks.frontends.qt import widgets as chunk_qt_widgets
-from usd_chunks import chunk_stage
+from usd_chunks import chunk_stage, key_bake
 
 
 logger = logging.getLogger(__name__)
@@ -193,6 +193,8 @@ class UsdviewScene(chunk_scene.SceneSender):
         frame_slider = getattr(getattr(app_ctrl, "_ui", None), "frameSlider", None)
         if frame_slider is not None:
             frame_slider.valueChanged.connect(lambda _index: chunk_qt_widgets.refresh_key_marks())
+            # A chunk with keyed params cooks at the current frame (key_bake): again as it moves.
+            frame_slider.valueChanged.connect(lambda _index: key_bake.frame_changed(self))
 
     def get_current_frame(self) -> float:
         # usdview keeps a Usd.TimeCode, which float() refuses: the keyed-row marks and a

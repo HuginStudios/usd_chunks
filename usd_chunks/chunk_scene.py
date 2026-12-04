@@ -28,7 +28,7 @@ from typing import Any
 from pxr import Gf, Sdf, Usd, UsdGeom
 
 from usd_chunks import chunk_catalog, chunk_cook, chunk_naming, chunk_notice, chunk_registry, chunk_scheduler
-from usd_chunks import chunk_stage, chunk_trace, chunk_utils
+from usd_chunks import chunk_stage, chunk_trace, chunk_utils, key_bake
 from usd_chunks.chunk_flags import ChunkFlags
 from usd_chunks.chunk_naming import CHUNKGROUP_MODULE  # noqa: F401  re-exported
 from usd_chunks.graph import backdrops, engine, layout
@@ -1391,18 +1391,22 @@ class SceneSender(chunk_notice.ChunkNoticePropagator):
         chunk_stage.export_chunks(self, path, relative_paths=relative_paths)
 
     def export(self, path: str) -> None:
-        """Write the result as plain USD, with the Chunk prims stripped out."""
-        chunk_cook.pull_all()
-        chunk_stage.flatten_without_chunks(self.get_stage()).Export(path)
+        """Write the result as plain USD, with the Chunk prims stripped out. A chunk with keyed
+        params is written at every frame of the stage's frame range (key_bake)."""
+        with key_bake.frame_range(self):
+            chunk_cook.pull_all()
+            chunk_stage.flatten_without_chunks(self.get_stage()).Export(path)
 
     def commit(self) -> None:
-        """Run every chunk's commit hook -- the ones that write files, like Export USD."""
-        chunk_cook.pull_all()
-        stage = self.get_stage()
-        chunk_scheduler.commit_all(
-            self.get_chunks(),
-            order=lambda cs: chunk_stage.commit_order_from_stage(cs, stage),
-        )
+        """Run every chunk's commit hook -- the ones that write files, like Export USD. A chunk
+        with keyed params is written at every frame of the stage's frame range (key_bake)."""
+        with key_bake.frame_range(self):
+            chunk_cook.pull_all()
+            stage = self.get_stage()
+            chunk_scheduler.commit_all(
+                self.get_chunks(),
+                order=lambda cs: chunk_stage.commit_order_from_stage(cs, stage),
+            )
 
     def set_view(self, target: ChunkBase, view: int | None = None) -> ChunkBase | None:
         """Show `target` in a View, make that View active, and cook what it reaches.

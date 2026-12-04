@@ -53,6 +53,7 @@ from usd_chunks import (
     chunk_registry,
     chunk_resources,
     chunk_utils,
+    key_bake,
     skip_cook,
 )
 from usd_chunks.chunk_flags import ChunkFlags
@@ -2969,6 +2970,8 @@ class ChunkParamBase(Generic[ValueT], ChunkCommon, ChunkUsdAttributeSupport):
 
     @override
     def __getattribute__(self, name: str) -> Any:
+        if name == "value" and key_bake.AT and id(self) in key_bake.AT:
+            return key_bake.AT[id(self)]  # a keyed param, at the frame being baked
         if name == "value" and "value" in self.__dict__:
             raw = self.__dict__["value"]
             if isinstance(raw, str) and chunk_utils.has_expression(raw):
@@ -4299,6 +4302,8 @@ class ChunkVectorBase(ChunkContainerBase, ChunkUsdAttributeSupport):
     @property
     def value(self):
         """The components' values as a tuple, or the resolved expression if one is set."""
+        if key_bake.AT and id(self) in key_bake.AT:
+            return key_bake.AT[id(self)]  # keyed, at the frame being baked
         if self._expr_value is not None and chunk_utils.has_expression(self._expr_value):
             return self._resolve_expression_tuple(self._expr_value)
         return tuple(x.value for x in self.get_my_params() if isinstance(x, ChunkParamBase))
@@ -4525,6 +4530,10 @@ class ChunkConfig(AttributesBase):
     # when it was saved (open_cache). For a module whose result depends on something no key
     # can see: the clock, an unseeded random, a web request.
     cook_on_open: bool = attrs.field(default=False)
+    # The module reads its params' keys itself (chunk.value_at) and bakes them in one cook: a
+    # solver, or an IK seeded from its last frame. Otherwise a chunk with keyed params is
+    # cooked at each frame played or exported, and keeps each as time samples (key_bake).
+    reads_keys: bool = attrs.field(default=False)
     # Param values a chunk of this module gets when it is made new -- from a menu or a script
     # (MenuEntry.create) -- and not when a saved one is loaded. For a better default that must
     # not change saved networks: a saved chunk stores only the values that differ from main()'s
