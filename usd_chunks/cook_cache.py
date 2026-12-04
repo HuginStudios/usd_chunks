@@ -299,9 +299,15 @@ class CookEntry:
         written = []
         items = _items(chunk)
         for (index, name, before_value, before_bits), (_, _, value, bits) in zip(self._before, after):
+            item = items[index]
+            if hasattr(item, "value") and _is_output(item):
+                # Every output, changed or not: a recook that writes the readout already
+                # shown (a refresh, inputs met before this session) is what gets stored, and
+                # the session that reads it back may be showing anything.
+                written.append((index, name, True, item.value, bits))
+                continue
             if before_value == value and before_bits == bits:
                 continue
-            item = items[index]
             has_value = hasattr(item, "value")
             if before_value != value and not _is_output(item):
                 logger.debug(

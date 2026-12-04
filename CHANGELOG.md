@@ -73,6 +73,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A chunk read back from the cook cache shows the readout of the cook it was stored from.
+  An entry made by a recook that wrote the readout already shown held none, and the read-back
+  left whatever the readout said before (a Scatter Points saying "no prototype found").
 - A keyed network opens as it was saved: a chunk baking from keys, or wired to a param
   another chunk makes on load, cooks again once its wire resolves, and a param a chunk makes
   in its own cook gets its saved value, wire included, before the network is shown.

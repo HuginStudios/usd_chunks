@@ -272,6 +272,24 @@ def test_refresh_cooks_and_rewrites(monkeypatch):
         assert len(_entries()) == 1
 
 
+def test_a_recook_that_writes_the_same_readout_still_stores_it(monkeypatch):
+    """An entry holds the outputs, not only those the cook changed. A refresh (or any cook
+    of inputs met before in this session) writes the readout it already shows, and the entry
+    stored nothing: the next session's read-back left its readout at what it showed before."""
+    cooks: list = []
+    with Scene() as scene:
+        c = _add(scene, _cached_module(cooks))
+        monkeypatch.setenv(cook_cache.ENV, "refresh")
+        c._cook()  # rewrites the entry; the readout already says "size 1.0"
+        monkeypatch.delenv(cook_cache.ENV)
+
+        c.get_param("readout").value = "stale"
+        c._cook()
+
+        assert len(cooks) == 2
+        assert c.get_param("readout").value == "size 1.0"
+
+
 def test_a_hook_input_that_changes_cooks_again():
     cooks: list = []
     token = ["a"]
