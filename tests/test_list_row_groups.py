@@ -6,7 +6,9 @@ same attribute and a reopened network read one value for all rows (or none).
 """
 from __future__ import annotations
 
-from usd_chunks import chunk
+import pytest
+
+from usd_chunks import chunk, chunk_undo
 from usd_chunks.chunk_script import Scene
 
 from chunk_stubs import register_stub_module
@@ -49,3 +51,34 @@ def test_each_row_keeps_its_own_value_in_a_group(tmp_path) -> None:
         assert c.get_param("rows").size == 3
         assert [_row(c, "plain", i).value for i in range(3)] == [10.0, 20.0, 30.0]
         assert [_inner(c, i).value for i in range(3)] == [1.0, 2.0, 3.0]
+
+
+@pytest.mark.parametrize("field", ["plain", "rules.inner"])
+def test_undo_puts_a_row_value_back(field) -> None:
+    """Undo writes the chunk prim's array back; the row has to follow, as a plain param does.
+    Reported in usdview: Edit > Undo left a Scatter Points prototype row's Scale as edited."""
+    with Scene() as scene:
+        module = register_stub_module(main=_main)
+        (c,) = module.load()
+        scene.add_chunk(c)
+        rows = c.get_param("rows")
+        rows.size = 2
+
+        def row(i):
+            return _inner(c, i) if field == "rules.inner" else _row(c, "plain", i)
+
+        row(0).value, row(1).value = 1.0, 2.0
+        history = chunk_undo.History(scene.get_stage())
+        history.listen()
+        try:
+            start = history.key()
+            row(1).value = 9.0
+            edited = history.key()
+            assert edited != start
+
+            assert history.move_to(start)
+            assert [row(0).value, row(1).value] == [1.0, 2.0]
+            assert history.move_to(edited)
+            assert [row(0).value, row(1).value] == [1.0, 9.0]
+        finally:
+            history.close()

@@ -4723,6 +4723,47 @@ def _adopt_inputs(chunk: core.ChunkBase, names: Iterable[str] | None = None) -> 
             value = getattr(param, "default_value", None)
         if value is not None and not _values_agree(value, param.value):
             param.value = value
+    _adopt_row_inputs(chunk, prim, wanted)
+
+
+def _adopt_row_inputs(chunk: core.ChunkBase, prim: Usd.Prim, wanted: set[str] | None) -> None:
+    """The list-group half of _adopt_inputs: each row follows its field's array.
+
+    A list keeps a field as one array, a value per row (inputs:prototypes:proto_scale), so
+    an undo or a layer edit that puts the array back has to reach every row: Edit > Undo
+    in usdview left a Scatter Points row's Scale as edited. A row past the array's end, or
+    holding an expression, is left alone; with no array at all, the rows go back to the
+    default. The number of rows is not changed here, and a field whose array is still to be
+    written (a row set inside a change block) is left alone.
+
+    Args:
+        chunk: The chunk.
+        prim: Its chunk prim.
+        wanted: The input names to read, or None for all of them.
+    """
+    for lg_path, list_group in _iter_list_group_arrays(chunk):
+        if not list_group.size or not list_group.proxy_params:
+            continue
+        for field, _ in _row_fields(list_group.proxy_params[0]):
+            name = f"{lg_path}.{field}".replace(".", ":")
+            if wanted is not None and name not in wanted:
+                continue
+            if chunk_cook.is_deferred(("list_array", id(list_group), field)):
+                continue  # a row was set and its array is written when the batch ends
+            attr = prim.GetAttribute(f"{_INPUTS_PREFIX}{name}")
+            stored = attr.Get(0) if attr and attr.IsValid() else None
+            values = None if stored is None or isinstance(stored, str) else list(stored)
+            for i in range(list_group.size):
+                row = _row_field(list_group, field, i)
+                raw = getattr(row, "raw_value", None)
+                if row is None or (isinstance(raw, str) and chunk_utils.has_expression(raw)):
+                    continue
+                if values is None:
+                    value = getattr(row, "default_value", None)
+                else:
+                    value = values[i] if i < len(values) else None
+                if value is not None and not _values_agree(value, row.value):
+                    row.value = value
 
 
 def _storage_attr(param: core.ChunkParamBase) -> Usd.Attribute | None:

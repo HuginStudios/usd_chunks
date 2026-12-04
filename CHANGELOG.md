@@ -73,6 +73,8 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- Undo and redo move a list's rows back too: Edit > Undo after changing a Scatter Points
+  prototype row (its Scale, say) put the saved array back but left the row's value as edited.
 - A group inside a `ListGroup` row keeps each row's values: they are saved (as
   `inputs:<list>:<group>:<param>`, one value per row) and come back on reopen. Before, the
   params in such a group were never written, so they reset to their defaults.
