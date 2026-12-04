@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 from pxr import Gf, Sdf, UsdGeom, UsdShade
 
-from usd_chunks import Scene
+from usd_chunks import Scene, chunk
 
 noise = importlib.import_module("chunks.modelling.noise_field")
 
@@ -127,8 +127,10 @@ def test_only_geomsubsets_keeps_the_noise_to_those_faces(pattern):
                                  softness=0.0)
 
         values = _values(stage)
+        outside = np.delete(values, [10, 11, 14, 15])
         assert values[[10, 11, 14, 15]].min() > 0.0
-        assert np.count_nonzero(values) == 4
+        # Outside: bare for Patches, the middle for Fractal, which a shaper leaves where it is.
+        assert np.all(outside == (0.5 if pattern == "Fractal" else 0.0))
         assert mesh.GetPrim().GetAttribute("primvars:density").GetTypeName() == Sdf.ValueTypeNames.FloatArray
 
 
@@ -140,8 +142,9 @@ def test_a_preset_fills_its_values_and_they_stay_editable(name):
         made = scene.create.noise_field(prim_path="/ground")
         made.get_param("preset").value = name
         for param, value in noise.PRESETS[name].items():
-            assert made.get_param(param).value == pytest.approx(value), param
-        assert _values(stage).std() > 0.0
+            expected = value if isinstance(value, str) else pytest.approx(value)
+            assert made.get_param(param).value == expected, param
+        assert _values(stage, name="shape").std() > 0.0, "the Field Terrain and Rock read by default"
         made.get_param("seed").value = 99
         assert made.get_param("seed").value == 99 and made.get_param("preset").value == name
 
@@ -152,3 +155,47 @@ def test_custom_changes_nothing():
         made = scene.create.noise_field(prim_path="/ground", size=3.5)
         made.get_param("preset").value = "Custom"
         assert made.get_param("size").value == pytest.approx(3.5) and made.get_param("pattern").value == "Patches"
+
+
+def test_picking_custom_and_then_the_same_preset_fills_it_again():
+    with Scene() as scene:
+        _grid(scene.get_stage())
+        made = scene.create.noise_field(prim_path="/ground", preset="Island Cliffs")
+        scene.set(made, seed=99)
+        scene.set(made, preset="Custom")
+        scene.set(made, preset="Island Cliffs")
+        assert made.get_param("seed").value == 7
+
+
+def test_only_the_picked_pattern_settings_show():
+    hidden = chunk.ChunkFlags.State.HIDDEN
+    with Scene() as scene:
+        _grid(scene.get_stage())
+        made = scene.create.noise_field(prim_path="/ground")
+        assert made.get_param("fractal_grp").has_state(hidden)
+        assert not made.get_param("threshold").has_state(hidden)
+        scene.set(made, pattern="Fractal")
+        assert not made.get_param("fractal_grp").has_state(hidden)
+        assert made.get_param("threshold").has_state(hidden)
+
+
+def test_a_seed_past_a_c_int_wraps_instead_of_raising():
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _grid(stage)
+        scene.create.noise_field(prim_path="/ground", **dict(FRACTAL, seed=2**31 + 5))
+        assert np.isfinite(_values(stage)).all()
+
+
+def test_patches_paints_without_pyfastnoiselite(monkeypatch):
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _grid(stage)
+        made = scene.create.noise_field(prim_path="/ground", size=3.0)
+        module = made.get_chunk_module().module
+        monkeypatch.setattr(module, "_fnl", None)
+        monkeypatch.setattr(module.chunk, "require_packages", lambda node, packages: False)
+        scene.set(made, seed=4)
+        assert _values(stage).max() > 0.0, "Patches still paints"
+        scene.set(made, pattern="Fractal")
+        assert "needs pyfastnoiselite" in made.get_param("readout").value

@@ -1,7 +1,7 @@
 """Noise Field chunk -- a 0..1 noise primvar painted onto meshes, procedurally.
 
 It writes a per-vertex float primvar that anything reading a field can use, and changes
-nothing else: no point moves and no material changes. The primvar name is this chunk's own
+nothing else: no point moves, and the material is only set aside while Show Field previews it. The primvar name is this chunk's own
 param, so the wire from here to whatever reads it is visible and nothing is implied.
 
 Two patterns:
@@ -18,25 +18,36 @@ Two patterns:
 Both are read at each point's world position, so two meshes side by side get one continuous
 field, and moving a mesh slides it through the noise. **Size** is the width of the biggest
 feature, in scene units. **Only GeomSubsets** keeps the noise to those subsets' faces; every
-other vertex gets 0.
+other vertex gets 0 with Patches (bare) and 0.5 with Fractal (the middle: a shaper leaves it).
 
 Fractal results are remembered between cooks under a hash of the points and the settings, so
 a drag of another chunk's param downstream reads them back instead of working them out again.
 
-Requires: pxr (OpenUSD), usd_chunks, numpy, pyfastnoiselite.
+Requires: pxr (OpenUSD), usd_chunks, numpy; pyfastnoiselite for Fractal only, asked for when
+a Fractal cook first needs it (optional_requirements).
 """
 
 from __future__ import annotations
 
 import hashlib
+import importlib
+import logging
 import threading
 from collections import OrderedDict
 
 import numpy as np
 from pxr import Sdf, Usd, UsdGeom, Vt
-from pyfastnoiselite.pyfastnoiselite import FastNoiseLite, NoiseType
 
 from usd_chunks import chunk, chunk_stage, chunk_utils
+
+try:  # Fractal only: Patches, and every network saved before Fractal, need nothing more
+    from pyfastnoiselite import pyfastnoiselite as _fnl
+except ImportError:
+    _fnl = None
+
+logger = logging.getLogger(__name__)
+#: What Fractal takes: config()'s optional_requirements, spelled out there too.
+_FRACTAL_PACKAGES = ("pyfastnoiselite>=0.0.7",)
 
 PATCHES = "Patches"
 FRACTAL = "Fractal"
@@ -155,10 +166,26 @@ def _keep(key, value: np.ndarray) -> np.ndarray:
     return value
 
 
+def _ensure_fastnoise(node) -> bool:
+    """Import pyfastnoiselite for a Fractal cook, asking to install it first if missing."""
+    global _fnl
+    if _fnl is not None:
+        return True
+    if not chunk.require_packages(node, _FRACTAL_PACKAGES):
+        return False
+    try:
+        _fnl = importlib.import_module("pyfastnoiselite.pyfastnoiselite")
+    except ImportError:
+        logger.warning("pyfastnoiselite is installed but does not import; Fractal paints nothing")
+        return False
+    return True
+
+
 def sampler(seed: int):
     """OpenSimplex2 noise, -1..1, at (D, N) coordinates in noise units (D is 2 or 3)."""
-    gen = FastNoiseLite(int(seed))
-    gen.noise_type = NoiseType.NoiseType_OpenSimplex2
+    # FastNoiseLite takes a C int: a seed past it wraps round instead of overflowing.
+    gen = _fnl.FastNoiseLite((int(seed) + 2**31) % 2**32 - 2**31)
+    gen.noise_type = _fnl.NoiseType.NoiseType_OpenSimplex2
     gen.frequency = 1.0
 
     def sample(coords: np.ndarray) -> np.ndarray:
@@ -251,6 +278,9 @@ def execute(node) -> None:
     size = max(1e-9, node.get_param("size", is_f).value)
     seed = node.get_param("seed", is_i).value
     pattern = node.get_param("pattern", is_s).value
+    if pattern == FRACTAL and not _ensure_fastnoise(node):
+        _report(node, "Fractal needs pyfastnoiselite -- install it when asked, or pip install pyfastnoiselite")
+        return
     if pattern == FRACTAL:
         space = node.get_param("space", is_s).value
         up = 1 if UsdGeom.GetStageUpAxis(upstream).upper() == "Y" else 2
@@ -297,7 +327,7 @@ def execute(node) -> None:
                             continue
                         for face in sub.GetIndicesAttr().Get() or []:
                             keep[idx[starts[face]:starts[face] + counts[face]]] = True
-                    values = np.where(keep, values, 0.0)
+                    values = np.where(keep, values, 0.5 if pattern == FRACTAL else 0.0)
                 out = UsdGeom.PrimvarsAPI(stage.OverridePrim(prim.GetPath()))
                 pv = out.CreatePrimvar(name, Sdf.ValueTypeNames.FloatArray, UsdGeom.Tokens.vertex)
                 pv.Set(Vt.FloatArray.FromNumpy(values.astype(np.float32)))
@@ -317,10 +347,11 @@ def execute(node) -> None:
         _report(node, f"{where} · {100.0 * lit / max(total, 1):.0f}% covered")
 
 
-#: Tested looks for the Fractal pattern, sized in scene units. The island cliffs are the noise
-#: of the arch demo's island (a grid about 260 units across); Terrain's Cliff Island, Crater
-#: Lagoon and Sunken Crater presets shape it. Rolling Hills and Mountain Range are open land.
-_FRACTAL = dict(pattern=FRACTAL, space=GROUND)
+#: Tested looks for the Fractal pattern, sized in scene units. Island Cliffs suits a grid about
+#: 260 units across, under Terrain's Cliff Island, Crater Lagoon and Sunken Crater presets.
+#: Rolling Hills and Mountain Range are open land. Each writes primvars:shape, the Field
+#: Terrain and Rock read by default.
+_FRACTAL = dict(pattern=FRACTAL, space=GROUND, primvar="shape")
 PRESETS = {
     "Custom": None,
     "Island Cliffs": dict(_FRACTAL, seed=7, size=45.0, octaves=8, roughness=0.47, warp=0.35, erosion=0.08,
@@ -335,15 +366,31 @@ PRESETS = {
 def _apply_preset(owner, notice, sender):
     """Picking a preset fills the params; each stays editable afterwards."""
     menu = notice.data
-    values = PRESETS.get(menu.value)
     # Only a change of preset sets the params: the menu's notices also arrive when the chunk is
     # made or cooked, after a script's own values were set.
-    if values is None or getattr(menu, "applied", None) == menu.value:
+    if getattr(menu, "applied", None) == menu.value:
         return
-    menu.applied = menu.value
+    menu.applied = menu.value  # Custom too, so picking the same preset again re-applies it
+    values = PRESETS.get(menu.value)
+    if values is None:
+        return
     node = menu.get_chunk()
     for name, value in values.items():
         node.get_param(name).value = value
+
+
+def _on_pattern_changed(owner, notice, sender):
+    """Show only the settings of the pattern picked."""
+    node = owner.get_chunk()
+    if node is None:
+        return
+    fractal_on = owner.value == FRACTAL
+    for name, show in (("threshold", not fractal_on), ("softness", not fractal_on), ("fractal_grp", fractal_on)):
+        if (param := node.get_param(name)) is not None:
+            if show:
+                param.unset_state(chunk.ChunkFlags.State.HIDDEN)
+            else:
+                param.set_state(chunk.ChunkFlags.State.HIDDEN)
 
 
 def main() -> chunk.Chunk:
@@ -361,18 +408,20 @@ def main() -> chunk.Chunk:
     ))
     chunk_api.add_param(chunk.LineEdit(
         "subsets", "Only GeomSubsets", flags=labeled,
-        tooltip="Names of GeomSubsets that get the noise, comma separated; everything else is 0. "
-        "Empty paints the whole mesh.",
+        tooltip="Names of GeomSubsets that get the noise, comma separated; everything else is 0 (Patches) "
+        "or 0.5, the middle (Fractal). Empty paints the whole mesh.",
     ))
     preset = chunk.Menu("preset", "Preset", menu_items=list(PRESETS), default_value="Custom", flags=labeled,
                         tooltip="A tested Fractal look: fills the params below, which stay editable.")
     preset.add_callback(_apply_preset, send_on_create=False)
     chunk_api.add_param(preset)
-    chunk_api.add_param(chunk.Menu(
+    pattern = chunk.Menu(
         "pattern", "Pattern", menu_items=[PATCHES, FRACTAL], default_value=PATCHES, flags=labeled,
         tooltip="Patches: soft blobs cut at Threshold, for scattering. Fractal: layered noise for land "
-        "and rock, about 0..1 with 0.5 the middle.",
-    ))
+        "and rock, about 0..1 with 0.5 the middle (Ridges pulls it lower).",
+    )
+    pattern.add_callback(_on_pattern_changed, send_on_create=True)
+    chunk_api.add_param(pattern)
     chunk_api.add_param(chunk.Spinbox("size", "Size", default_value=0.03,
                                       tooltip="Width of the biggest feature of the noise, in scene units."))
     chunk_api.add_param(chunk.Slider("threshold", "Threshold", min_value=0.0, max_value=1.0, default_value=0.5,
@@ -398,6 +447,7 @@ def main() -> chunk.Chunk:
         chunk.Slider("ridges", "Ridges", default_value=0.0, min_value=0.0, max_value=1.0, flags=labeled,
                      tooltip="Fold the noise into sharp crests: 0 rolling, 1 knife-edge ridges."),
     ])
+    look.set_state(chunk.ChunkFlags.State.HIDDEN)
     chunk_api.add_param(look)
     display = chunk.Group("display_grp", "Display", icon="eye")
     display.add_param(chunk.ColorPicker(
@@ -419,10 +469,10 @@ def config() -> chunk.DefaultConfig:
         category=chunk.StandardCategory.MODELLING,
         icon="waves",
         description="""
-        Paints noise on meshes as a 0..1 field: patches to scatter by, or fractal noise for land and rock.
+        Paints a 0..1 noise field on meshes: patches to scatter by, fractal noise for land, rock.
 
         Writes a float primvar (Primvar) on the meshes at Meshes and changes nothing else: no
-        point moves and no material changes. Read at world positions, so neighbouring meshes
+        point moves, and the material is only set aside while Show Field previews the field. Read at world positions, so neighbouring meshes
         get one continuous field. Pattern Patches gives soft blobs cut at Threshold, a Density
         Field for Scatter Points. Pattern Fractal gives layered OpenSimplex2 noise, about 0..1
         with 0.5 the middle: Size is the width of the biggest feature, Detail the octaves,
@@ -430,7 +480,9 @@ def config() -> chunk.DefaultConfig:
         and Ridges folds it into crests. Space Ground reads it across the up axis (land), 3D
         at the whole position (rock). Feed it to Terrain or Rock to move the points by it.
         Preset fills in a tested look (it stays editable): Island Cliffs, the noise under
-        Terrain's island presets, and Rolling Hills and Mountain Range for open land.
+        Terrain's island presets, and Rolling Hills and Mountain Range for open land. Fractal
+        needs pyfastnoiselite, asked for the first time it cooks.
         """,
-        requirements=["numpy>=2,<3", "pyfastnoiselite>=0.0.7"],
+        requirements=["numpy>=2,<3"],
+        optional_requirements=["pyfastnoiselite>=0.0.7"],
     )
