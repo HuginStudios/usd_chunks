@@ -11,6 +11,11 @@ This file starts with the first release; development before that is in the commi
 
 ### Added
 
+- Terrain chunk: moves ground up by any 0..1 field (Field), so the build reads mesh ->
+  field -> shape. Height and Midpoint set the push; Island raises an island from a flat grid
+  (lean, benches, crater or lagoon, coves for beaches); Follow the Shape keeps the relief off
+  the shore; Cliffs steps the ground into ledges with walls. Presets Cliff Island, Crater
+  Lagoon, Sunken Crater, Rolling Hills and Mountain Range pair with Noise Field's.
 - Keys on params, a first step towards animation in chunks: `chunk.set_key(param, frame,
   value)`, `chunk.get_keys`, `chunk.is_keyed`, `chunk.clear_key(param, frame)` and
   `chunk.clear_keys`, on number and vector params. Keys are time samples on the param's
