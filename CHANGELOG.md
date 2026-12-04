@@ -11,6 +11,10 @@ This file starts with the first release; development before that is in the commi
 
 ### Added
 
+- Scatter Points: rules in each Prototypes row. Fields, a slope band, its own Spacing, and
+  Keep Away From / Stay Near the rows above it. A row with a rule is placed in a pass of its
+  own, so one Scatter Points can lay out every layer of an island. Rows without rules
+  scatter as before.
 - Keys on params, a first step towards animation in chunks: `chunk.set_key(param, frame,
   value)`, `chunk.get_keys`, `chunk.is_keyed`, `chunk.clear_key(param, frame)` and
   `chunk.clear_keys`, on number and vector params. Keys are time samples on the param's

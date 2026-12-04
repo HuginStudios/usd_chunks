@@ -1,0 +1,166 @@
+"""Each Prototypes row of Scatter Points can carry rules of its own: fields, a slope band, its own
+spacing, and rows above it to keep away from or stay near.
+
+An island needed eight Scatter Points chunks, one per layer, each wired to its own slope or
+height field, and no layer could see another. With the rules in the rows, one chunk does it.
+"""
+from __future__ import annotations
+
+import importlib
+
+import numpy as np
+from pxr import Sdf, UsdGeom, Vt
+
+from usd_chunks import Scene
+
+scatter = importlib.import_module("chunks.modelling.scatter_points")
+
+
+def _grid(stage, n=41, width=40.0, field=None, name="inland"):
+    """A flat n x n grid around the origin, Z up; *field* (of world x, y) painted as *name*."""
+    UsdGeom.SetStageUpAxis(stage, "Z")
+    mesh = UsdGeom.Mesh.Define(stage, "/ground")
+    xs, ys = np.meshgrid(np.linspace(-width / 2, width / 2, n), np.linspace(-width / 2, width / 2, n))
+    xs, ys = xs.ravel(), ys.ravel()
+    mesh.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(np.stack([xs, ys, 0 * xs], 1).astype(np.float32)))
+    quads = [(j * n + i, j * n + i + 1, (j + 1) * n + i + 1, (j + 1) * n + i) for j in range(n - 1) for i in range(n - 1)]
+    mesh.CreateFaceVertexCountsAttr([4] * len(quads))
+    mesh.CreateFaceVertexIndicesAttr([v for q in quads for v in q])
+    if field is not None:
+        pv = UsdGeom.PrimvarsAPI(mesh.GetPrim()).CreatePrimvar(name, Sdf.ValueTypeNames.FloatArray,
+                                                               UsdGeom.Tokens.vertex)
+        pv.Set(Vt.FloatArray.FromNumpy(field(xs, ys).astype(np.float32)))
+    return mesh
+
+
+def _step(stage):
+    """Flat ground for x < 0 and a 60 degree slope for x > 0, Z up."""
+    UsdGeom.SetStageUpAxis(stage, "Z")
+    mesh = UsdGeom.Mesh.Define(stage, "/ground")
+    rise = 20.0 * np.tan(np.radians(60.0))
+    mesh.CreatePointsAttr([(-20, -20, 0), (0, -20, 0), (0, 20, 0), (-20, 20, 0), (20, -20, rise), (20, 20, rise)])
+    mesh.CreateFaceVertexCountsAttr([4, 4])
+    mesh.CreateFaceVertexIndicesAttr([0, 1, 2, 3, 1, 4, 5, 2])
+
+
+def _library(stage):
+    for name in ("rock", "grass"):
+        UsdGeom.Cube.Define(stage, f"/lib/{name}").GetSizeAttr().Set(1.0)
+
+
+def _scatter(scene, **rows):
+    """Scatter Points on /ground with rows rock (0) and grass (1), each instance at scale 1."""
+    params = {"prototypes.0.proto_path": "/lib/rock", "prototypes.1.proto_path": "/lib/grass"}
+    params.update({f"prototypes.{k}": v for k, v in rows.items()})
+    return scene.create.scatter_points(surface_prim="/ground", inst_path="/inst", max_count=400,
+                                       auto_spacing=False, spacing=0.0, scale_min=1.0, scale_max=1.0,
+                                       **params)
+
+
+def _placed(stage):
+    """Each row's instance positions: {0: (N, 3), 1: (M, 3)}."""
+    inst = UsdGeom.PointInstancer(stage.GetPrimAtPath("/inst"))
+    pos = np.asarray(inst.GetPositionsAttr().Get(), dtype=np.float64).reshape(-1, 3)
+    idx = np.asarray(inst.GetProtoIndicesAttr().Get())
+    return {k: pos[idx == k] for k in (0, 1)}
+
+
+def _min_distance(a, b=None):
+    """The smallest distance across the ground between points of *a* (and *b*, when given)."""
+    a2 = a[:, :2]
+    b2 = a2 if b is None else b[:, :2]
+    d = np.linalg.norm(a2[:, None, :] - b2[None, :, :], axis=2)
+    if b is None:
+        d[np.diag_indices(len(a2))] = np.inf
+    return float(d.min())
+
+
+def test_a_row_lands_only_where_its_fields_are():
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _grid(stage, field=lambda x, y: (x < 0).astype(float))
+        _library(stage)
+        _scatter(scene, **{"0.rule_fields": "inland"})
+
+        placed = _placed(stage)
+        assert len(placed[0]) > 50
+        assert placed[0][:, 0].max() < 1.0, "rocks only where inland is 1"
+        assert placed[1][:, 0].max() > 5.0, "grass, with no rules, anywhere"
+
+
+def test_a_row_keeps_to_its_slope_band():
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _step(stage)
+        _library(stage)
+        _scatter(scene, **{"0.rule_slope_min": 40.0, "1.rule_slope_max": 20.0})
+
+        placed = _placed(stage)
+        assert len(placed[0]) and len(placed[1])
+        assert placed[0][:, 0].min() > -1e-3, "rocks on the 60 degree face"
+        assert placed[1][:, 0].max() < 1e-3, "grass on the flat"
+
+
+def test_each_row_keeps_its_own_spacing():
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _grid(stage)
+        _library(stage)
+        _scatter(scene, **{"0.rule_spacing": 5.0, "1.rule_spacing": 1.0})
+
+        placed = _placed(stage)
+        assert _min_distance(placed[0]) >= 5.0 - 1e-3
+        assert _min_distance(placed[1]) >= 1.0 - 1e-3
+        assert len(placed[1]) > 3 * len(placed[0]), "the wide row fills up first"
+
+
+def test_a_row_keeps_away_from_a_row_above_it():
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _grid(stage)
+        _library(stage)
+        _scatter(scene, **{"0.rule_spacing": 6.0, "1.rule_away": "/lib/rock", "1.rule_away_distance": 1.5})
+
+        placed = _placed(stage)
+        assert len(placed[0]) > 10 and len(placed[1]) > 10
+        # Two unit cubes: half a footprint each, plus the gap.
+        assert _min_distance(placed[1], placed[0]) >= 0.5 + 0.5 + 1.5 - 1e-3
+
+
+def test_a_row_stays_near_a_row_above_it():
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _grid(stage)
+        _library(stage)
+        _scatter(scene, **{"0.rule_spacing": 10.0, "1.rule_near": "/lib/rock", "1.rule_near_radius": 2.0})
+
+        placed = _placed(stage)
+        assert len(placed[1]) > 10
+        near = np.linalg.norm(placed[1][:, None, :2] - placed[0][None, :, :2], axis=2).min(axis=1)
+        assert near.max() <= 2.0 + 1e-3
+
+
+def test_a_missing_field_places_none_of_that_row_and_says_why():
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _grid(stage)
+        _library(stage)
+        made = _scatter(scene, **{"0.rule_fields": "nowhere"})
+
+        placed = _placed(stage)
+        assert len(placed[0]) == 0
+        assert len(placed[1]) > 0
+        assert "no nowhere field" in made.get_param("readout").value
+
+
+def test_a_row_field_is_in_the_cook_cache_key():
+    with Scene() as scene:
+        stage = scene.get_stage()
+        mesh = _grid(stage, field=lambda x, y: (x < 0).astype(float))
+        _library(stage)
+        made = _scatter(scene, **{"0.rule_fields": "inland"})
+
+        before = scatter.cache_key(made)
+        values = np.asarray(UsdGeom.PrimvarsAPI(mesh.GetPrim()).GetPrimvar("inland").Get())
+        UsdGeom.PrimvarsAPI(mesh.GetPrim()).GetPrimvar("inland").Set(Vt.FloatArray.FromNumpy(1.0 - values))
+        assert scatter.cache_key(made) != before

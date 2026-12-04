@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import fnmatch
 import logging
 import math
 import os
@@ -2452,6 +2453,8 @@ class _Proto:
     scale_mult: float = 1.0
     label: str = ""
     path: str = ""
+    #: The Prototypes row it came from, for that row's rules. -1 for the fallback cube.
+    row: int = -1
     bmin: Gf.Vec3f = field(default_factory=lambda: Gf.Vec3f(-0.5, -0.5, -0.5))
     bmax: Gf.Vec3f = field(default_factory=lambda: Gf.Vec3f(0.5, 0.5, 0.5))
     scale: Gf.Vec3f = field(default_factory=lambda: Gf.Vec3f(1, 1, 1))
@@ -2566,6 +2569,7 @@ def _resolve_prototypes(node, scratch_stage, missing=None):
                             weight=weight,
                             scale_mult=scale_mult,
                             label=_proto_label(path, expanded),
+                            row=i,
                         )
                     )
     if len(protos) > _MAX_PROTOTYPES:
@@ -2578,6 +2582,222 @@ def _resolve_prototypes(node, scratch_stage, missing=None):
     for p in protos:
         p.weight /= per_source[p.src_path]
     return protos
+
+
+#: A row's Slope Max at this or over sets no limit of its own.
+_NO_SLOPE_LIMIT = 180.0
+
+
+@dataclass
+class _RowRules:
+    """One Prototypes row's own rules: where its prototypes may land, how far apart, and which
+    rows above it they keep away from or stay near."""
+
+    index: int = 0
+    text: str = ""
+    fields: tuple = ()
+    slope_min: float = 0.0
+    slope_max: float = _NO_SLOPE_LIMIT
+    spacing: float = 0.0
+    away: tuple = ()
+    away_distance: float = 0.0
+    near: tuple = ()
+    near_radius: float = 3.0
+
+    @property
+    def active(self):
+        """Whether the row has a rule: then it is placed in a pass of its own."""
+        return bool(self.fields or self.slope_min > 0.0 or self.slope_max < _NO_SLOPE_LIMIT
+                    or self.spacing > 0.0 or self.away or self.near)
+
+
+def _names(text):
+    """The names in a comma- or space-separated list."""
+    return tuple(t for t in re.split(r"[\s,]+", (text or "").strip()) if t)
+
+
+def _row_rules(node):
+    """Each Prototypes row's rules, by row index."""
+    rows = node.get_param("prototypes", chunk.is_inst(chunk.ListGroup))
+    if rows is None:
+        return {}
+    out = {}
+    for i in range(min(rows.size, len(rows.get_my_params()))):
+        def get(name, default, i=i):
+            param = rows.get_indexed_param(name, i)
+            return default if param is None or param.value is None else param.value
+
+        out[i] = _RowRules(
+            index=i,
+            text=str(get("proto_path", "")).strip(),
+            fields=_names(get("rule_fields", "")),
+            slope_min=float(get("rule_slope_min", 0.0)),
+            slope_max=float(get("rule_slope_max", _NO_SLOPE_LIMIT)),
+            spacing=max(0.0, float(get("rule_spacing", 0.0))),
+            away=_names(get("rule_away", "")),
+            away_distance=max(0.0, float(get("rule_away_distance", 0.0))),
+            near=_names(get("rule_near", "")),
+            near_radius=max(0.0, float(get("rule_near_radius", 3.0))),
+        )
+    return out
+
+
+class _AvoidEither:
+    """Near either of two avoid sets: the chunk's Keep Away From and a row's own."""
+
+    def __init__(self, a, b):
+        self._a, self._b = a, b
+
+    @property
+    def active(self):
+        return self._a.active or self._b.active
+
+    def near_many(self, pts, extra, kdtree):
+        return self._a.near_many(pts, extra, kdtree) | self._b.near_many(pts, extra, kdtree)
+
+    def near(self, pt, extra=0.0):
+        return self._a.near(pt, extra) or self._b.near(pt, extra)
+
+
+@dataclass
+class _RowPass:
+    """What every row's pass shares: the chunk's own settings, which a row's rules narrow."""
+
+    world_up: Gf.Vec3f
+    spacing: float
+    auto_spacing: bool
+    foot: list  # each prototype's widest lateral size at Scale Max
+    scale_min: float
+    scale_max: float
+    bias: float
+    vary: bool
+    mask: object  # the chunk's Density Field and Grow Near
+    avoid: object  # the chunk's Keep Away From
+    surface: object
+    notes: list
+
+
+def _matching(tokens, protos, rules, members):
+    """The prototypes among *members* a row's Keep Away From or Stay Near names: by the
+    row's Prim text as typed, or by the prim each prototype came from (globs work)."""
+    out = []
+    for k in members:
+        p = protos[k]
+        typed = rules[p.row].text if p.row in rules else ""
+        if any(t == typed or fnmatch.fnmatchcase(p.src_path, t) for t in tokens):
+            out.append(k)
+    return out
+
+
+def _scatter_by_rows(triangles, protos, rules, total, seed, cfg):
+    """Place each Prototypes row that has rules in a pass of its own, in row order, and the
+    rows without rules together in one pass where the first of them is.
+
+    A row's rules narrow the chunk's: its Fields multiply the Density Field, its Slope band
+    sits inside Max Slope, its Keep Away From adds to the chunk's. Its share of *total* is
+    its Mix %, as when no row has rules; its Spacing can leave it with fewer.
+
+    Returns positions and normals (Vt.Vec3fArray), the scales drawn (a list) and each
+    instance's prototype index (an int array).
+    """
+    groups = []  # (rules or None, prototype indices)
+    shared = []
+    for k, p in enumerate(protos):
+        rule = rules.get(p.row)
+        if rule is None or not rule.active:
+            if not shared:
+                groups.append((None, shared))
+            shared.append(k)
+        elif groups and groups[-1][0] is rule:
+            groups[-1][1].append(k)
+        else:
+            groups.append((rule, [k]))
+
+    quota = _quota([p.weight for p in protos], total)
+    foot = np.asarray(cfg.foot, dtype=np.float64)
+    pos_parts, nrm_parts, scales, assign = [], [], [], []
+    placed = {}  # prototype index -> (points, radii)
+
+    def placed_by(tokens):
+        ks = _matching(tokens, protos, rules, list(placed))
+        if not ks:
+            return np.zeros((0, 3)), np.zeros(0)
+        return (np.concatenate([placed[k][0] for k in ks]), np.concatenate([placed[k][1] for k in ks]))
+
+    for g, (rule, members) in enumerate(groups):
+        count = sum(quota[k] for k in members)
+        widest = float(foot[members].max()) if members else 0.0
+        gap = max(widest, 1e-6) if cfg.auto_spacing else cfg.spacing
+        tris, mask, avoid = triangles, cfg.mask, cfg.avoid
+        if rule is not None:
+            label = f"row {rule.index + 1}"
+            if rule.spacing > 0.0:
+                gap = rule.spacing
+            if rule.slope_min > 0.0 or rule.slope_max < _NO_SLOPE_LIMIT:
+                keep = triangles.slope_mask(cfg.world_up, rule.slope_max)
+                if rule.slope_min > 0.0:
+                    keep &= ~triangles.slope_mask(cfg.world_up, rule.slope_min)
+                tris = triangles.select(keep)
+            hooks = [mask]
+            for name in rule.fields:
+                hook = _density_mask(cfg.surface, name)
+                if hook is None:
+                    cfg.notes.append(f"{label}: no {name} field on the surface, so none placed")
+                    count = 0
+                hooks.append(hook)
+            if rule.near:
+                pts, _ = placed_by(rule.near)
+                if not len(pts):
+                    cfg.notes.append(f"{label}: nothing above it to stay near, so none placed")
+                    count = 0
+                else:
+                    near = proximity.Proximity(pts, None, radius=rule.near_radius, outside=0.0,
+                                               up=tuple(cfg.world_up))
+                    tris = tris.select(near.within_reach(*_centres(tris)))
+                    hooks.append(near.sample)
+            mask = _combine_masks(*hooks)
+            if rule.away:
+                pts, rad = placed_by(rule.away)
+                if len(pts):
+                    # Edge to edge: the sampler adds each candidate's half spacing, so what that
+                    # leaves of this row's own half footprint is added here.
+                    reach = rule.away_distance + max(0.0, 0.5 * widest - 0.5 * gap)
+                    own = _AvoidSet(pts, reach, rad, extra_max=gap * 0.5)
+                    avoid = own if avoid is None else _AvoidEither(avoid, own)
+        if count <= 0 or not len(tris):
+            continue
+        pos, nrm, drawn = _scatter_sized(
+            tris, count, random.Random(seed + 7919 * g), gap, random.Random(seed + 13 + 7919 * g),
+            cfg.scale_min, cfg.scale_max, cfg.bias, mask=mask, avoid=avoid, vary=cfg.vary)
+        n = len(drawn)
+        if not n:
+            continue
+        which = np.repeat(np.asarray(members), _quota([protos[k].weight for k in members], n))
+        np.random.default_rng(seed + 31 + g).shuffle(which)
+        pts = np.asarray(pos, dtype=np.float64).reshape(-1, 3)
+        # Half the instance's footprint at the scale it drew: Keep Away From measures edge to edge.
+        radii = 0.5 * foot[which] * np.asarray(drawn, dtype=np.float64) / max(cfg.scale_max, 1e-9)
+        for k in members:
+            sel = which == k
+            placed[k] = (pts[sel], radii[sel])
+        pos_parts.append(pts)
+        nrm_parts.append(np.asarray(nrm, dtype=np.float64).reshape(-1, 3))
+        scales.extend(drawn)
+        assign.append(which)
+
+    if not pos_parts:
+        return Vt.Vec3fArray(), Vt.Vec3fArray(), [], np.zeros(0, dtype=np.int64)
+    return (Vt.Vec3fArray.FromNumpy(np.concatenate(pos_parts).astype(np.float32)),
+            Vt.Vec3fArray.FromNumpy(np.concatenate(nrm_parts).astype(np.float32)),
+            scales, np.concatenate(assign).astype(np.int64))
+
+
+def _centres(tris):
+    """Each triangle's centre and the distance to its furthest corner: what a reach test needs."""
+    v0, v1, v2 = (np.asarray(v, dtype=np.float64) for v in (tris.v0, tris.v1, tris.v2))
+    centre = (v0 + v1 + v2) / 3.0
+    size = np.max([np.linalg.norm(v - centre, axis=1) for v in (v0, v1, v2)], axis=0)
+    return centre, size
 
 
 def _topmost(paths):
@@ -3167,6 +3387,8 @@ def cache_key(node):
     surfaces = node.get_param("surface_prim").resolve_paths()[:1]
     return (
         ("surface", _hash_prims(scratch, surfaces, primvar=node.get_param("density_primvar").value or None)),
+        ("fields", tuple(_hash_prims(scratch, surfaces, primvar=name)
+                         for r in _row_rules(node).values() for name in r.fields)),
         ("avoid", _hash_prims(scratch, paths("avoid_prims"))),
         ("near", _hash_prims(scratch, paths("near_prims"), prune_instancers=True)),
         ("placed", _hash_prims(scratch, paths("points_prim")), _hash_painted(scratch, paths("points_prim"))),
@@ -3276,6 +3498,7 @@ def execute(node):
     _migrate_legacy_proto(node)
     missing: list[str] = []
     specs = _resolve_prototypes(node, scratch_stage, missing)
+    rules = _row_rules(node)
     # A script's chunk cooks once before it is wired (chunk_scene.place), when the surface
     # and prototypes it names are above it in a moment but not yet: scattering then placed
     # nothing, and said "surface prim not found" for a network that was right -- every
@@ -3357,6 +3580,7 @@ def execute(node):
         # can end up turned any way within the lattice cell.
         foot_a = foot_b = 0.0
         height = 0.0
+        foot_each = []  # each prototype's widest lateral size, for a row's own spacing
         for proto, q in zip(protos, base_quats):
             corners = proto.corners(scale_max * proto.scale_mult)
             w, d = _lateral_size(corners, q, axis_vec[lat_a], axis_vec[lat_b])
@@ -3368,12 +3592,15 @@ def execute(node):
                 w = d = diag
             foot_a = max(foot_a, w)
             foot_b = max(foot_b, d)
+            foot_each.append(max(w, d))
             lo_u, hi_u = _extent_along(corners, q, world_up)
             height = max(height, hi_u - lo_u)
 
+        chunk_spacing = spacing
         if auto_spacing and scatter_mode != "Stack":
             # Centre-to-centre >= the largest instance's footprint -> no overlap.
             spacing = max(foot_a, foot_b, 1e-6)
+        by_rows = None  # each instance's prototype, when the rows' rules placed them
 
         if scatter_mode != "Stack" and points_input:
             # Hand-placed: the user said where. No sampling, no spacing, no slope filter --
@@ -3438,7 +3665,14 @@ def execute(node):
                                   footprint=_avoid_footprint(scratch_stage, avoid_paths, up_idx))
                 if not avoid.active:
                     avoid = None
-            if len(surf_tris) and sampling == "Tiles" and spacing > 0 and max_slope <= 90.0:
+            if len(surf_tris) and any(r.active for r in rules.values()):
+                # A row with rules of its own: each such row is placed in its own pass. Tiles
+                # lays one pattern for every prototype, so it gives way to Darts here.
+                cfg = _RowPass(world_up, chunk_spacing, auto_spacing, foot_each, scale_min, scale_max,
+                               scale_bias, size_spacing, mask, avoid, surface_prim, notes)
+                positions, normals, sizes, by_rows = _scatter_by_rows(surf_tris, protos, rules, max_count,
+                                                                      seed, cfg)
+            elif len(surf_tris) and sampling == "Tiles" and spacing > 0 and max_slope <= 90.0:
                 # Sampling: Tiles -- the same rules from a laid blue-noise tile (opt-in: a
                 # different layout). Tiles drops points from above, so it can't reach a face
                 # that points down: past 90, Max Slope asks for those, and Darts takes over.
@@ -3484,7 +3718,10 @@ def execute(node):
         # from its id. A shuffle over the count gave every leaf a new one whenever the vine
         # grew a leaf, and a growing vine flickered.
         keys = placed_ids if placed and placed_ids is not None else None
-        if keys is not None:
+        if by_rows is not None:
+            assignment = by_rows
+            quota = np.bincount(assignment, minlength=len(protos)).tolist()
+        elif keys is not None:
             assignment = _pick_by_id([p.weight for p in protos], keys, seed + 31)
             quota = np.bincount(assignment, minlength=len(protos)).tolist()
         else:
@@ -3885,6 +4122,37 @@ def main():
             tooltip="Extra scale for this prototype only, on top of the random Scale Min/Max.",
         )
     )
+    # Rules: where this row's prototypes go. Any rule set places the row in a pass of its own,
+    # in row order, so it can keep away from or stay near the rows above it.
+    protos.add_param(chunk.LineEdit(
+        "rule_fields", "Fields", flags=_PF.LABELED,
+        tooltip="Rule: field primvars on the surface (0..1, from a field chunk) that say where "
+        "this row may land, multiplied together: inland, gentle. Empty: anywhere."))
+    protos.add_param(chunk.Slider(
+        "rule_slope_min", "Slope Min", default_value=0.0, min_value=0.0, max_value=180.0, flags=_PF.LABELED,
+        tooltip="Rule: only faces at least this many degrees from facing up. 0: no limit."))
+    protos.add_param(chunk.Slider(
+        "rule_slope_max", "Slope Max", default_value=_NO_SLOPE_LIMIT, min_value=0.0, max_value=180.0,
+        flags=_PF.LABELED,
+        tooltip="Rule: only faces at most this many degrees from facing up. 180: no limit. The "
+        "chunk's Max Slope still applies."))
+    protos.add_param(chunk.Slider(
+        "rule_spacing", "Spacing", default_value=0.0, min_value=0.0, max_value=20.0, flags=_PF.LABELED,
+        tooltip="Rule: this row's own distance between instances. 0: the chunk's Spacing."))
+    protos.add_param(chunk.LineEdit(
+        "rule_away", "Keep Away From", flags=_PF.LABELED,
+        tooltip="Rule: rows above this one to keep clear of, by their Prim (globs work): "
+        "/lib/rock_*."))
+    protos.add_param(chunk.Slider(
+        "rule_away_distance", "Away Distance", default_value=1.0, min_value=0.0, max_value=20.0,
+        flags=_PF.LABELED, tooltip="Gap kept from those rows' instances, edge to edge."))
+    protos.add_param(chunk.LineEdit(
+        "rule_near", "Stay Near", flags=_PF.LABELED,
+        tooltip="Rule: rows above this one to grow around, by their Prim (globs work). None "
+        "placed past Near Radius."))
+    protos.add_param(chunk.Slider(
+        "rule_near_radius", "Near Radius", default_value=3.0, min_value=0.0, max_value=20.0,
+        flags=_PF.LABELED, tooltip="How far from those rows' instances this row still grows."))
     protos.size = 1
     chunk_api.add_param(protos)
     chunk_api.add_param(
@@ -4400,6 +4668,13 @@ def config():
             "prototype per variant in that set, splitting the row's share between them. Mix\n"
             "percentages are exact quotas, not probabilities -- except on points with ids (a\n"
             "Vine's leaves), where each point keeps its own pick as the cloud grows.\n"
+            "\n"
+            "Rules per row (Surface mode): Fields [rule_fields] (0..1 primvars from field chunks,\n"
+            "multiplied), a slope band [rule_slope_min, rule_slope_max], its own Spacing\n"
+            "[rule_spacing], Keep Away From [rule_away] and Stay Near [rule_near] rows above it by\n"
+            "their Prim. A row with any rule is placed in its own pass, in row order, so one\n"
+            "Scatter Points can lay out a whole island: crags on steep inland faces, boulders in\n"
+            "hollows, trees away from the rocks, bushes near the trees.\n"
             "\n"
             "Modes:\n"
             "  Surface  area-weighted sampling on the faces, Poisson-disk spacing.\n"
