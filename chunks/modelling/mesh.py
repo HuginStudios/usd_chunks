@@ -1,5 +1,5 @@
 from __future__ import annotations
-from pxr import Usd, UsdGeom, Sdf
+from pxr import Usd, UsdGeom, Sdf, Vt
 from usd_chunks import chunk, chunk_utils
 import itertools
 import logging
@@ -25,48 +25,27 @@ class Topo(IntEnum):
 
 
 def build_plane(stage, name="/plane", divx=2, divy=2, width=1.0, height=1.0, pos=(0, 0, 0), topo: Topo = Topo.QUAD):
-    """Build a simple plane for testing hair procedural"""
+    """A flat grid of divx x divy points, width x height, centred on pos and facing up.
+
+    Quads, or two triangles per cell (topo). Points run row by row, faces cell by cell in the
+    same order; st is faceVarying, each corner's position in the grid's own plane. Built with
+    numpy arrays, not a loop per point: a 700 x 700 terrain grid is most of a second otherwise.
+    """
     w = max(int(divx), 2)
     h = max(int(divy), 2)
+    xs = pos[0] + np.arange(w) * (width / (w - 1))
+    ys = pos[1] + np.arange(h) * (height / (h - 1))
+    gx, gy = np.meshgrid(xs, ys)
+    pts = np.stack([gx.ravel(), gy.ravel(), np.full(w * h, float(pos[2]))], axis=1)
 
-    # indices per face
-    ipf = topo
-
-    nfaces = (w - 1) * (h - 1)
-    if ipf == 3:
-        nfaces *= 2
-
-    pts = np.zeros((w * h, 3))
-    uvs = np.zeros((ipf * nfaces, 2))
-
-    py = pos[1]
-    pz = pos[2]
-    ids = []
-
-    counts = [ipf] * nfaces
-
-    for y in range(h):
-        px = pos[0]
-
-        wr = range(w)
-        for x in wr:
-            i = x + y * w
-
-            pts[i] = (px, py, pz)
-
-            if x < w - 1 and y < h - 1:
-                if ipf == 4:
-                    ids += [i, i + 1, i + w + 1, i + w]
-                elif ipf == 3:
-                    ids += [i, i + 1, i + w + 1]
-                    ids += [i, i + w + 1, i + w]
-
-            px += width / (divx - 1)
-        py += height / (divy - 1)
-
-    for i in range(ipf * nfaces):
-        p = pts[ids[i]]
-        uvs[i] = (p[0], p[1])
+    # Each cell by its lower-left point, row by row.
+    i = (np.arange(h - 1)[:, None] * w + np.arange(w - 1)[None, :]).ravel()
+    if topo == Topo.QUAD:
+        ids = np.stack([i, i + 1, i + w + 1, i + w], axis=1).ravel()
+    else:
+        ids = np.stack([i, i + 1, i + w + 1, i, i + w + 1, i + w], axis=1).ravel()
+    counts = np.full(len(ids) // int(topo), int(topo), dtype=np.int32)
+    uvs = pts[ids, :2]
 
     # Lay it flat on the stage's ground plane, centered on pos and facing up. Built above in
     # X-Y with its corner at pos, which on a Y-up stage is a wall. Turning -90 degrees about
@@ -78,9 +57,9 @@ def build_plane(stage, name="/plane", divx=2, divy=2, width=1.0, height=1.0, pos
 
     primpath = Sdf.Path(name)
     mesh = UsdGeom.Mesh.Define(stage, primpath)
-    mesh.CreatePointsAttr(pts)
-    mesh.CreateFaceVertexIndicesAttr(ids)
-    mesh.CreateFaceVertexCountsAttr(counts)
+    mesh.CreatePointsAttr(Vt.Vec3fArray.FromNumpy(pts.astype(np.float32)))
+    mesh.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(ids.astype(np.int32)))
+    mesh.CreateFaceVertexCountsAttr(Vt.IntArray.FromNumpy(counts))
     # Polygons, not a subdivision cage -- see _POLYGONS.
     mesh.CreateSubdivisionSchemeAttr(_POLYGONS)
 
@@ -89,11 +68,11 @@ def build_plane(stage, name="/plane", divx=2, divy=2, width=1.0, height=1.0, pos
 
     primvarsAPI = UsdGeom.PrimvarsAPI.Get(stage, primpath)
     stPrimvar = primvarsAPI.CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, "faceVarying")
-    stPrimvar.Set(uvs)
+    stPrimvar.Set(Vt.Vec2fArray.FromNumpy(uvs.astype(np.float32)))
 
     pv = UsdGeom.PrimvarsAPI(mesh.GetPrim())
     rest = pv.CreatePrimvar("rest", Sdf.ValueTypeNames.Vector3fArray, "vertex", len(pts))
-    rest.Set(pts)
+    rest.Set(Vt.Vec3fArray.FromNumpy(pts.astype(np.float32)))
 
     return mesh
 

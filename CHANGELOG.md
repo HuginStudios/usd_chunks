@@ -57,6 +57,8 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- Mesh: a Grid builds about 30 times faster (700 x 700 points: 2.2 s to 0.08 s), with the same
+  points, faces and UVs as before.
 - Scatter Points, Sampling Tiles: a Count well below what the ground holds cooks about twice as
   fast (4,000 stones over a 260 m island: 22 s to 10 s), with the same layout as before.
 - A handle drag whose cooks take 50-250 ms keeps cooking while the mouse moves, as often as
