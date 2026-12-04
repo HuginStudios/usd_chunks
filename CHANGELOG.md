@@ -11,6 +11,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Added
 
+- Rock chunk: pushes a closed mesh's surface out or in by any 0..1 field, for boulders, sea
+  stacks and arches. It rebuilds the mesh as a solid (signed distance field, marching cubes),
+  so bulges merge and overhangs work, and the surface never folds through itself.
 - Keys on params, a first step towards animation in chunks: `chunk.set_key(param, frame,
   value)`, `chunk.get_keys`, `chunk.is_keyed`, `chunk.clear_key(param, frame)` and
   `chunk.clear_keys`, on number and vector params. Keys are time samples on the param's
