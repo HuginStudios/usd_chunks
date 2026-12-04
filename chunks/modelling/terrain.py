@@ -230,15 +230,30 @@ def island(a: np.ndarray, b: np.ndarray, radius: float, wobble: float, seed: int
     return _remembered(_key("island", a, b, *(float(x) for x in args)), lambda: _island_once(a, b, *args))
 
 
+#: island_unkept's last answer, [key, value]: one, not the memo's many. Its points move with
+#: Height, so each step of a drag would fill the memo with a result never asked for again; a
+#: terrace or breakup drag leaves them where they are and reads this back.
+_LAST_UNKEPT: list = [None, None]
+
+
 def island_unkept(a: np.ndarray, b: np.ndarray, **shape) -> np.ndarray:
-    """island() at points that move with every edit, worked out and not remembered."""
+    """island() at points that move with every edit: only the last answer is remembered."""
     names = ("radius", "wobble", "seed", "lean", "angle", "stretch", "shoulder", "peak", "beaches",
              "beach_angle", "beach_spread", "beach_size", "beach_width", "levels", "level_walls",
              "level_cover", "crater", "crater_floor", "crater_rim", "crater_walls")
     defaults = island.__defaults__
     full = dict(zip(names[-len(defaults):], defaults, strict=True))
     full.update(shape)
-    return _island_once(a, b, *(full[n] for n in names))
+    args = tuple(full[n] for n in names)
+    key = _key("unkept", a, b, *(float(x) for x in args))
+    with _MEMO_LOCK:
+        if _LAST_UNKEPT[0] == key:
+            return _LAST_UNKEPT[1]
+    value = _island_once(a, b, *args)
+    value.flags.writeable = False
+    with _MEMO_LOCK:
+        _LAST_UNKEPT[:] = [key, value]
+    return value
 
 
 def _island_once(a, b, radius, wobble, seed, lean, angle, stretch, shoulder, peak, beaches, beach_angle,
@@ -407,7 +422,7 @@ def execute(node) -> None:
     across = (0, 2) if up == 1 else (0, 1)
     cache = UsdGeom.XformCache(Usd.TimeCode.Default())
     # Every mesh first: Cliffs smooths the field on one raster across all of them, so tiles agree.
-    grounds, missing = [], 0
+    grounds, missing, others = [], 0, set()
     for path in paths:
         root = upstream.GetPrimAtPath(path)
         if not root:
@@ -422,6 +437,9 @@ def execute(node) -> None:
             values = _field_values(mesh, name, len(world))
             if values is None:
                 missing += 1
+                others.update(pv.GetPrimvarName() for pv in UsdGeom.PrimvarsAPI(prim).GetPrimvars()
+                              if pv.GetTypeName() == Sdf.ValueTypeNames.FloatArray
+                              and pv.GetPrimvarName() != "displayOpacity")
             n = np.zeros(len(world)) if values is None else push(values, midpoint)
             counts = np.asarray(mesh.GetFaceVertexCountsAttr().Get() or [], dtype=np.int64)
             indices = np.asarray(mesh.GetFaceVertexIndicesAttr().Get() or [], dtype=np.int64)
@@ -526,9 +544,26 @@ def execute(node) -> None:
             lo, hi = min(lo, float(world[:, up].min())), max(hi, float(world[:, up].max()))
     text = f"{points:,} points on {meshes} mesh{'es' if meshes != 1 else ''} · height {lo:.1f} to {hi:.1f}"
     if missing:
-        text += f" · no primvars:{name} on {missing}: set Field to a field chunk's Primvar" if name else \
-            " · no Field set"
+        if not name:
+            text += " · no Field set"
+        elif others:
+            text += f" · no primvars:{name} on {missing}; it has {', '.join(sorted(others))}: set Field to one"
+        else:
+            text += f" · no primvars:{name} on {missing}: set Field to a field chunk's Primvar"
     _report(node, text)
+
+
+def restore_params(node, prim) -> None:
+    """On open, before the saved values are read back: the preset saved counts as applied.
+
+    _apply_preset tells a pick from a repeat by what it last applied, which a reopened chunk
+    has not seen; a host panel sending the menu's notice again would fill the preset in over
+    the edits made after it.
+    """
+    menu = node.get_param("preset")
+    attr = prim.GetAttribute("inputs:preset")
+    if menu is not None and attr and attr.HasAuthoredValue():
+        menu.applied = attr.Get()
 
 
 def main() -> chunk.Chunk:

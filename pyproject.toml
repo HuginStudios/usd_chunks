@@ -54,8 +54,8 @@ imgui = ["imgui-bundle>=1.6"]
 # but the suite tests most of the numpy ones (scatter, RBD, KITTI, mesh tools), and
 # without numpy CI failed 57 tests and could not import 15 test modules. scipy is here
 # for the same reason: Scatter Points places nothing without it, which failed 30 tests.
-# pyfastnoiselite is the noise of Noise Field's Fractal pattern and of Terrain, whose
-# tests need it. It has no wheel for Python 3.14 yet; there those tests skip.
+# pyfastnoiselite is the noise Terrain shapes the ground with; its tests need it.
+# It has no wheel for Python 3.14 yet; there those tests skip.
 # Heavier optional deps (opencv, mujoco, manifold3d) stay out; their tests skip.
 # ruff is pinned: CI runs `ruff check .`, and an unpinned install picks up each new
 # release's rules, turning main red with no change to the code. Bump it on purpose.

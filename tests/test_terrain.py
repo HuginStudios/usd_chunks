@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib
+import types
 
 import numpy as np
 import pytest
@@ -245,3 +246,52 @@ def test_dragging_height_does_not_fill_the_memo():
         for h in (20.0, 21.0, 22.0):
             scene.set(made, height=h)
         assert len(memo) == kept
+
+
+def test_a_terrace_drag_reads_the_uphill_probe_back(monkeypatch):
+    """The probe's points move with Height, so it is not in the memo; a slider that leaves them
+    where they are reads the last answer back instead of working the island out again."""
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _grid(stage, n=81, width=260.0, x0=-130.0, y0=-130.0, field=lambda x, y: 0.5 + 0.4 * np.sin(x / 9.0))
+        made = scene.create.terrain(prim_path="/ground", preset="Cliff Island")
+        module = chunk_registry.ChunkRegistry().get_chunk_module("terrain").module
+        calls = []
+        real = module._island_once
+        monkeypatch.setattr(module, "_island_once", lambda *a: calls.append(1) or real(*a))
+
+        for sharp in (0.5, 0.6, 0.7):
+            scene.set(made, terrace_sharpness=sharp)
+        assert calls == [], "the island and the probe both read back"
+
+        scene.set(made, height=made.get_param("height").value + 1.0)
+        assert calls, "a Height edit moves the probe's points: worked out again"
+
+
+def test_a_missing_field_names_the_ones_the_mesh_has():
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _grid(stage, field=lambda x, y: 0.5 + 0.0 * x, name="density")
+        made = scene.create.terrain(prim_path="/ground", field="shape")
+        assert "no primvars:shape on 1; it has density: set Field to one" in made.get_param("readout").value
+
+
+def test_a_reopened_preset_keeps_the_edits_made_after_it(tmp_path):
+    """A host panel can send the preset's notice again on open; the saved preset counts as
+    applied, so it doesn't fill in over Seed."""
+    path = str(tmp_path / "net.usda")
+    with Scene() as scene:
+        _grid(scene.get_stage())
+        made = scene.create.terrain(prim_path="/ground", preset="Cliff Island")
+        scene.set(made, seed=99)
+        scene.save(path)
+
+    again = Scene.open(path)
+    try:
+        made = again.get_chunks()[0]
+        menu = made.get_param("preset")
+        module = chunk_registry.ChunkRegistry().get_chunk_module("terrain").module
+        module._apply_preset(menu, types.SimpleNamespace(data=menu), None)
+        assert made.get_param("seed").value == 99
+    finally:
+        again.close()
