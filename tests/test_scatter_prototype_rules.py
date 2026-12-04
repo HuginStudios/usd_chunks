@@ -228,6 +228,7 @@ def test_rules_survive_a_save_and_reopen(tmp_path):
     with Scene() as scene:
         stage = scene.get_stage()
         stage.GetRootLayer().subLayerPaths.append(inputs.GetRootLayer().identifier)
+        UsdGeom.SetStageUpAxis(stage, "Z")  # read from the root layer, not the sublayer
         _scatter(scene, **{"0.rule_fields": "inland", "0.rule_spacing": 3.0, "1.rule_away": "/lib/rock"})
         before = _placed(stage)
         scene.save(path)
@@ -298,6 +299,34 @@ def test_keep_away_is_edge_to_edge_whatever_the_row_spacing(sampling):
         assert 0.99 <= gap < 1.4, "a cube's half plus a cube's half, not the rocks' Spacing"
 
 
+@pytest.mark.parametrize("sampling", ["Darts", "Tiles"])
+@pytest.mark.parametrize("rule", ["keep_away", "between_passes"])
+def test_instances_of_any_scale_never_overlap_an_earlier_row(sampling, rule):
+    """With Spacing Follows Scale, a small instance's half spacing is smaller too; the reach
+    has to shrink with it by the footprint, not by the spacing, or small grass sat inside
+    rocks (a row Spacing wider than the footprint) and small rocks were kept too far off."""
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _grid(stage)
+        _library(stage)
+        rows = {"0.rule_spacing": 3.0, "1.rule_spacing": 6.0}
+        if rule == "keep_away":
+            rows.update({"1.rule_away": "/lib/rock", "1.rule_away_distance": 0.0})
+        made = _scatter(scene, **rows)
+        scene.set(made, sampling=sampling, scale_min=0.2, scale_max=1.0, size_spacing=True,
+                  auto_spacing=rule == "between_passes", orient_mode="Up", rand_amount=0.0)
+        inst = UsdGeom.PointInstancer(stage.GetPrimAtPath("/inst"))
+        pos = np.asarray(inst.GetPositionsAttr().Get(), dtype=np.float64).reshape(-1, 3)
+        idx = np.asarray(inst.GetProtoIndicesAttr().Get())
+        scale = np.asarray(inst.GetScalesAttr().Get(), dtype=np.float64)[:, 0]
+        rock, grass = idx == 0, idx == 1
+        assert rock.sum() > 10 and grass.sum() > 10
+
+        centres = np.linalg.norm(pos[grass][:, None, :2] - pos[rock][None, :, :2], axis=2)
+        halves = 0.5 * (scale[grass][:, None] + scale[rock][None, :])
+        assert (centres - halves).min() >= -1e-3, "a grass cube inside a rock cube"
+
+
 def test_the_readout_says_when_keep_away_names_no_row():
     with Scene() as scene:
         stage = scene.get_stage()
@@ -305,3 +334,15 @@ def test_the_readout_says_when_keep_away_names_no_row():
         _library(stage)
         made = _scatter(scene, **{"1.rule_away": "rock"})
         assert "Keep Away From names no row" in made.get_param("readout").value
+
+
+def test_the_readout_says_when_rules_cannot_apply():
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _grid(stage)
+        _library(stage)
+        made = _scatter(scene, **{"0.rule_away": "/lib/grass"})
+        assert "Keep Away From names a row placed after it" in made.get_param("readout").value
+
+        scene.set(made, scatter_mode="Volume")
+        assert "row rules apply to Surface scattering, not Volume" in made.get_param("readout").value

@@ -342,6 +342,19 @@ class _PoissonGrid:
         self._grid.setdefault(self._key(pt), []).append((pt[0], pt[1], pt[2]))
 
 
+def _edge_reach(reach, own_half, gap):
+    """(reach, extra_scale) for an edge-to-edge _AvoidSet: *reach* (per point) plus the
+    candidate's *own_half* (its half size at Scale Max), measured at the candidate's scale.
+
+    The sampler adds each candidate's half spacing, 0.5 * gap at Scale Max and less below it
+    when Spacing Follows Scale is on; scaled by own_half / (0.5 * gap) it is the candidate's
+    own half size. With no spacing there is nothing to scale by, so Scale Max is used.
+    """
+    if gap > 0.0:
+        return reach, own_half / (0.5 * gap)
+    return reach + own_half, 1.0
+
+
 class _AvoidSet:
     """Points to keep away from -- a curve's samples, another scatter -- on a spatial hash.
 
@@ -351,12 +364,17 @@ class _AvoidSet:
     A *footprint* (`_Footprint`) adds the ground under meshes: a point there is near too.
     """
 
-    def __init__(self, points, distance, radii=None, extra_max=0.0, footprint=None, edge=False):
-        """*edge*: the radii may be below zero, taking back some of each candidate's own half
-        spacing (which near() adds), so a distance can be held edge to edge exactly."""
+    def __init__(self, points, distance, radii=None, extra_max=0.0, footprint=None, edge=False,
+                 extra_scale=1.0):
+        """*edge*: the radii may be below zero, so a distance can be held edge to edge exactly.
+        *extra_scale*: each candidate's half spacing (which near() adds) is multiplied by this,
+        turning it into another size that grows with the candidate's scale the same way: its
+        half footprint, when it is footprint / spacing."""
         points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
         radii = np.zeros(len(points)) if radii is None else np.asarray(radii, dtype=np.float64)
         self._edge = edge
+        self._extra_scale = extra_scale
+        extra_max *= extra_scale
         self._extra_max = extra_max
         self._dist = distance + (float(radii.max()) if len(radii) else 0.0)
         self._base = distance
@@ -391,7 +409,7 @@ class _AvoidSet:
         out = np.zeros(len(pts), dtype=bool)
         if not len(self._points) or not len(pts):
             return out
-        ext = np.maximum(extra, 0.0)
+        ext = np.maximum(extra, 0.0) * self._extra_scale
         reach = self._dist + ext
         if (self._dist <= 0.0 and not self._edge) or reach.max() <= 0.0:
             return out
@@ -417,7 +435,8 @@ class _AvoidSet:
             reach = np.asarray([self._base + max(extra, 0.0)])
             if self._footprint.near_many(np.asarray([pt], dtype=np.float64), reach, None)[0]:
                 return True
-        reach = self._dist + max(extra, 0.0)
+        extra = max(extra, 0.0) * self._extra_scale
+        reach = self._dist + extra
         if (self._dist <= 0.0 and not self._edge) or reach <= 0.0:
             return False
         if self._grid is None:
@@ -432,7 +451,7 @@ class _AvoidSet:
                 for dz in range(-r, r + 1):
                     for ex, er in self._grid.get((kx + dx, ky + dy, kz + dz), ()):
                         d2 = (pt[0] - ex[0]) ** 2 + (pt[1] - ex[1]) ** 2 + (pt[2] - ex[2]) ** 2
-                        if d2 < lim and d2 < max(self._base + er + max(extra, 0.0), 0.0) ** 2:
+                        if d2 < lim and d2 < max(self._base + er + extra, 0.0) ** 2:
                             return True
         return False
 
@@ -2801,14 +2820,18 @@ def _scatter_by_rows(triangles, protos, rules, total, seed, cfg):
             if rule.away:
                 pts, rad = placed_by(rule.away)
                 if len(pts):
-                    # Edge to edge: the sampler adds each candidate's half spacing, so each
-                    # point's reach is what's left of the distance and this row's half
-                    # footprint once that is taken off.
-                    reach = rad + rule.away_distance + 0.5 * widest - 0.5 * gap
-                    own = _AvoidSet(pts, 0.0, reach, extra_max=gap * 0.5, edge=True)
+                    # Edge to edge: the candidate's own half footprint, at its own scale.
+                    # The sampler hands over its half spacing, which grows with scale as the
+                    # footprint does (Spacing Follows Scale), so footprint / spacing turns
+                    # one into the other.
+                    reach, ratio = _edge_reach(rad + rule.away_distance, 0.5 * widest, gap)
+                    own = _AvoidSet(pts, 0.0, reach, extra_max=gap * 0.5, edge=True, extra_scale=ratio)
                     avoid = own if avoid is None else _AvoidEither(avoid, own)
                 elif not _matching(rule.away, protos, rules, range(len(protos))):
                     cfg.notes.append(f"{label}: Keep Away From names no row")
+                elif not _matching(rule.away, protos, rules, list(placed)):
+                    cfg.notes.append(f"{label}: Keep Away From names a row placed after it; "
+                                     "rows are placed in order, so move that row above")
             if cfg.per_area and all_area > 0.0 and tris is not triangles:
                 count = int(round(count * float(np.sum(tris.areas())) / all_area))
         # The chunk's half spacing for this pass, at Scale Max.
@@ -2816,18 +2839,17 @@ def _scatter_by_rows(triangles, protos, rules, total, seed, cfg):
         if spaced:
             pts = np.concatenate([q for q, _ in spaced])
             half = np.concatenate([h for _, h in spaced])
-            # The sampler adds this row's half gap; the reach is what's left once it is.
-            reach = half + own_half - 0.5 * gap
+            # This row's half spacing at each candidate's own scale, as for Keep Away From.
+            reach, ratio = _edge_reach(half, own_half, gap)
             if len(pts) and (half.max(initial=0.0) > 0.0 or own_half > 0.0):
-                before = _AvoidSet(pts, 0.0, reach, extra_max=gap * 0.5, edge=True)
+                before = _AvoidSet(pts, 0.0, reach, extra_max=gap * 0.5, edge=True, extra_scale=ratio)
                 if before.active:
                     avoid = before if avoid is None else _AvoidEither(avoid, before)
         if count <= 0 or not len(tris):
             continue
-        # Tiles drops points from above, so a pass whose slope band reaches past 90° (faces
-        # pointing down) is placed with Darts, as Max Slope does without rules.
-        faces_up = rule is None or rule.slope_max <= 90.0
-        place = _scatter_tiles if cfg.tiles and gap > 0.0 and faces_up else _scatter_sized
+        # cfg.tiles already means Max Slope keeps every face pointing up, so a row's own
+        # slope band, inside it, does too.
+        place = _scatter_tiles if cfg.tiles and gap > 0.0 else _scatter_sized
         extra = {"up_idx": cfg.up_idx} if place is _scatter_tiles else {}
         pos, nrm, drawn = place(
             tris, count, random.Random(seed + 7919 * g), gap, random.Random(seed + 13 + 7919 * g),
@@ -3570,6 +3592,13 @@ def execute(node):
         if any(r.active for r in rules.values()):
             rule_notes.append("rows have rules, but Rules Per Row is off")
         rules = {}
+    elif any(r.active for r in rules.values()):
+        # Row passes place over a surface; the other modes place where they are told.
+        mode = node.get_param("scatter_mode", is_s).value
+        if mode != "Surface":
+            rule_notes.append(f"row rules apply to Surface scattering, not {mode}")
+        elif node.get_param("points_prim").value:
+            rule_notes.append("row rules apply to Surface scattering, not to Painted Points")
     # A script's chunk cooks once before it is wired (chunk_scene.place), when the surface
     # and prototypes it names are above it in a moment but not yet: scattering then placed
     # nothing, and said "surface prim not found" for a network that was right -- every
