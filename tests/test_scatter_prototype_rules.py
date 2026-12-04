@@ -346,3 +346,22 @@ def test_the_readout_says_when_rules_cannot_apply():
 
         scene.set(made, scatter_mode="Volume")
         assert "row rules apply to Surface scattering, not Volume" in made.get_param("readout").value
+
+
+@pytest.mark.parametrize("how", ["emptied", "too steep"])
+def test_a_surface_with_no_face_to_place_on_gets_nothing_not_the_preview_grid(how):
+    """Reported: a Scatter on a mesh a Rock had emptied showed 49 instances, the 7 x 7 grid
+    meant as a preview when no surface is set."""
+    with Scene() as scene:
+        stage = scene.get_stage()
+        ground = _grid(stage)
+        _library(stage)
+        if how == "emptied":
+            ground.GetFaceVertexCountsAttr().Set([])
+            ground.GetFaceVertexIndicesAttr().Set([])
+        made = _scatter(scene, row_rules=False)
+        scene.set(made, max_count=49, **({"max_slope": -1.0} if how == "too steep" else {}))
+        inst = UsdGeom.PointInstancer(stage.GetPrimAtPath("/inst"))
+        assert len(inst.GetPositionsAttr().Get() or []) == 0
+        note = "the surface has no faces" if how == "emptied" else "no face of the surface is left"
+        assert note in made.get_param("readout").value

@@ -190,11 +190,16 @@ def _collect_triangles(prim):
     if not prim or not prim.IsValid():
         return _TriangleSoup.empty()
 
-    parts = [soup for p in Usd.PrimRange(prim) if (soup := _mesh_soup(p)) is not None]
+    prims = list(Usd.PrimRange(prim))
+    parts = [soup for p in prims if (soup := _mesh_soup(p)) is not None]
     if parts:
         return _joined(parts)
+    if any(p.IsA(UsdGeom.Mesh) for p in prims):
+        # Meshes with no faces -- emptied upstream: nothing to place on, not their bounds.
+        return _TriangleSoup.empty()
 
-    # Fallback: a flat quad on the top face of the bounding box.
+    # Fallback, for a prim with no mesh (a Cube, a Sphere): a flat quad on the top face of
+    # the bounding box.
     bbox_cache = UsdGeom.BBoxCache(0, [UsdGeom.Tokens.default_])
     bbox_range = bbox_cache.ComputeWorldBound(prim).ComputeAlignedRange()
     if bbox_range.IsEmpty():
@@ -3795,8 +3800,14 @@ def execute(node):
                 positions, normals = _scatter_on_triangles(surf_tris, max_count, rng, spacing, mask=mask)
             elif surface_missing:
                 positions, normals = [], []
+            elif surface_text:
+                # A surface with no face to place on -- emptied upstream, or every face past
+                # Max Slope: nothing, not the preview grid standing where it was.
+                positions, normals = [], []
+                notes.append("the surface has no faces" if not len(triangles)
+                             else "no face of the surface is left to place on (Max Slope, Grow Near)")
             else:
-                # No mesh / no qualifying faces -- fall back to a jittered grid.
+                # No surface set -- a preview: a jittered grid.
                 sp = max(spacing, 2.0)
                 n = int(math.sqrt(max_count))
                 off = (n - 1) * sp / 2

@@ -77,6 +77,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- Scatter Points places nothing on a surface with no face to place on (a mesh emptied upstream,
+  or every face past Max Slope) and says why. Before, it put down the preview grid, or filled
+  the emptied mesh's old bounds.
 - A keyed network opens as it was saved: a chunk baking from keys, or wired to a param
   another chunk makes on load, cooks again once its wire resolves, and a param a chunk makes
   in its own cook gets its saved value, wire included, before the network is shown.
