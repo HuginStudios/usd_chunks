@@ -519,7 +519,8 @@ def _flush() -> None:
                     changes = changes + _pending.pop(chunk)[0]
                 # Decided here, not when the solve reached it: the chunks above it
                 # have cooked by now (upstream first) and handed down what changed.
-                if skip_cook.should_skip(chunk, changes, states):
+                # A chunk cooked for a frame reads new values there, whatever its inputs did.
+                if not key_bake.frame_cook(chunk) and skip_cook.should_skip(chunk, changes, states):
                     # Its layer already holds the result -- as stale as it was.
                     chunk._cook_stale = was_stale
                     continue
@@ -729,6 +730,8 @@ def cook(chunk, layer_of: Callable, stamp: Callable) -> bool:
         _mark_not_cooked(chunk, blocker)
         return False
 
+    # A chunk baking a frame range: the keyed chunks above it cook the frames it reads first.
+    key_bake.fill_above(chunk)
     # Keyed params, in a module that does not read keys itself: cooked at the frame (key_bake).
     execute = key_bake.wrap(chunk, execute, cooking_into)
     try:

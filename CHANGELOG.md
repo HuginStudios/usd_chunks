@@ -27,12 +27,13 @@ This file starts with the first release; development before that is in the commi
   `Scene.export` and `Scene.commit` cook the frames of the stage's frame range still
   missing. A camera's keyed focal
   length or focus distance animates with no code in the Camera chunk. A chunk that bakes its
-  keys itself declares `reads_keys=True` in its config and is cooked once. See "Baking keyed
-  params" in `docs/writing-a-chunk.md`.
-- Transform bakes its keyed translate, rotate and scale across the keyed range (wired to a
-  keyed param too), and Pose
-  Articulation bakes its keyed joints and their drive targets, so a solver downstream follows
-  them. Pose Articulation's helpers for posing in memory (`rest_locals`, `posed_locals`,
+  keys itself declares `reads_keys=True` in its config and is cooked once. A chunk that bakes
+  a range says which frames with a `baked_frames(node)` hook, and the keyed chunks above it
+  cook those frames first: the RBD Solver and the Particle Solver do, so they follow a keyed
+  pose. See "Baking keyed params" in `docs/writing-a-chunk.md`.
+- Transform's keyed translate, rotate and scale (wired to a keyed param too), and Pose
+  Articulation's keyed joints with their drive targets, are cooked per frame like any chunk's,
+  so a solver downstream follows them. Pose Articulation's helpers for posing in memory (`rest_locals`, `posed_locals`,
   `rest_locals_reader`, `upstream_is_animated`) let a chunk downstream bake a range over
   keyed joints.
 - A keyed param's field is green, as in Houdini, brighter while the timeline is on one of its

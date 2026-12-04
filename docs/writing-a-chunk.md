@@ -391,8 +391,21 @@ def execute(node):
 ```
 
 `chunk.key_value(keys, frame)` gives the same for keys you already hold. Write the frames
-with `sim_bake.write_samples`, which authors them all in one change. Keys are not read live
-as the timeline plays yet: a chunk bakes its range when it cooks.
+with `sim_bake.write_samples`, which authors them all in one change.
+
+A chunk that bakes a range of frames reads the frames of the chunks above it, and those may
+be keyed and not cooked at those frames yet. Say which frames it bakes with a
+`baked_frames(node)` hook in the module, returning `(first, last)`, or None for none: before
+it cooks, each keyed chunk above it cooks those frames it has no sample of.
+
+``` py
+def baked_frames(node):
+    start = node.get_param("start_frame").value
+    return start, start + node.get_param("frame_count").value - 1
+```
+
+The RBD Solver and the Particle Solver do this, so a robot posed with keyed joints in Pose
+Articulation is followed through the solve.
 
 The per-frame bake doesn't sample what a cook writes outside the chunk's own layer, prims that
 exist only at some frames, or params a cook sets on itself (Camera's Aim At turning Rotate).

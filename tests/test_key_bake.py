@@ -97,7 +97,7 @@ def test_a_frame_played_again_cooks_nothing(camera, monkeypatch) -> None:
     ran = _count_cooks(cam, monkeypatch)
     for frame in (6.0, 7.0, 6.0, 7.0):
         _at_frame(scene, monkeypatch, frame)
-    assert len(ran) == 2, "frames 6 and 7 cook once each"
+    assert len(ran) == 3, "frames 6 and 7 once each, and the sliders once for the defaults"
     assert _focal(scene.get_stage(), 7) == pytest.approx(24.0 + 61.0 * 0.6, rel=1e-4)
 
 
@@ -110,7 +110,7 @@ def test_a_frame_with_the_values_of_one_cooked_runs_nothing(camera, monkeypatch)
     _at_frame(scene, monkeypatch, 11.0)
     for frame in (12.0, 20.0):
         _at_frame(scene, monkeypatch, frame)
-    assert len(ran) == 2
+    assert len(ran) == 3, "frames 1 and 11, and the sliders once"
     assert _samples(scene.get_stage()) == [1.0, 11.0, 12.0, 20.0]
     assert _focal(scene.get_stage(), 20) == pytest.approx(85.0, rel=1e-4)
 
@@ -125,7 +125,7 @@ def test_a_change_drops_the_samples(camera, monkeypatch) -> None:
     assert _samples(scene.get_stage()) == []
     ran.clear()
     _at_frame(scene, monkeypatch, 6.0)
-    assert len(ran) == 1, "frame 6, sampled before the change, cooks again"
+    assert len(ran) == 2, "frame 6, sampled before the change, cooks again (and the sliders)"
     assert _focal(scene.get_stage(), 6) == pytest.approx(24.0 + 76.0 / 2, rel=1e-4)
 
 
@@ -137,7 +137,7 @@ def test_export_writes_every_frame_of_the_stage_range(camera, tmp_path, monkeypa
     ran = _count_cooks(cam, monkeypatch)
     out = tmp_path / "zoom.usda"
     scene.export(str(out))
-    assert len(ran) == 10, "1-11 but 6, cooked already; 12 holds 11's values"
+    assert len(ran) == 11, "1-11 but 6, cooked already, and the sliders; 12 holds 11's values"
 
     exported = Usd.Stage.Open(str(out))
     attr = exported.GetPrimAtPath(CAM).GetAttribute("focalLength")
@@ -196,8 +196,8 @@ def test_keys_do_not_leak_into_other_reads(camera, monkeypatch) -> None:
     assert chunk.get_keys(param) == [(1.0, 24.0), (3.0, 35.0)]
 
 
-def test_a_transform_wired_to_a_keyed_param_turns() -> None:
-    """Transform reads its keys itself (reads_keys), through wires as well."""
+def test_a_transform_wired_to_a_keyed_param_turns(monkeypatch) -> None:
+    """Transform has no key code: its keyed rotation, through a wire, is cooked at the frame."""
     with Scene.new() as scene:
         settings = scene.create.stage_settings(up_axis="Z", meters_per_unit=1.0)
         driver = scene.create.transform(settings, primpath_location="/World/a", name="Driver")
@@ -209,6 +209,7 @@ def test_a_transform_wired_to_a_keyed_param_turns() -> None:
         chunk.set_key(driver.get_param("rz"), 1, 0.0)
         chunk.set_key(driver.get_param("rz"), 5, 90.0)
         spin.get_param("rz").value = "@Driver.rz@"
+        _at_frame(scene, monkeypatch, 5.0)
 
         m = UsdGeom.Xformable(stage.GetPrimAtPath("/World/b")).ComputeLocalToWorldTransform(Usd.TimeCode(5))
         assert m.TransformDir((1, 0, 0))[1] == pytest.approx(1.0, abs=1e-4), "turned 90 degrees at frame 5"

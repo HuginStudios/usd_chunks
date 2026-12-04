@@ -4530,9 +4530,9 @@ class ChunkConfig(AttributesBase):
     # when it was saved (open_cache). For a module whose result depends on something no key
     # can see: the clock, an unseeded random, a web request.
     cook_on_open: bool = attrs.field(default=False)
-    # The module reads its params' keys itself (chunk.value_at) and bakes them in one cook, as
-    # Transform and Pose Articulation do. Otherwise a chunk with keyed params is cooked at
-    # each frame played or exported, and keeps each as time samples (key_bake).
+    # The module reads its params' keys itself (chunk.value_at) and bakes them in one cook: a
+    # solver, or an IK seeded from its last frame. Otherwise a chunk with keyed params is
+    # cooked at each frame played or exported, and keeps each as time samples (key_bake).
     reads_keys: bool = attrs.field(default=False)
     # Param values a chunk of this module gets when it is made new -- from a menu or a script
     # (MenuEntry.create) -- and not when a saved one is loaded. For a better default that must

@@ -194,9 +194,8 @@ of the stage's frame range (Stage Settings' Start and End Frame) still missing, 
 has a sample at every frame: a camera's keyed focal length zooms in a render, a light's keyed
 intensity fades. A script's Scene has no timeline, so until an export the chunk shows its
 sliders' values. Each frame is a whole cook, so this suits quick chunks: a camera, a light,
-a material. Transform bakes its keyed translate,
-rotate and scale itself in one cook, and Pose Articulation its keyed joints, with their
-drive targets, so a solver downstream follows them.
+a material, a Transform, a Pose Articulation's joints. A solver below keyed chunks has them
+cook the frames it simulates first, so it follows a keyed pose.
 
 A param wired to another with a plain `@Node.param@` takes that param's keys: key one param,
 and every param wired to it is animated with it.
