@@ -43,7 +43,7 @@ from importlib.util import find_spec
 import numpy as np
 from pxr import Gf, Pcp, Sdf, Usd, UsdGeom, Vt
 
-from usd_chunks import chunk, chunk_utils, kd_query, mesh_math, proximity
+from usd_chunks import chunk, chunk_core, chunk_utils, kd_query, mesh_math, proximity
 from usd_chunks import chunk_registry, chunk_stage
 
 logger = logging.getLogger(__name__)
@@ -889,6 +889,55 @@ def _drop_onto(tree, v0s, v1s, v2s, ab, a, b, up_idx, k=8):
     s, t = s[rows, pick], t[rows, pick]
     pos = p0[rows, pick] + s[:, None] * e1[rows, pick] + t[:, None] * e2[rows, pick]
     return rows, pos, near[rows, pick]
+
+
+#: Each Scatter Points' last full layout, by its layer identifier: (its own params, (N, 3)
+#: positions, sizes or None, rows or None). Below a drag, it is dropped onto the ground as it
+#: is now instead of being scattered again (_kept_layout).
+_LAYOUTS: dict = {}
+#: The params Scatter Points writes itself: not part of what decides its layout.
+_OUTPUTS = frozenset(("readout", "mix_readout", "out_count", "out_prototypes"))
+
+
+def _own_params(node) -> tuple:
+    """Every param value of *node* that decides its layout, list rows included."""
+    return tuple((p.name, repr(p.value)) for p in chunk_core.iter_params_and_rows(node)
+                 if p.name not in _OUTPUTS and hasattr(p, "value"))
+
+
+def _keep_layout(node, positions, sizes, rows) -> None:
+    """Remember a full cook's layout, for the previews of a drag above it."""
+    _LAYOUTS[node.get_layer_identifier()] = (
+        _own_params(node), np.asarray(positions, dtype=np.float64).reshape(-1, 3),
+        None if sizes is None else np.asarray(sizes, dtype=np.float64),
+        None if rows is None else np.asarray(rows, dtype=np.int64))
+
+
+def _kept_layout(node, triangles, up_idx):
+    """(positions, normals, sizes, rows): the last full layout, each point dropped from above
+    onto the surface as it is now -- or None, to scatter afresh.
+
+    Below a drag (chunk.preview_cook): a ground being reshaped took the whole scatter again on
+    every step, seconds each, while the instances only need to stay on the ground until the
+    drag ends and the real scatter runs. Only while this chunk's own params are as they were:
+    a drag on its count or spacing has to scatter.
+    """
+    kept = _LAYOUTS.get(node.get_layer_identifier())
+    if kept is None or not len(triangles) or kept[0] != _own_params(node) or not chunk.preview_cook(node):
+        return None
+    try:
+        from scipy.spatial import cKDTree
+    except ImportError:
+        return None
+    _, positions, sizes, rows = kept
+    a, b = [i for i in range(3) if i != up_idx]
+    v0s, v1s, v2s = (np.asarray(v, dtype=np.float64) for v in (triangles.v0, triangles.v1, triangles.v2))
+    tree = cKDTree(((v0s + v1s + v2s) / 3.0)[:, [a, b]])
+    landed, pos, tri = _drop_onto(tree, v0s, v1s, v2s, positions[:, [a, b]], a, b, up_idx)
+    normals = np.asarray(triangles.n, dtype=np.float64)[tri]
+    normals /= np.maximum(np.linalg.norm(normals, axis=1), 1e-12)[:, None]
+    return (Vt.Vec3fArray.FromNumpy(pos.astype(np.float32)), Vt.Vec3fArray.FromNumpy(normals.astype(np.float32)),
+            None if sizes is None else sizes[landed].tolist(), None if rows is None else rows[landed])
 
 
 def _copies_reaching(cells, wide, cell, origin, unsquash, side, ia, ib):
@@ -3754,6 +3803,7 @@ def execute(node):
             # Surface -- slope pre-filters the triangle set (correct area weighting,
             # no wasted samples). The paint mask, being per-point, will instead be
             # passed as the `mask=` hook above.
+            kept = _kept_layout(node, triangles, up_idx)
             surf_tris = triangles.select(triangles.slope_mask(world_up, max_slope))
             if near is not None and near_outside <= 0.0 and len(surf_tris):
                 # Grow Near with nothing beyond reach: a triangle no source reaches can never
@@ -3778,7 +3828,10 @@ def execute(node):
                                   footprint=_avoid_footprint(scratch_stage, avoid_paths, up_idx))
                 if not avoid.active:
                     avoid = None
-            if len(surf_tris) and any(r.active for r in rules.values()):
+            if kept is not None:
+                # Below a drag: the last layout, on the ground as it is now.
+                positions, normals, sizes, by_rows = kept
+            elif len(surf_tris) and any(r.active for r in rules.values()):
                 # A row with rules of its own: each such row is placed in its own pass, with
                 # the chunk's Sampling where the pass allows it.
                 cfg = _RowPass(world_up, chunk_spacing, auto_spacing, foot_each, scale_min, scale_max,
@@ -3827,6 +3880,8 @@ def execute(node):
                         b = y * sp - off + rng.uniform(-sp * 0.3, sp * 0.3)
                         positions.append(axis_vec[lat_a] * a + axis_vec[lat_b] * b)
                 normals = [world_up] * len(positions)
+            if kept is None and len(surf_tris):
+                _keep_layout(node, positions, sizes, by_rows)
             levels = [0] * len(positions)
 
         count = len(positions)

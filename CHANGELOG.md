@@ -65,6 +65,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- Scatter Points: below a drag (a handle, or a slider once sliders drag), each step keeps the
+  last layout and drops it onto the ground as it is now, instead of scattering again; the
+  release scatters in full. A drag on the scatter's own params still scatters on every step.
 - Mesh: a Grid builds about 30 times faster (700 x 700 points: 2.2 s to 0.08 s), with the same
   points, faces and UVs as before.
 - Scatter Points, Sampling Tiles: a Count well below what the ground holds cooks about twice as
