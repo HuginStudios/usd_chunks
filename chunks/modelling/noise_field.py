@@ -38,7 +38,7 @@ from collections import OrderedDict
 import numpy as np
 from pxr import Sdf, Usd, UsdGeom, Vt
 
-from usd_chunks import chunk, chunk_stage, chunk_utils
+from usd_chunks import chunk, chunk_core, chunk_stage, chunk_utils
 
 try:  # Fractal only: Patches, and every network saved before Fractal, need nothing more
     from pyfastnoiselite import pyfastnoiselite as _fnl
@@ -66,6 +66,16 @@ def _report(node, text: str) -> None:
 
 #: Scatter Brush's paint colour: blue, since usdview highlights the selection in yellow.
 _COLOUR = (0.15, 0.55, 1.0)
+
+#: Each Noise Field's last full cook, by its layer identifier: (its settings, {mesh path:
+#: values}). Below a drag, painted again instead of worked out afresh (see execute).
+_LAST_COOK: dict = {}
+
+
+def _own_settings(node) -> tuple:
+    """Every param value of *node* but its readout: what its field depends on, beside the meshes."""
+    return tuple((p.name, repr(p.value)) for p in chunk_core.iter_params_and_rows(node)
+                 if p.name != "readout" and hasattr(p, "value"))
 
 
 def _write_tint(out, mesh, values, colour):
@@ -301,6 +311,15 @@ def execute(node) -> None:
     colour = np.asarray(node.get_param("field_color").value or _COLOUR, dtype=np.float64) if show else None
     cache = UsdGeom.XformCache(Usd.TimeCode.Default())
     painted, total, lit, lo, hi = 0, 0, 0.0, np.inf, -np.inf
+    # Below a drag (the ground being reshaped above), each step worked the noise out again over
+    # every point: over half a second on an island. The last full cook's values hold while the
+    # settings and each mesh's size are the same; the release paints in full.
+    own = _own_settings(node)
+    cook_key = node.get_layer_identifier()
+    last = _LAST_COOK.get(cook_key)
+    kept = last[1] if last is not None and last[0] == own else None
+    previewing = kept is not None and chunk.preview_cook(node)
+    done = {}
     with Usd.EditContext(stage, chunk_utils.edit_target(stage, layer)):
         for path in paths:
             root = upstream.GetPrimAtPath(path)
@@ -312,6 +331,15 @@ def execute(node) -> None:
                     continue
                 pts = mesh.GetPointsAttr().Get()
                 if not pts:
+                    continue
+                values = kept.get(str(prim.GetPath())) if previewing else None
+                if values is not None and len(values) == len(pts):
+                    out = UsdGeom.PrimvarsAPI(stage.OverridePrim(prim.GetPath()))
+                    pv = out.CreatePrimvar(name, Sdf.ValueTypeNames.FloatArray, UsdGeom.Tokens.vertex)
+                    pv.Set(Vt.FloatArray.FromNumpy(values.astype(np.float32)))
+                    if colour is not None:
+                        _write_tint(out, mesh, values, colour)
+                    painted += 1
                     continue
                 m = np.array(cache.GetLocalToWorldTransform(prim), dtype=np.float64)
                 world = np.asarray(pts, dtype=np.float64) @ m[:3, :3] + m[3, :3]
@@ -327,6 +355,7 @@ def execute(node) -> None:
                         for face in sub.GetIndicesAttr().Get() or []:
                             keep[idx[starts[face]:starts[face] + counts[face]]] = True
                     values = np.where(keep, values, 0.5 if pattern == FRACTAL else 0.0)
+                done[str(prim.GetPath())] = values
                 out = UsdGeom.PrimvarsAPI(stage.OverridePrim(prim.GetPath()))
                 pv = out.CreatePrimvar(name, Sdf.ValueTypeNames.FloatArray, UsdGeom.Tokens.vertex)
                 pv.Set(Vt.FloatArray.FromNumpy(values.astype(np.float32)))
@@ -336,9 +365,13 @@ def execute(node) -> None:
                 total += len(values)
                 lit += float(values.sum())
                 lo, hi = min(lo, float(values.min())), max(hi, float(values.max()))
+    if not previewing:
+        _LAST_COOK[cook_key] = (own, done)
     if not painted:
         _report(node, "no meshes found to paint")
         return
+    if previewing:
+        return  # the readout keeps the last full cook's
     where = f"primvars:{name} on {painted} mesh{'es' if painted != 1 else ''}"
     if pattern == FRACTAL:
         _report(node, f"{where} · {total:,} points · {lo:.2f} to {hi:.2f}")

@@ -236,3 +236,22 @@ def test_a_reopened_preset_keeps_the_edits_made_after_it(tmp_path):
         assert made.get_param("seed").value == 99
     finally:
         again.close()
+
+
+def test_below_a_drag_the_last_values_hold_and_the_release_paints_in_full():
+    """Working the noise out again over every point on each step of a drag above it was slow."""
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _grid(stage)
+        lift = scene.create.transform(primpath_location="/ground", tx=0.0)
+        scene.create.noise_field(lift, prim_path="/ground", size=6.0, threshold=0.5, softness=0.3, seed=2)
+        before = _values(stage)
+        lift.start_gizmo()
+        scene.set(lift, tx=3.0)
+        assert np.allclose(_values(stage), before), "a drag step worked the noise out again"
+        lift.stop_gizmo()
+        moved = np.asarray(UsdGeom.Mesh(stage.GetPrimAtPath("/ground")).GetPointsAttr().Get(), dtype=np.float64)
+        moved[:, 0] += 3.0
+        assert np.allclose(_values(stage), noise.field(moved, size=6.0, threshold=0.5, softness=0.3, seed=2),
+                           atol=1e-6)
+        assert not np.allclose(_values(stage), before)
