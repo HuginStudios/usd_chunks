@@ -61,6 +61,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- Proximity Field: below a drag, each step paints the last full cook's values again instead of
+  weighing every vertex afresh; the release paints in full. Changing its own settings in a
+  drag still weighs afresh.
 - Mesh: a Grid builds about 30 times faster (700 x 700 points: 2.2 s to 0.08 s), with the same
   points, faces and UVs as before.
 - Scatter Points, Sampling Tiles: a Count well below what the ground holds cooks about twice as
