@@ -244,3 +244,36 @@ def test_the_batched_lookup_matches_the_definition(clear, inside, outside, up) -
     np.testing.assert_allclose(w.sample_many(points), want, atol=1e-12)
     # The cached neighbourhoods give the same answer the second time round.
     np.testing.assert_allclose(w.sample_many(points), want, atol=1e-12)
+
+
+def test_sources_of_very_different_reach_match_the_definition_and_look_only_as_far_as_their_own() -> None:
+    # Plants of one size and a few rocks forty times bigger, as a contact field from a whole
+    # scatter gets: one lookup out to the big rocks' reach would weigh every plant round
+    # every point. Grouped by reach, each point weighs few pairs and the answer is the same.
+    rng = np.random.default_rng(7)
+    plants = rng.uniform(-30, 30, (3000, 3)) * [1, 1, 0.05]
+    rocks = rng.uniform(-30, 30, (6, 3)) * [1, 1, 0.05]
+    sources = np.concatenate([plants, rocks])
+    scales = np.concatenate([rng.uniform(0.8, 1.2, 3000), rng.uniform(30, 40, 6)])
+    points = rng.uniform(-35, 35, (4000, 3)) * [1, 1, 0.05]
+    for clear, inside, outside in ((0.0, 1.0, 0.0), (0.6, 0.8, 0.1)):
+        w = prox.Proximity(sources, scales, radius=0.5, clear=clear, softness=0.7, inside=inside,
+                           outside=outside, up=(0, 0, 1))
+        want = _brute(points, sources, scales, 0.5, clear, 0.7, inside, outside, (0, 0, 1))
+        np.testing.assert_allclose(w.sample_many(points), want, atol=1e-12)
+
+    pairs = []
+    real = prox.Proximity._weights
+
+    def counting(self, d, near):
+        pairs.append(np.size(d))
+        return real(self, d, near)
+
+    w = prox.Proximity(sources, scales, radius=0.5, softness=0.7, up=(0, 0, 1))
+    try:
+        prox.Proximity._weights = counting
+        w.sample_many(points)
+    finally:
+        prox.Proximity._weights = real
+    # Out to the rocks' 20 m reach, each point would weigh about 1000 plants.
+    assert sum(pairs) < 20 * len(points)

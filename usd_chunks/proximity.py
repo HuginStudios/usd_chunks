@@ -33,6 +33,8 @@ def _ring(ring):
 
 
 _OFFSETS = _ring(1)
+#: Sources whose reach spans more than this ratio are split into groups (a power of two each).
+_SPREAD = 4.0
 
 
 
@@ -70,6 +72,26 @@ class Proximity:
         # distance, so the nearest source alone decides it (_nearest).
         self._uniform = bool(len(self._r)) and np.ptp(self._r) == 0.0 and np.ptp(self._c) == 0.0
         self._tree = None  # _nearest's KD-tree, built on first use; False without scipy
+        self._groups = self._split(scales, radius, clear, softness, inside, outside)
+
+    def _split(self, scales, radius, clear, softness, inside, outside):
+        """Sources of much the same reach, each group its own Proximity -- or None, when the
+        reaches are within _SPREAD of each other and one lookup serves.
+
+        Each point looks as far as the largest reach, so one big rock among small plants made
+        every point weigh every plant that far round it: hundreds of pairs a point, most of a
+        contact field's cook. A group only looks as far as its own; the weight is the most any
+        source gives and the least clearance any leaves, so the groups' answers combine exactly.
+        """
+        reach = np.maximum(self._r, self._c)
+        live = reach > 1e-9
+        if not live.any() or reach[live].max() <= _SPREAD * reach[live].min():
+            return None
+        octave = np.floor(np.log2(reach[live])).astype(np.int64)
+        keep = np.nonzero(live)[0]
+        return [Proximity(self._sources[keep[octave == o]], scales[keep[octave == o]], radius=radius, clear=clear,
+                          softness=softness, inside=inside, outside=outside)
+                for o in np.unique(octave)]
 
     def _flatten(self, p):
         return p if self._up is None else p - np.outer(p @ self._up, self._up)
@@ -141,43 +163,54 @@ class Proximity:
         return g, h
 
     def sample_many(self, points):
-        """The weight at (N, 3) *points*, in 0..1.
+        """The weight at (N, 3) *points*, in 0..1."""
+        points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+        if not len(points) or self._runs is None:
+            return np.clip(np.full(len(points), self._outside), 0.0, 1.0)
+        g, h = self._gh(self._flatten(points))
+        return np.clip((self._outside + (self._inside - self._outside) * g) * h, 0.0, 1.0)
+
+    def _gh(self, points):
+        """(g, h) at (N, 3) flattened *points*: the most any source reaches each (0 out of
+        reach) and the least clearance any leaves it (1 clear of every trunk).
 
         Each point against the sources in its cell's 27 neighbours, as flat (point, source)
         pairs -- a Python loop per cell of points was most of a Grow Near scatter's cook,
         thousands of cells a batch on a 500 m terrain -- except dense cells, taken whole.
         """
-        points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
-        out = np.full(len(points), self._outside)
-        if not len(points) or self._runs is None:
-            return np.clip(out, 0.0, 1.0)
-        points = self._flatten(points)
-        span = self._inside - self._outside
+        g, h = np.zeros(len(points)), np.ones(len(points))
+        if self._groups is not None:
+            for group in self._groups:
+                gg, hh = group._gh(points)
+                np.maximum(g, gg, out=g)
+                np.minimum(h, hh, out=h)
+            return g, h
         if (nearest := self._nearest(points, self._cell)) is not None:
             d, near = nearest
             found = near < len(self._sources)
-            g, h = self._weights(d[found], near[found])
-            out[found] = (self._outside + span * g) * h
-            return np.clip(out, 0.0, 1.0)
+            g[found], h[found] = self._weights(d[found], near[found])
+            return g, h
         if (reach := self._pairs_in_reach(points, self._cell)) is not None:
             rows, near = reach
             if len(rows):
-                g, h = self._weights(np.linalg.norm(points[rows] - self._sources[near], axis=1), near)
+                gg, hh = self._weights(np.linalg.norm(points[rows] - self._sources[near], axis=1), near)
                 first = segment_starts(rows)
-                out[rows[first]] = (self._outside + span * np.maximum.reduceat(g, first)) * np.minimum.reduceat(h, first)
-            return np.clip(out, 0.0, 1.0)
+                g[rows[first]] = np.maximum.reduceat(gg, first)
+                h[rows[first]] = np.minimum.reduceat(hh, first)
+            return g, h
         inverse, lo, runs = self._neighbourhoods(points, _OFFSETS)
         sparse, whole = CellRuns.split(inverse, runs)
         for rows, u in whole:
             near = self._runs.members(lo[u], runs[u])
-            g, h = self._weights(np.linalg.norm(points[rows, None, :] - self._sources[None, near, :], axis=2), near)
-            out[rows] = (self._outside + span * g.max(axis=1)) * h.min(axis=1)
+            gg, hh = self._weights(np.linalg.norm(points[rows, None, :] - self._sources[None, near, :], axis=2), near)
+            g[rows], h[rows] = gg.max(axis=1), hh.min(axis=1)
         for rows, near in self._runs.pairs(sparse, inverse, lo, runs):
-            g, h = self._weights(np.linalg.norm(points[rows] - self._sources[near], axis=1), near)
+            gg, hh = self._weights(np.linalg.norm(points[rows] - self._sources[near], axis=1), near)
             # Pairs come point by point, so each point's are one run.
             first = segment_starts(rows)
-            out[rows[first]] = (self._outside + span * np.maximum.reduceat(g, first)) * np.minimum.reduceat(h, first)
-        return np.clip(out, 0.0, 1.0)
+            g[rows[first]] = np.maximum.reduceat(gg, first)
+            h[rows[first]] = np.minimum.reduceat(hh, first)
+        return g, h
 
     def within_reach(self, points, pad=None):
         """Whether each of (N, 3) *points* is within some source's radius, plus its own *pad*
