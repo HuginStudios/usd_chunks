@@ -949,14 +949,22 @@ class _TileGround:
         all_bands = np.unique(band_of)
         band_from = np.searchsorted(cell_band[by_band], all_bands)
         band_to = np.searchsorted(cell_band[by_band], all_bands, side="right")
+        # Each band's triangles, ascending, as one run of a sort by band: picking them out with
+        # band_of == band scanned every triangle once per band, about fifty bands.
+        tri_by_band = np.argsort(band_of, kind="stable")
+        tri_from = np.searchsorted(band_of[tri_by_band], all_bands)
+        tri_to = np.searchsorted(band_of[tri_by_band], all_bands, side="right")
+        self._members = {}
         #: {band: (its cells, sorted, the low and high corners of its triangles' box)}
         self.bands = {}
-        for band, lo_at, hi_at in zip(all_bands.tolist(), band_from.tolist(), band_to.tolist()):
-            sel = band_of == band
+        for band, lo_at, hi_at, t_lo, t_hi in zip(all_bands.tolist(), band_from.tolist(), band_to.tolist(),
+                                                  tri_from.tolist(), tri_to.tolist()):
+            sel = tri_by_band[t_lo:t_hi]
+            self._members[band] = sel
             flags[:] = False
             flags[covered[by_band[lo_at:hi_at]]] = True
-            corners = np.concatenate((v0s[sel], v1s[sel], v2s[sel]))[:, [a, b]]
-            self.bands[band] = (np.flatnonzero(flags), corners.min(axis=0), corners.max(axis=0))
+            # The box of its corners: each triangle's own box already holds its three.
+            self.bands[band] = (np.flatnonzero(flags), tri_lo[sel].min(axis=0), tri_hi[sel].max(axis=0))
         self._trees = {}
 
     def flags(self, band):
@@ -970,7 +978,7 @@ class _TileGround:
         on first use with *kdtree* (scipy's cKDTree): a point lands only on its own band."""
         found = self._trees.get(band)
         if found is None:
-            idx = np.flatnonzero(self.band_of == band)
+            idx = self._members[band]
             v0, v1, v2 = self.v0s[idx], self.v1s[idx], self.v2s[idx]
             found = (idx, kdtree(((v0 + v1 + v2) / 3.0)[:, [self.a, self.b]]), v0, v1, v2)
             self._trees[band] = found
