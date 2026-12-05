@@ -16,6 +16,11 @@ from pxr import Usd, UsdGeom
 from usd_chunks import kd_query
 from usd_chunks.cell_runs import CellRuns, segment_starts
 
+try:
+    from scipy.spatial import cKDTree
+except ImportError:  # scipy is optional: every source in reach is weighed instead
+    cKDTree = None
+
 # A cell (x, y, z) as one integer, so cells sort and look up as a flat array. Signed digits,
 # so a neighbour's id is the cell's id plus the offset's -- and two cells only collide past a
 # million cells out, which can only add a far source to a neighbourhood, never drop one.
@@ -35,6 +40,9 @@ def _ring(ring):
 _OFFSETS = _ring(1)
 #: Sources whose reach spans more than this ratio are split into groups (a power of two each).
 _SPREAD = 4.0
+#: _nearest_ratio groups sources by scale, at most this ratio between a group's smallest and
+#: largest: the smaller it is, the fewer neighbours a point asks for before its answer is sure.
+_RATIO_SPREAD = 3.0
 
 
 
@@ -72,6 +80,11 @@ class Proximity:
         # distance, so the nearest source alone decides it (_nearest).
         self._uniform = bool(len(self._r)) and np.ptp(self._r) == 0.0 and np.ptp(self._c) == 0.0
         self._tree = None  # _nearest's KD-tree, built on first use; False without scipy
+        # Radius and clear radius in units of a source's scale: the weight is a function of
+        # distance / scale alone (see _nearest_ratio).
+        self._radius, self._clear = max(float(radius), 0.0), max(float(clear), 0.0)
+        self._scales = scales
+        self._by_scale = None  # _nearest_ratio's groups, built on first use
         self._groups = self._split(scales, radius, clear, softness, inside, outside)
 
     def _split(self, scales, radius, clear, softness, inside, outside):
@@ -111,41 +124,64 @@ class Proximity:
     def _kdtree(self):
         """The sources' KD-tree, built on first use; None without scipy."""
         if self._tree is None:
-            try:
-                from scipy.spatial import cKDTree
-            except ImportError:  # scipy is optional: every source in reach is weighed instead
-                self._tree = False
-            else:
-                self._tree = cKDTree(self._sources)
+            self._tree = False if cKDTree is None else cKDTree(self._sources)
         return self._tree or None
 
-    def _pairs_in_reach(self, points, bound):
-        """(rows, sources): every source closer than *bound* to each of (N, 3) flattened
-        *points*, rows ascending -- or None without scipy.
+    def _scale_groups(self):
+        """[(KD-tree, scales, largest scale)]: the sources with a scale above 0, grouped so
+        each group's scales are within _RATIO_SPREAD of each other. Built on first use."""
+        if self._by_scale is None:
+            live = np.nonzero(np.isfinite(self._scales) & (self._scales > 0))[0]
+            band = np.floor(np.log(self._scales[live]) / np.log(_RATIO_SPREAD)).astype(np.int64)
+            self._by_scale = []
+            for b in np.unique(band):
+                keep = live[band == b]
+                scales = self._scales[keep]
+                self._by_scale.append((cKDTree(self._sources[keep]), scales, float(scales.max())))
+        return self._by_scale
 
-        What the cell neighbourhoods give, from one KD query: each point's nearest k within
-        *bound*, asked again with a larger k only for the points that filled all k. Over
-        321k valley pines the neighbourhood lookup (a sort and a binary search per batch) was
-        most of YoungValley's Grow Near; this is a C walk per point.
+    def _nearest_ratio(self, points):
+        """Each of (N, 3) flattened *points*' least distance / scale to any source, inf where
+        no source is within reach -- or None without scipy.
+
+        Radius and clear radius both grow with a source's scale, so its weight at a point
+        depends on distance / scale alone: the weight falls and the clearance rises with it.
+        The source with the least ratio therefore gives both the most weight and the least
+        clearance, and it alone decides the point. Weighing every source in reach instead was
+        most of a contact field's cook: 60,000 rocks and plants put about 20 in reach of each
+        of an island's 490,000 vertices.
+
+        Per group of like scales, a point asks for its nearest k sources and stops once the
+        k-th is too far to beat its best ratio even at the group's largest scale; the rest
+        ask again with twice the k.
         """
-        if (tree := self._kdtree()) is None:
+        if cKDTree is None:
             return None
-        rows, near = [np.zeros(0, dtype=np.int64)], [np.zeros(0, dtype=np.int64)]
-        idx, k, n = np.arange(len(points)), 8, tree.n
-        while len(idx):
-            k = min(k, n)
-            d, j = kd_query.query(tree, points[idx], k=k, distance_upper_bound=bound)
-            if k == 1:
-                d, j = d[:, None], j[:, None]
-            hit = np.isfinite(d)
-            more = hit[:, -1] if k < n else np.zeros(len(idx), dtype=bool)
-            r, c = np.nonzero(hit[~more])
-            rows.append(idx[~more][r])
-            near.append(j[~more][r, c])
-            idx, k = idx[more], k * 2
-        rows, near = np.concatenate(rows), np.concatenate(near)
-        order = np.argsort(rows, kind="stable")
-        return rows[order], near[order]
+        best = np.full(len(points), np.inf)
+        reach = max(self._radius, self._clear)
+        for tree, scales, largest in self._scale_groups():
+            idx, k = np.arange(len(points)), 1 if scales.min() == largest else 4
+            while len(idx):
+                k = min(k, tree.n)
+                d, j = kd_query.query(tree, points[idx], k=k, distance_upper_bound=reach * largest)
+                if k == 1:
+                    d, j = d[:, None], j[:, None]
+                hit = np.isfinite(d)
+                ratio = np.where(hit, d / scales[np.where(hit, j, 0)], np.inf).min(axis=1)
+                best[idx] = np.minimum(best[idx], ratio)
+                # A farther source beats it only if its scale makes up the extra distance.
+                more = hit[:, -1] & (d[:, -1] < best[idx] * largest) if k < tree.n else np.zeros(len(idx), bool)
+                idx, k = idx[more], k * 2
+        return best
+
+    def _weights_at(self, ratio):
+        """(g, h) at distance / scale *ratio*: as _weights gives them for any one source."""
+        with np.errstate(divide="ignore", invalid="ignore"):
+            g = (_smoothstep((self._radius - ratio) / (self._radius * self._soft)) if self._radius > 0
+                 else np.zeros(len(ratio)))
+            h = (_smoothstep((ratio - 0.75 * self._clear) / (0.25 * self._clear)) if self._clear > 0
+                 else np.ones(len(ratio)))
+        return g, h
 
     def _neighbourhoods(self, points, offsets):
         """The sources around each of (N, 3) *points*, as CellRuns.lookup gives them."""
@@ -174,29 +210,20 @@ class Proximity:
         """(g, h) at (N, 3) flattened *points*: the most any source reaches each (0 out of
         reach) and the least clearance any leaves it (1 clear of every trunk).
 
-        Each point against the sources in its cell's 27 neighbours, as flat (point, source)
-        pairs -- a Python loop per cell of points was most of a Grow Near scatter's cook,
-        thousands of cells a batch on a 500 m terrain -- except dense cells, taken whole.
+        With scipy, the one source with the least distance / scale decides it (_nearest_ratio).
+        Without, each point is weighed against the sources in its cell's 27 neighbours, as flat
+        (point, source) pairs, except dense cells, taken whole.
         """
         g, h = np.zeros(len(points)), np.ones(len(points))
+        if (ratio := self._nearest_ratio(points)) is not None:
+            found = np.isfinite(ratio)
+            g[found], h[found] = self._weights_at(ratio[found])
+            return g, h
         if self._groups is not None:
             for group in self._groups:
                 gg, hh = group._gh(points)
                 np.maximum(g, gg, out=g)
                 np.minimum(h, hh, out=h)
-            return g, h
-        if (nearest := self._nearest(points, self._cell)) is not None:
-            d, near = nearest
-            found = near < len(self._sources)
-            g[found], h[found] = self._weights(d[found], near[found])
-            return g, h
-        if (reach := self._pairs_in_reach(points, self._cell)) is not None:
-            rows, near = reach
-            if len(rows):
-                gg, hh = self._weights(np.linalg.norm(points[rows] - self._sources[near], axis=1), near)
-                first = segment_starts(rows)
-                g[rows[first]] = np.maximum.reduceat(gg, first)
-                h[rows[first]] = np.minimum.reduceat(hh, first)
             return g, h
         inverse, lo, runs = self._neighbourhoods(points, _OFFSETS)
         sparse, whole = CellRuns.split(inverse, runs)
