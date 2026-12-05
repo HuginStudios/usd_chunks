@@ -347,6 +347,11 @@ class _PoissonGrid:
         self._grid.setdefault(self._key(pt), []).append((pt[0], pt[1], pt[2]))
 
 
+#: A row with Slope Min at or above this many degrees is placed with Darts even under Sampling:
+#: Tiles. Seen from above, a 45-degree face covers 0.7 of its area, a 60-degree one half.
+_TILES_STEEP = 45.0
+
+
 def _edge_reach(reach, own_half, gap):
     """(reach, extra_scale) for an edge-to-edge _AvoidSet: *reach* (per point) plus the
     candidate's *own_half* (its half size at Scale Max), measured at the candidate's scale.
@@ -2852,9 +2857,11 @@ def _scatter_by_rows(triangles, protos, rules, total, seed, cfg):
                     avoid = before if avoid is None else _AvoidEither(avoid, before)
         if count <= 0 or not len(tris):
             continue
-        # cfg.tiles already means Max Slope keeps every face pointing up, so a row's own
-        # slope band, inside it, does too.
-        place = _scatter_tiles if cfg.tiles and gap > 0.0 else _scatter_sized
+        # Tiles reads the ground from above, and sees little of a steep face: a row only on
+        # faces steeper than _TILES_STEEP (cliff pieces) is placed with Darts, which spaces
+        # instances along the face itself. Any other row keeps the Sampling chosen.
+        steep = rule is not None and rule.slope_min >= _TILES_STEEP
+        place = _scatter_tiles if cfg.tiles and gap > 0.0 and not steep else _scatter_sized
         extra = {"up_idx": cfg.up_idx} if place is _scatter_tiles else {}
         pos, nrm, drawn = place(
             tris, count, random.Random(seed + 7919 * g), gap, random.Random(seed + 13 + 7919 * g),
@@ -4381,7 +4388,8 @@ def main():
             "ground and drops it onto the surface -- the same spacing, many times faster on "
             "big terrains, read from above (a terrain, not a cave). A different layout: "
             "switching moves every instance. With Max Slope over 90, Darts is used, as "
-            "Tiles can't reach faces that point down.",
+            "Tiles can't reach faces that point down; so is it for a Prototypes row with "
+            "Slope Min 45 or more, as Tiles sees little of a steep face from above.",
         )
     )
     dist_grp.add_param(

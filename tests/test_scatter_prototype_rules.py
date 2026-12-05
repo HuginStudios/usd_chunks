@@ -365,3 +365,20 @@ def test_a_surface_with_no_face_to_place_on_gets_nothing_not_the_preview_grid(ho
         assert len(inst.GetPositionsAttr().Get() or []) == 0
         note = "the surface has no faces" if how == "emptied" else "no face of the surface is left"
         assert note in made.get_param("readout").value
+
+
+def test_a_row_on_steep_faces_fills_them_under_tiles_too():
+    """Tiles reads the ground from above, so a cliff row (Slope Min 50) placed with it fitted
+    a quarter of its count on the island scene: it is placed with Darts, as under Darts."""
+    counts = {}
+    for sampling in ("Darts", "Tiles"):
+        with Scene() as scene:
+            stage = scene.get_stage()
+            _step(stage)
+            _library(stage)
+            made = _scatter(scene, **{"0.rule_slope_min": 50.0, "0.rule_spacing": 2.0, "0.proto_weight": 1.0,
+                                      "1.proto_weight": 0.0})
+            scene.set(made, sampling=sampling, max_count=300)
+            counts[sampling] = len(UsdGeom.PointInstancer(stage.GetPrimAtPath("/inst")).GetPositionsAttr().Get())
+    assert counts["Darts"] > 150
+    assert counts["Tiles"] == counts["Darts"]
