@@ -61,6 +61,10 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- Proximity Field and Scatter Points' Grow Near weigh each source only as far as it reaches:
+  with sources of very different sizes (boulders beside grass tufts), every point used to look as
+  far as the biggest one. Same values; an island with 60,000 rocks and plants recooked after one
+  change in 30 s instead of 36 s.
 - Mesh: a Grid builds about 30 times faster (700 x 700 points: 2.2 s to 0.08 s), with the same
   points, faces and UVs as before.
 - Scatter Points, Sampling Tiles: a Count well below what the ground holds cooks about twice as
