@@ -28,7 +28,7 @@ import weakref
 from abc import abstractmethod
 from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar
 
-from usd_chunks import chunk_notice, chunk_utils
+from usd_chunks import chunk_notice, chunk_utils, key_bake
 
 if TYPE_CHECKING:
     # One way only: chunk_core imports this module, never the reverse at runtime.
@@ -36,6 +36,17 @@ if TYPE_CHECKING:
 from usd_chunks.chunk_flags import ChunkFlags
 
 ParamT = TypeVar("ParamT")
+
+
+def shown_value(param) -> Any:
+    """What a param's field shows: its raw value -- an expression as its text -- or, for a
+    param keyed in a host at a frame, the keys' value there (key_bake), which is what the
+    chunk reads. A param keyed through a wire shows its wire."""
+    raw = param.raw_value
+    if isinstance(raw, str):
+        return raw
+    frame_value = key_bake.live_value(param)
+    return raw if frame_value is key_bake.MISSING else frame_value
 
 
 class ChunkParamWidgetBase(Generic[ParamT], chunk_notice.ChunkNoticePropagator):
@@ -92,7 +103,7 @@ class ChunkParamWidgetBase(Generic[ParamT], chunk_notice.ChunkNoticePropagator):
         attrname = notice.data.name
         value = notice.data.value
         if attrname == "value":
-            self.set_value(self.param.raw_value)
+            self.set_value(shown_value(self.param))
 
         elif attrname in ["name", "label"]:
             self.set_label(self.param.get_label())
@@ -110,7 +121,7 @@ class ChunkParamWidgetBase(Generic[ParamT], chunk_notice.ChunkNoticePropagator):
 
     def setup_chunk_widget(self):
         """Initialize the widget's value and label from the param."""
-        value = self.param.raw_value
+        value = shown_value(self.param)
         label = self.param.get_label()
 
         if value is not None:
@@ -234,6 +245,10 @@ class ChunkParamWidgetBase(Generic[ParamT], chunk_notice.ChunkNoticePropagator):
 
             if value is None:
                 value = self.get_value()
+            # A keyed param shows the keys' value at the current frame: what is entered keys
+            # it there, as dragging its handle does. Setting the slider would change nothing.
+            if key_bake.key_edit(self.param, value):
+                return
             self.param.value = value
 
 

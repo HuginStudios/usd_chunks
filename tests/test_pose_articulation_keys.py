@@ -2,14 +2,14 @@
 (chunk.set_key), written out as the pose at every frame between the first key and the last.
 
 A gripper keyed open, then closed at frame 40, is what an RBD Solver downstream needs to
-pick something up. Pose Articulation has no key code: it is cooked at each frame (key_bake).
+pick something up. Pose Articulation has no key code: its keyed sliders read the frame (key_bake).
 """
 from __future__ import annotations
 
 import pytest
 from pxr import Usd, UsdGeom
 
-from usd_chunks import Scene, chunk
+from usd_chunks import Scene, chunk, key_bake
 
 URDF = """<robot name="arm">
   <link name="base"><collision><geometry><box size="0.2 0.2 0.1"/></geometry></collision></link>
@@ -121,7 +121,20 @@ def test_one_key_can_be_cleared(posed, tmp_path) -> None:
     assert _turned(_exported(scene, tmp_path), 11) == pytest.approx(-10.0, abs=1e-3)  # halfway now
 
 
-def test_keys_bake_after_reopening(tmp_path) -> None:
+def _solver_reads(monkeypatch, solver) -> list:
+    """The shoulder's drive target at frame 6, as the solver's stage holds it when it cooks.
+    Read in place of its module's execute: what it simulates from, MuJoCo or not."""
+    seen = []
+
+    def execute(node):
+        joint = node.get_stage().GetPrimAtPath("/World/robot/upper/joint_shoulder")
+        seen.append(joint.GetAttribute("drive:angular:physics:targetPosition").Get(Usd.TimeCode(6)))
+
+    monkeypatch.setattr(solver.get_chunk_module().module, "execute", execute)
+    return seen
+
+
+def test_keys_bake_after_reopening(tmp_path, monkeypatch) -> None:
     """The joint sliders are lofted at runtime, after the loader binds params to their
     attributes -- so on reopen nothing points a slider at its keys, and they must be found
     in the file all the same."""
@@ -133,16 +146,38 @@ def test_keys_bake_after_reopening(tmp_path) -> None:
         pose = scene.create.pose_articulation(robot, prim_path="/World/robot", upper=10.0)
         chunk.set_key(pose.get_param("upper"), 1, 0.0)
         chunk.set_key(pose.get_param("upper"), 11, 40.0)
-        # What a keyed pose is for: a solver under it, which has the pose's frames cooked
-        # before it bakes (key_bake.fill_above).
+        # What a keyed pose is for: a solver under it, which bakes from the pose's frames:
+        # while it cooks, the pose holds them as samples (key_bake.inputs_sampled).
         after = scene.create.rbd_solver(pose, prim_path="/World/robot", frame_count=11, start_frame=1)
         scene.set_output(after)
         scene.save(str(network))
+        seen = _solver_reads(monkeypatch, after)
 
     with Scene.open(str(network)) as scene:
+        assert seen and seen[-1] == pytest.approx(20.0)
         joint = scene.get_stage().GetPrimAtPath("/World/robot/upper/joint_shoulder")
         target = joint.GetAttribute("drive:angular:physics:targetPosition")
-        assert target.Get(Usd.TimeCode(6)) == pytest.approx(20.0)
+        assert not target.GetTimeSamples(), "after the bake, the pose is live again"
+
+
+def test_a_frame_change_does_not_simulate_again(tmp_path, monkeypatch) -> None:
+    """The pose above the solver cooks at the new frame; the solver keeps its bake."""
+    urdf = tmp_path / "arm.urdf"
+    urdf.write_text(URDF, encoding="utf-8")
+    with Scene.new() as scene:
+        robot = scene.create.urdf_import(primpath_location="/World/robot", file_path=str(urdf))
+        pose = scene.create.pose_articulation(robot, prim_path="/World/robot")
+        chunk.set_key(pose.get_param("upper"), 1, 0.0)
+        chunk.set_key(pose.get_param("upper"), 11, 40.0)
+        after = scene.create.rbd_solver(pose, prim_path="/World/robot", frame_count=11, start_frame=1)
+        scene.set_output(after)
+        seen = _solver_reads(monkeypatch, after)
+        monkeypatch.setattr(scene, "get_current_frame", lambda: 6.0, raising=False)
+        key_bake.frame_changed(scene)
+        assert pose.get_param("upper").value == pytest.approx(20.0)
+        assert seen == [], "a new frame is no reason to simulate again"
+        chunk.set_key(pose.get_param("upper"), 11, 60.0)  # new keys are
+        assert seen and seen[-1] == pytest.approx(30.0)
 
 
 def test_a_joint_at_rest_on_a_key_is_sampled_at_rest(tmp_path) -> None:

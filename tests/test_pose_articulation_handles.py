@@ -60,10 +60,13 @@ def test_the_elbow_handle_follows_a_keyed_shoulder(tmp_path, monkeypatch) -> Non
         assert elbow.anchor == (Sdf.Path("/World/robot/fore"),), "on its own link, not the root"
         assert elbow.type == "cube"
 
-        for frame in (1.0, 11.0):  # the timeline plays both frames: each is cooked (key_bake)
-            monkeypatch.setattr(scene, "get_current_frame", lambda f=frame: f, raising=False)
+        def play(frame):  # the timeline moves to frame: the pose cooks there (key_bake)
+            monkeypatch.setattr(scene, "get_current_frame", lambda: frame, raising=False)
             key_bake.frame_changed(scene)
+
+        play(1.0)
         assert _drawn_at(scene, elbow, 1) == pytest.approx(Gf.Vec3d(0.0, 0.0, 0.45), abs=1e-5)
+        play(11.0)
         turned = math.radians(30.0)
         assert _drawn_at(scene, elbow, 11) == pytest.approx(
             Gf.Vec3d(0.3 * math.sin(turned), 0.0, 0.15 + 0.3 * math.cos(turned)), abs=1e-5), \

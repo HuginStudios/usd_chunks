@@ -32,7 +32,7 @@ from typing import Any
 import attrs
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdUI
 
-from usd_chunks import chunk_cook
+from usd_chunks import chunk_cook, key_bake
 from usd_chunks import chunk_core as core
 from usd_chunks import chunk_naming
 from usd_chunks import chunk_notice
@@ -1802,7 +1802,8 @@ def _key_what_moved(keyed: list, frame: float | None) -> None:
     """
     store = core.KEY_STORE()
     for param, before, raw, source in keyed:
-        moved = param.value
+        # What the drag wrote: a keyed param's value reads its keys at the frame, not that.
+        moved = param.raw_value if key_bake.live_value(param) is not key_bake.MISSING else param.value
         if moved == before:
             continue
         wired = source is not param
@@ -1811,13 +1812,14 @@ def _key_what_moved(keyed: list, frame: float | None) -> None:
         owner = source.get_chunk()
         if frame is not None and owner is not None and store.param_keys(owner, source) \
                 and store.set_param_key(owner, source, frame, moved):
+            key_bake.refresh(owner)  # its value at the frame is the new key's
             source.get_attribute_sender("value").execute()
         elif wired:
             source.value = moved
         else:
             continue  # its own keys, no frame: the drag set the slider, as it always has
         if not wired:
-            param.value = before
+            param.value = raw  # the slider as it was before the drag wrote over it
             param.get_attribute_sender("value").execute()
 
 

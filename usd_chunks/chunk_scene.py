@@ -1392,16 +1392,19 @@ class SceneSender(chunk_notice.ChunkNoticePropagator):
 
     def export(self, path: str) -> None:
         """Write the result as plain USD, with the Chunk prims stripped out. A chunk with keyed
-        params is written at every frame of the stage's frame range (key_bake)."""
+        params, or below one, is written at every frame of the stage's frame range (key_bake)."""
+        # Everything cooked first: a chunk still waiting to cook, cooked inside the sampling,
+        # would cook at the current frame and drop the frames sampled into its layer.
+        chunk_cook.pull_all()
         with key_bake.frame_range(self):
-            chunk_cook.pull_all()
             chunk_stage.flatten_without_chunks(self.get_stage()).Export(path)
 
     def commit(self) -> None:
         """Run every chunk's commit hook -- the ones that write files, like Export USD. A chunk
-        with keyed params is written at every frame of the stage's frame range (key_bake)."""
+        with keyed params, or below one, is written at every frame of the stage's frame range
+        (key_bake)."""
+        chunk_cook.pull_all()  # first, as in export
         with key_bake.frame_range(self):
-            chunk_cook.pull_all()
             stage = self.get_stage()
             chunk_scheduler.commit_all(
                 self.get_chunks(),

@@ -2583,10 +2583,9 @@ class ChunkStageSync(metaclass=RegistrySingleton):
 
     # -- keys -----------------------------------------------------------------------------
     # A param's keys are time samples on its own inputs: attribute, beside the default that
-    # holds its plain value: a chunk that bakes a range (Pose Articulation, a solver) reads
-    # them for each frame it writes. No frame is ambient and nothing cooks per frame; the
-    # live evaluation of keys is still to come (see the keyframing notes). The value, set
-    # as always, stays the attribute's default, so an unkeyed param is exactly as before.
+    # holds its slider value. In a host at a frame the param reads the keys' value there
+    # (key_bake); the slider, set as always, stays the attribute's default, so an unkeyed
+    # param is exactly as before.
 
     def param_attr(self, chunk: core.ChunkBase, param: core.ChunkParamBase) -> Usd.Attribute | None:
         """The param's inputs: attribute on its chunk prim, made if it has none yet."""
