@@ -10,7 +10,7 @@ import numpy as np
 from chunk_stubs import register_stub_module
 from pxr import Usd, UsdGeom, Vt
 
-from usd_chunks import Scene, chunk
+from usd_chunks import Scene, chunk, cook_cache
 
 N, WIDTH = 41, 40.0
 #: Steep enough (37 degrees) that a full scatter lays a different layout than on flat ground.
@@ -95,3 +95,26 @@ def test_a_drag_on_its_own_params_scatters_afresh():
         scene.set(s, max_count=40)
         assert len(_placed(stage)) == 40 < before
         s.stop_gizmo()
+
+
+def test_a_preview_is_not_kept_in_the_cook_cache(monkeypatch, tmp_path):
+    # Scatter Points caches its cooks. A preview step slow enough to be stored (a real
+    # island's takes well over the minimum) was kept under the full cook's key, and the
+    # release then read the preview layout back instead of scattering in full.
+    monkeypatch.setenv(cook_cache.ENV_DIR, str(tmp_path / "cache"))
+    monkeypatch.setenv(cook_cache.ENV, "on")
+    monkeypatch.setattr(cook_cache, "_MIN_COOK_S", 0.0)
+    fresh = _stage()
+    with Scene(fresh) as scene:
+        ground, _scatter = _network(scene)
+        scene.set(ground, lift=LIFT)
+        want = _placed(fresh)
+    for entry in (tmp_path / "cache").iterdir():
+        entry.unlink()
+    stage = _stage()
+    with Scene(stage) as scene:
+        ground, _scatter = _network(scene)
+        ground.start_gizmo()
+        scene.set(ground, lift=LIFT)
+        ground.stop_gizmo()
+        np.testing.assert_allclose(_placed(stage), want, atol=1e-5)
