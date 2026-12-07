@@ -3131,26 +3131,62 @@ def _hash_prims(stage, paths, prune_instancers=False, primvar=None) -> str:
     return h.hexdigest()
 
 
-#: Gprim attributes that set a prototype's size, beside its points.
-_SHAPE_ATTRS = ("size", "radius", "height", "axis", "extent")
+def _hash_value(h, value) -> None:
+    """Feed one authored value to *h*: arrays by their bytes, anything else by its repr."""
+    try:
+        arr = np.asarray(value)
+    except Exception:  # noqa: BLE001 - not array-like: its repr will do
+        arr = None
+    if arr is not None and arr.dtype != object:
+        h.update(arr.tobytes())
+    else:
+        h.update(repr(value).encode())
 
 
 def _hash_prototype(root) -> str:
-    """A digest of a prototype's own geometry: each prim's type, local transform, points and
-    size. A prototype built by chunks in the network has no asset file for _layer_stamps to
-    stamp, and its size sets the spacing, so a change to it must cook the scatter again.
-    Inactive prims too: a library is often deactivated so it doesn't render."""
+    """A digest of what the stage's own layers say about a prototype: every spec under it,
+    in every layer of the stack (the chunk layers, the file's sublayers).
+
+    A prototype built by chunks in the network has no asset file for _layer_stamps to stamp,
+    and its size sets the spacing, so a change to it must cook the scatter again. Read off
+    the layers, not the composed stage: a library is often deactivated so it doesn't render,
+    and USD composes nothing under an inactive prim -- the scatter's own reference composes
+    it again. What an asset file holds is left to _layer_stamps, so a heavy asset is never
+    hashed. An internal reference is followed to the prim it names.
+    """
     h = hashlib.blake2b(digest_size=16)
-    for prim in Usd.PrimRange(root, Usd.PrimAllPrimsPredicate):
-        if not prim.IsA(UsdGeom.Xformable):
+    layers = root.GetStage().GetLayerStack(includeSessionLayers=True)
+    pending, seen = [root.GetPath()], set()
+    while pending:
+        path = pending.pop()
+        if path in seen:
             continue
-        h.update(f"|{prim.GetPath()}:{prim.GetTypeName()}".encode())
-        h.update(np.asarray(UsdGeom.Xformable(prim).GetLocalTransformation(), dtype=np.float64).tobytes())
-        for name in _POINT_ARRAYS + _SHAPE_ATTRS:
-            attr = prim.GetAttribute(name)
-            if attr and attr.HasValue():
-                h.update(name.encode())
-                h.update(np.asarray(attr.Get()).tobytes())
+        seen.add(path)
+        h.update(f"|{path}".encode())
+        for layer in layers:
+            if not layer.GetPrimAtPath(path):
+                continue
+            h.update(b"@")  # not the identifier: a chunk's layer is anonymous, new each session
+            spec_paths = []
+            layer.Traverse(path, spec_paths.append)
+            # Sorted: a diff cook leaves the specs in another order than a fresh cook.
+            for spec_path in sorted(spec_paths, key=str):
+                spec = layer.GetObjectAtPath(spec_path)
+                if spec is None:
+                    continue
+                h.update(str(spec_path).encode())
+                if isinstance(spec, Sdf.AttributeSpec):
+                    if spec.HasDefaultValue():
+                        _hash_value(h, spec.default)
+                    for time in layer.ListTimeSamplesForPath(spec_path):
+                        h.update(repr(time).encode())
+                        _hash_value(h, layer.QueryTimeSample(spec_path, time))
+                elif isinstance(spec, Sdf.PrimSpec):
+                    h.update(f"{spec.specifier}:{spec.typeName}:{spec.active}".encode())
+                    for ref in spec.referenceList.GetAddedOrExplicitItems():
+                        h.update(repr(ref).encode())
+                        if not ref.assetPath and not ref.primPath.isEmpty:
+                            pending.append(ref.primPath)
     return h.hexdigest()
 
 
