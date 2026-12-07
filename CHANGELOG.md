@@ -69,6 +69,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- Scatter Points: a Density Field lookup no longer splits the ground into grid cells it never
+  reads when scipy is installed. Same weights; about 1.6 s less on an island recook with two
+  scatters on a 700 x 700 ground.
 - Proximity Field and Scatter Points' Grow Near weigh each source only as far as it reaches:
   with sources of very different sizes (boulders beside grass tufts), every point used to look as
   far as the biggest one. Same values; an island with 60,000 rocks and plants recooked after one
