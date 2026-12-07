@@ -11,6 +11,17 @@ This file starts with the first release; development before that is in the commi
 
 ### Added
 
+- A chunk can react to a simulation below it, frame by frame: a module with
+  `reacts_to_solver=True` in its config, or a `reacts_to_solver(node)` hook, is cooked at each frame as the RBD Solver steps an
+  articulation, and reads where the solver had a body or a joint at the frame before through
+  `chunk.cooking_frame(node)` and `chunk.solver_stage(node)`. What it writes (a drive target)
+  drives the next step: a controller in the loop. The RBD Solver writes each joint's simulated
+  position as `state:angular:physics:position` (or `linear`). A solver opts in with a
+  `steps_frames(node)` hook and `key_bake.stepper(node)`; `chunk.stepped(node)` tells a chunk
+  whether a solver is stepping it or a range is only sampled (an export), and
+  `chunk.stepped_below(node)` whether a solver below will step it at all. A stepping solve is
+  never read back from the cook cache. See "Reacting to a solver below" in
+  `docs/writing-a-chunk.md`.
 - Keys on params, a first step towards animation in chunks: `chunk.set_key(param, frame,
   value)`, `chunk.get_keys`, `chunk.is_keyed`, `chunk.clear_key(param, frame)` and
   `chunk.clear_keys`, on number and vector params. Keys are time samples on the param's
@@ -70,6 +81,12 @@ This file starts with the first release; development before that is in the commi
   go. Slower cooks still wait for the rest or the release. Whether a drag is slow is judged
   on a running average of its cooks, so one spike does not slow it, and the 1/30 s between
   drag cooks counts from when the last one began, so a 45 ms cook runs about twice as often.
+
+### Removed
+
+- RBD Solver's set-down goal (`setDown:*`, added in 1.0.0-rc.3). A chunk above the solver that
+  reacts to it does the same, frame by frame, from what it reads of the simulation (see "Reacting
+  to a solver below" in `docs/writing-a-chunk.md`), and works under any solver that steps.
 
 ### Fixed
 

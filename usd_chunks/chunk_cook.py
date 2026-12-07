@@ -1108,7 +1108,10 @@ def _run(chunk, stage, ctx, execute, layer_of, stamp) -> None:
                     # A module that declared cache_cook may have this exact
                     # cook on disk already -- read it back instead. Anonymous
                     # only, for the same reason as the Clear.
-                    cached = cook_cache.lookup(chunk) if ctx.anonymous else None
+                    # A solver stepping a chunk that reacts to it: its result is the loop's, not
+                    # its inputs' alone, and no key says what the loop did (key_bake.steps).
+                    looped = ctx.anonymous and key_bake.steps(chunk)
+                    cached = cook_cache.lookup(chunk) if ctx.anonymous and not looped else None
                     # A chunk's first cook since the network opened may read back the result
                     # kept when it was saved (open_cache).
                     first_cook = ctx.anonymous and getattr(chunk, "_cooked_into", None) is None
@@ -1116,10 +1119,12 @@ def _run(chunk, stage, ctx, execute, layer_of, stamp) -> None:
                     # keying every one as a script built a network cost the size of the
                     # network each time (the scene fingerprint read the root layer again).
                     loading = chunk_notice._loading_stage is not None
-                    if cached is None and first_cook and loading:
+                    if cached is None and first_cook and loading and not looped:
                         cached = open_cache.lookup(chunk, stage, settled)
                     shared_edits = open_cache.shared_layer_edits(stage) if ctx.anonymous else None
-                    reconciled = _diff_cooked(chunk, stage, ctx, execute, layer_of, cached, kept)
+                    # Nor diff cooked: one given up is cooked again plainly, and the loop with it.
+                    reconciled = (None if looped else
+                                  _diff_cooked(chunk, stage, ctx, execute, layer_of, cached, kept))
                     if reconciled is None:
                         # A chunk's first cook is a plain one, and decides whether it may be
                         # diff cooked: not if it changed the layer stack or what is muted (an
