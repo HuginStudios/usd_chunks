@@ -131,6 +131,27 @@ class TestSemanticLabels:
         applied = prim.GetAppliedSchemas()
         assert applied == ["SemanticsLabelsAPI:category"]
 
+    def test_a_row_with_its_own_prim_path_labels_that_prim(self, scene):
+        """One chunk labels a piece and its parts, each part with a class of its own."""
+        c = self._make("SemRows")
+        scene.add_chunk(c)
+        c.get_param("primpath_location").value = "/geo"
+        label_list = c.get_param("labels")
+        for i, (prim, value) in enumerate([("", "shelf"), ("/geo/a", "door"), ("/geo/b /geo/c", "drawer")]):
+            self._set_row(c, i, "class", value)
+            label_list.get_indexed_param(label_list.get_param("row_prim"), i).value = prim
+
+        _exec(self.mod, c)
+
+        stage = scene.get_stage()
+
+        def labels(path):
+            return list(UsdSemantics.LabelsAPI.Get(stage.GetPrimAtPath(path), "class").GetLabelsAttr().Get() or [])
+
+        assert labels("/geo") == ["shelf"]
+        assert labels("/geo/a") == ["door"]
+        assert labels("/geo/b") == labels("/geo/c") == ["drawer"]
+
     def test_labels_inherited_by_descendants(self, scene):
         c = self._make("Sem5")
         scene.add_chunk(c)

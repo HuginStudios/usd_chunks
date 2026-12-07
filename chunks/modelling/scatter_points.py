@@ -1819,6 +1819,10 @@ class _NearestWeight:
     Both halves are array work. Building the grid a vertex at a time, each one first
     transformed to world space through Gf, took tens of seconds on a scanned mesh -- and it
     happens on every cook, so a Scatter Brush upstream paid it on every stroke.
+
+    The grid's cells are filled on first use: with scipy the KD-tree answers every lookup and
+    they are never read. Filled on every build, they were split into a list per cell -- about
+    200,000 on a 700 x 700 ground, 1.6 s of an island's two scatters.
     """
 
     __slots__ = ("_points", "_weights", "_origin", "_cell", "_cells", "_neighbourhood", "_tree")
@@ -1832,11 +1836,7 @@ class _NearestWeight:
         divisions = _lookup_divisions(len(self._points))
         self._origin = low
         self._cell = span / divisions
-
-        keys = self._keys(self._points)
-        order = np.argsort(keys, kind="stable")
-        unique, starts = np.unique(keys[order], return_index=True)
-        self._cells = dict(zip(unique.tolist(), np.split(np.arange(len(keys))[order], starts[1:])))
+        self._cells = None  # {cell id: its vertices}, filled on first use (_nearby)
         # A cell's 27-neighbourhood, merged on first use. Candidates cluster -- a scatter
         # makes many of them in the same region -- so the merge is paid once per cell rather
         # than once per query, which is where the concatenation cost would otherwise land.
@@ -1856,6 +1856,11 @@ class _NearestWeight:
     def _nearby(self, key):
         merged = self._neighbourhood.get(key)
         if merged is None:
+            if self._cells is None:
+                keys = self._keys(self._points)
+                order = np.argsort(keys, kind="stable")
+                unique, starts = np.unique(keys[order], return_index=True)
+                self._cells = dict(zip(unique.tolist(), np.split(np.arange(len(keys))[order], starts[1:])))
             parts = [self._cells[k] for k in key + _KEY_OFFSETS if k in self._cells]
             merged = np.concatenate(parts) if parts else _NO_INDICES
             self._neighbourhood[key] = merged
