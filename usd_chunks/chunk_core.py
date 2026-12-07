@@ -144,6 +144,31 @@ def preview_cook(node: ChunkBase) -> bool:
     return dragging
 
 
+def start_param_drag(chunk: ChunkBase) -> None:
+    """A host began dragging one of *chunk*'s params (a slider). Until stop_param_drag, the
+    chunks below may cook a preview (preview_cook), as below a dragged handle.
+
+    Args:
+        chunk: The chunk whose param is dragged.
+    """
+    _DRAGGING[id(chunk)] = weakref.ref(chunk)
+
+
+def stop_param_drag(chunk: ChunkBase, last: Callable[[], None] | None = None) -> None:
+    """The slider let go. *last* writes where it was let go, if the drag held that back: the
+    drag is closed by then, so it cooks in full. Then each chunk whose last cook was a preview,
+    and that write did not reach, cooks in full.
+
+    Args:
+        chunk: The chunk whose param was dragged.
+        last: Writes the value the drag still holds back, or None.
+    """
+    _DRAGGING.pop(id(chunk), None)
+    if last is not None:
+        last()
+    _cook_previewed()
+
+
 def key_source(param):
     """The param whose keys animate `param`: itself, or -- when its value is a plain wire to
     another param, `@Motion.reach@` -- that param's key source.
@@ -1163,6 +1188,10 @@ class NameSyncedContainer(Generic[ChunkT], chunk_notice.ChunkNoticePropagator):
         """
         self._names.clear()
         self._params.clear()
+        # ChainMap.clear() empties only the first map: the nested children's stay in the
+        # chain, findable by name though nothing here holds them any more.
+        del self._names.maps[1:]
+        del self._params.maps[1:]
         NameSyncedContainer.generation += 1
 
     def add(self, obj: ChunkT | ProxyParam, send=True):
@@ -1200,6 +1229,17 @@ class NameSyncedContainer(Generic[ChunkT], chunk_notice.ChunkNoticePropagator):
         """
         self._params.maps.append(nested._params)
         self._names.maps.append(nested._names)
+
+    def remove_nested(self, nested: NameSyncedContainer[ChunkT]):
+        """Take a removed child's params out of the lookup chain again; see add_nested.
+
+        Without this a group that was removed stayed findable by name: a chunk that rebuilds
+        a group (mtlx_shader, when it cooks its definition's inputs) had get_param("base_color")
+        and scene.set() find the old group's param first, an orphan no cook reads, so the
+        value set went nowhere.
+        """
+        for chain, mapping in ((self._params, nested._params), (self._names, nested._names)):
+            chain.maps[1:] = [m for m in chain.maps[1:] if m is not mapping]
 
     @staticmethod
     def create_proxy(source: NameSyncedContainer, target: NameSyncedContainer):
@@ -1435,6 +1475,9 @@ class NameSyncedContainer(Generic[ChunkT], chunk_notice.ChunkNoticePropagator):
                 for nm in [n for n, k in list(names0.items()) if k == key]:
                     del names0[nm]
             self._params.maps[0].pop(key, None)
+            nested = getattr(obj, "children", None)
+            if isinstance(nested, NameSyncedContainer):  # a group or a chunk: its params go too
+                self.remove_nested(nested)
             if isinstance(obj, ChunkBase):
                 NameSyncedContainer.generation += 1
 
