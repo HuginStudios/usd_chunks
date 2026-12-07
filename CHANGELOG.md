@@ -99,6 +99,8 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- Noise Field, Proximity Field and Height Field say when their Primvar is not a name USD can
+  use (a space, a slash, a leading digit). The cook raised a USD error instead.
 - Scatter Points cooks again when a prototype built in the same network changes, such as a
   Rock or a Mesh upstream. With the cook cache on, it read back the scatter made for the old
   prototype: spacing for the wrong size, and a stale triangle count.

@@ -278,6 +278,10 @@ def execute(node) -> None:
     is_f, is_i, is_s = chunk.is_param_t(float), chunk.is_param_t(int), chunk.is_param_t(str)
     paths = [p.strip() for p in node.get_param("prim_path", is_s).value.split(",") if p.strip()]
     name = node.get_param("primvar", is_s).value.strip() or "density"
+    if not Sdf.Path.IsValidNamespacedIdentifier(name):
+        # USD refuses the attribute, and the error would come out of the cook.
+        _report(node, f"{name!r} is not a primvar name: use letters, digits and _, not starting with a digit")
+        return
     subsets = {s.strip() for s in node.get_param("subsets", is_s).value.split(",") if s.strip()}
     if not paths:
         _report(node, "set the meshes to paint")

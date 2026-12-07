@@ -71,6 +71,10 @@ def execute(node) -> None:
     paths = [p.strip() for p in node.get_param("prim_path", is_s).value.split(",") if p.strip()]
     source_paths = [p.strip() for p in node.get_param("source_prims", is_s).value.split(",") if p.strip()]
     name = node.get_param("primvar", is_s).value.strip() or "proximity"
+    if not Sdf.Path.IsValidNamespacedIdentifier(name):
+        # USD refuses the attribute, and the error would come out of the cook.
+        _report(node, f"{name!r} is not a primvar name: use letters, digits and _, not starting with a digit")
+        return
     base_name = node.get_param("base_primvar", is_s).value.strip()
     if not paths:
         _report(node, "set the meshes to paint")
