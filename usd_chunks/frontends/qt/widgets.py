@@ -1927,6 +1927,12 @@ class LabeledWidget(QtWidgets.QWidget):
         # a load that was one wasted call per param.
         if hidden != self.isHidden():
             self.setHidden(hidden)
+        # A field that hides itself when built (a LineEdit applies its state then) may never
+        # hear that it was shown again: a list row's own param, hidden after the rows were
+        # made, sends its state notice to this row and not to the field. Show it with its row,
+        # or the row shows its label and no box to type in.
+        if not hidden and isinstance(self.widget, ChunkParamWidgetBase) and self.widget.isHidden():
+            self.widget.set_hidden(False)
 
     def should_show_tooltip(self):
         if not isinstance(self.widget, ChunkParamWidgetBase):

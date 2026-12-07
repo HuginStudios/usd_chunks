@@ -73,6 +73,8 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A text field in a list row that a chunk hides and then shows again (a switch that shows
+  more of each row) comes back with its row. The row showed its label and no box to type in.
 - A param of a chunk that rebuilds its groups when it cooks, such as a MaterialX shader's
   `base_color`, can be set again. Its name still found the param the rebuild replaced, an
   orphan no cook reads, so `scene.set()` set a value that never reached the shader.
