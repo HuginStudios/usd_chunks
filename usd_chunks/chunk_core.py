@@ -22,6 +22,7 @@ import inspect
 import logging
 import os
 import re
+import struct
 import uuid
 import weakref
 from abc import abstractmethod
@@ -2621,6 +2622,40 @@ def _plain_scalar(val: Any) -> Any:
     return val
 
 
+_FLOAT32 = struct.Struct("<f")
+
+
+def _short_float32(val: float) -> float:
+    """A float that came out of a 32-bit attribute, as the shortest decimal that is the same
+    32-bit float: 0.4699999988079071 as 0.47. Any other float is left as it is.
+
+    A param holds a float at 64 bits but saves it at 32, so 0.47 typed, picked by a preset or
+    dragged (a drag rounds to three decimals) cooked as 0.47 and came back from the file as
+    0.4699999988. Noise moved by that much, and cliffs and scatters made from it moved
+    visibly after a reopen. Read back this way, the reopened value is the one first cooked.
+    """
+    try:
+        packed = _FLOAT32.pack(val)
+    except (OverflowError, struct.error):
+        return val
+    if _FLOAT32.unpack(packed)[0] != val:
+        return val  # not a 32-bit value: typed or worked out at full precision
+    for digits in range(1, 10):
+        short = float(f"{val:.{digits}g}")
+        if _FLOAT32.pack(short) == packed:
+            return short
+    return val
+
+
+def _short_floats(val: Any) -> Any:
+    """val with each float in it, alone or in a vector or colour, as _short_float32 gives it."""
+    if type(val) is float:
+        return _short_float32(val)
+    if type(val) is tuple and val and any(type(v) is float for v in val):
+        return tuple(_short_float32(v) if type(v) is float else v for v in val)
+    return val
+
+
 class ChunkParamBase(Generic[ValueT], ChunkCommon, ChunkUsdAttributeSupport):
     """Base class for valued params.
 
@@ -2671,7 +2706,7 @@ class ChunkParamBase(Generic[ValueT], ChunkCommon, ChunkUsdAttributeSupport):
     @override
     def convert_attr(self, attr: attrs.Attribute, val: Any) -> Any:
         if attr.name in ("value", "default_value"):
-            val = _plain_scalar(val)
+            val = _short_floats(_plain_scalar(val))
         if attr.name == "value":
             if val is None:
                 return self.default_value

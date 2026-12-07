@@ -73,6 +73,10 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A network cooks the same after you save and open it again. A float param is saved at
+  32 bits, so 0.47 came back from the file as 0.4699999988, and noise, cliffs and scatters
+  moved after a reopen. A value read back is now the shortest decimal that is the same
+  32-bit float: 0.47 again.
 - A param of a chunk that rebuilds its groups when it cooks, such as a MaterialX shader's
   `base_color`, can be set again. Its name still found the param the rebuild replaced, an
   orphan no cook reads, so `scene.set()` set a value that never reached the shader.
