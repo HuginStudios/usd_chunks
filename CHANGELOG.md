@@ -99,6 +99,8 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A text field in a list row that a chunk hides and then shows again (a switch that shows
+  more of each row) comes back with its row. The row showed its label and no box to type in.
 - A chunk read back from the cook cache shows the readout of the cook it was stored from.
   An entry made by a recook that wrote the readout already shown held none, and the read-back
   left whatever the readout said before (a Scatter Points saying "no prototype found").
