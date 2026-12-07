@@ -338,6 +338,25 @@ def test_a_weight_lookup_finds_the_nearest_painted_vertex() -> None:
     assert lookup.sample(Gf.Vec3f(5.1, 0.0, 0.0)) == pytest.approx(0.25)
 
 
+def test_the_weight_grid_is_built_only_when_the_kd_tree_cannot_answer() -> None:
+    # With scipy the KD-tree answers every lookup. Splitting a ground's vertices into a list
+    # per grid cell, on every build, was 1.6 s of an island's two scatters and never read.
+    rng = np.random.default_rng(4)
+    points = rng.uniform(-5.0, 5.0, (4000, 3)) * [1, 1, 0.1]
+    weights = rng.random(len(points))
+    queries = rng.uniform(-5.0, 5.0, (500, 3)) * [1, 1, 0.1]
+    tree_lookup = scatter._NearestWeight(points, weights)
+    tree_lookup.sample_many(queries)
+    assert tree_lookup._cells is None
+    # Without the tree, the grid is filled and gives the nearest vertex's weight.
+    grid_lookup = scatter._NearestWeight(points, weights)
+    grid_lookup._tree = False
+    got = grid_lookup.sample_many(queries)
+    assert grid_lookup._cells is not None
+    nearest = np.linalg.norm(queries[:, None] - points[None], axis=2).argmin(axis=1)
+    np.testing.assert_array_equal(got, weights[nearest])
+
+
 def test_a_weight_outside_the_painted_region_reads_as_unpainted() -> None:
     lookup = _painted_row(lambda _x: 1.0)
 

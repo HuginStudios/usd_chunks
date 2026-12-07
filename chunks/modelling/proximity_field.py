@@ -35,6 +35,10 @@ from usd_chunks import chunk, chunk_stage, proximity, chunk_utils
 
 logger = logging.getLogger(__name__)
 
+#: Each Proximity Field's last full cook, by its layer identifier: (its settings, {mesh path:
+#: values}). Below a drag, painted again instead of weighed afresh (see execute).
+_LAST: dict = {}
+
 
 def _report(node, text: str) -> None:
     if (readout := node.get_param("readout")) is not None and readout.value != text:
@@ -89,7 +93,18 @@ def execute(node) -> None:
                     inside=node.get_param("inside", is_f).value,
                     outside=node.get_param("outside", is_f).value,
                     up=up)
-    weight = proximity.Proximity(sources, scales, **settings)
+    # Below a drag (a ground being reshaped), each step weighed every vertex against every
+    # source again, seconds on an island. The last full cook's values hold while the drag
+    # lasts -- its settings unchanged and every mesh the same size -- and the release paints
+    # in full.
+    own = (tuple(paths), tuple(source_paths), name, base_name, tuple(sorted(settings.items())),
+           bool(node.get_param("scale_with_source", is_b).value))
+    key = node.get_layer_identifier()
+    last = _LAST.get(key)
+    kept = last[1] if last is not None and last[0] == own else None
+    previewing = kept is not None and chunk.preview_cook(node)
+    weight = None if previewing else proximity.Proximity(sources, scales, **settings)
+    painted_now = {}
     cache = UsdGeom.XformCache(Usd.TimeCode.Default())
     painted, total, lit = 0, 0, 0.0
     with Usd.EditContext(stage, chunk_utils.edit_target(stage, layer)):
@@ -104,18 +119,25 @@ def execute(node) -> None:
                 pts = mesh.GetPointsAttr().Get()
                 if not pts:
                     continue
-                m = np.array(cache.GetLocalToWorldTransform(prim), dtype=np.float64)
-                world = np.asarray(pts, dtype=np.float64) @ m[:3, :3] + m[3, :3]
-                values = weight.sample_many(world)
-                base = _base_values(prim, base_name, len(values))
-                if base is not None:
-                    values = values * np.clip(base, 0.0, 1.0)
+                values = kept.get(str(prim.GetPath())) if previewing else None
+                if values is None or len(values) != len(pts):
+                    if weight is None:
+                        weight = proximity.Proximity(sources, scales, **settings)
+                    m = np.array(cache.GetLocalToWorldTransform(prim), dtype=np.float64)
+                    world = np.asarray(pts, dtype=np.float64) @ m[:3, :3] + m[3, :3]
+                    values = weight.sample_many(world)
+                    base = _base_values(prim, base_name, len(values))
+                    if base is not None:
+                        values = values * np.clip(base, 0.0, 1.0)
+                painted_now[str(prim.GetPath())] = values
                 out = UsdGeom.PrimvarsAPI(stage.OverridePrim(prim.GetPath()))
                 pv = out.CreatePrimvar(name, Sdf.ValueTypeNames.FloatArray, UsdGeom.Tokens.vertex)
                 pv.Set(Vt.FloatArray.FromNumpy(values.astype(np.float32)))
                 painted += 1
                 total += len(values)
                 lit += float(values.sum())
+    if not previewing:
+        _LAST[key] = (own, painted_now)
     if not painted:
         _report(node, "no meshes found to paint")
         return
