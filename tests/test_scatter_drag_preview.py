@@ -7,6 +7,7 @@ now drops the last full layout onto the ground as it is, and the release scatter
 from __future__ import annotations
 
 import numpy as np
+import pytest
 from chunk_stubs import register_stub_module
 from pxr import Usd, UsdGeom, Vt
 
@@ -15,6 +16,13 @@ from usd_chunks import Scene, chunk, cook_cache
 N, WIDTH = 41, 40.0
 #: Steep enough (37 degrees) that a full scatter lays a different layout than on flat ground.
 LIFT = 30.0
+
+
+@pytest.fixture(autouse=True)
+def _no_cook_cache(monkeypatch):
+    """The previews are what is tested: with the cook cache on, a full cook of the lifted ground
+    slow enough to be stored (a slow CI machine) was read back during the drag instead."""
+    monkeypatch.setenv(cook_cache.ENV, "0")
 
 
 def _main():
