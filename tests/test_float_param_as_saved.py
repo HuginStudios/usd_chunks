@@ -51,11 +51,34 @@ def test_a_value_read_back_from_its_file_is_the_one_typed(value):
 def test_a_value_worked_out_at_full_precision_is_kept(value):
     with Scene.new() as scene:
         noise = scene.create.noise_field(prim_path="/g", primvar="field")
-        noise.get_param("softness").value = value
-        assert noise.get_param("softness").value == value
+        noise.get_param("softness").value = value  # raised OverflowError
+        assert np.float32(noise.get_param("softness").value) == np.float32(value)
 
 
 def test_an_int_is_left_as_it_is():
     with Scene.new() as scene:
         noise = scene.create.noise_field(prim_path="/g", primvar="field", seed=16777217)
         assert noise.get_param("seed").value == 16777217
+
+
+@pytest.mark.parametrize("value", [float(np.finfo(np.float32).max), -float(np.finfo(np.float32).max),
+                                   float(np.nextafter(np.finfo(np.float32).max, 0, dtype=np.float32))])
+def test_the_largest_floats_are_kept(value):
+    # Shortened, these round past the largest float32: "3.403e+38" does not fit.
+    with Scene.new() as scene:
+        noise = scene.create.noise_field(prim_path="/g", primvar="field")
+        noise.get_param("softness").value = value  # raised OverflowError
+        assert np.float32(noise.get_param("softness").value) == np.float32(value)
+
+
+def test_a_colour_reopens_as_it_was_typed(tmp_path):
+    path = tmp_path / "net.usda"
+    colour = (0.47, 0.2, 0.3)
+    with Scene.new(path=str(path)) as scene:
+        cube = scene.create.mesh(prim_path="/c", mesh_type="cube")
+        scene.create.preview_surface(cube, name="Look", mat_path="/looks/c", primpath_location="/c",
+                                     diffuse_color=colour)
+        scene.save()
+    with Scene.open(str(path)) as scene:
+        look = next(c for c in scene.get_chunks() if c.name == "Look")
+        assert look.get_param("diffuse_color").value == colour

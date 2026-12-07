@@ -2623,6 +2623,7 @@ def _plain_scalar(val: Any) -> Any:
 
 
 _FLOAT32 = struct.Struct("<f")
+_FLOAT32_MAX = 3.4028234663852886e38  # the largest float32
 
 
 def _short_float32(val: float) -> float:
@@ -2642,6 +2643,8 @@ def _short_float32(val: float) -> float:
         return val  # not a 32-bit value: typed or worked out at full precision
     for digits in range(1, 10):
         short = float(f"{val:.{digits}g}")
+        if abs(short) > _FLOAT32_MAX:
+            continue  # rounded past the largest float32 ("3.403e+38"): more digits
         if _FLOAT32.pack(short) == packed:
             return short
     return val
@@ -2651,8 +2654,8 @@ def _short_floats(val: Any) -> Any:
     """val with each float in it, alone or in a vector or colour, as _short_float32 gives it."""
     if type(val) is float:
         return _short_float32(val)
-    if type(val) is tuple and val and any(type(v) is float for v in val):
-        return tuple(_short_float32(v) if type(v) is float else v for v in val)
+    if type(val) in (tuple, list) and val and any(type(v) is float for v in val):
+        return type(val)(_short_float32(v) if type(v) is float else v for v in val)
     return val
 
 
