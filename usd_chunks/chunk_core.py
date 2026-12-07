@@ -1167,6 +1167,10 @@ class NameSyncedContainer(Generic[ChunkT], chunk_notice.ChunkNoticePropagator):
         """
         self._names.clear()
         self._params.clear()
+        # ChainMap.clear() empties only the first map: the nested children's stay in the
+        # chain, findable by name though nothing here holds them any more.
+        del self._names.maps[1:]
+        del self._params.maps[1:]
         NameSyncedContainer.generation += 1
 
     def add(self, obj: ChunkT | ProxyParam, send=True):
@@ -1204,6 +1208,17 @@ class NameSyncedContainer(Generic[ChunkT], chunk_notice.ChunkNoticePropagator):
         """
         self._params.maps.append(nested._params)
         self._names.maps.append(nested._names)
+
+    def remove_nested(self, nested: NameSyncedContainer[ChunkT]):
+        """Take a removed child's params out of the lookup chain again; see add_nested.
+
+        Without this a group that was removed stayed findable by name: a chunk that rebuilds
+        a group (mtlx_shader, when it cooks its definition's inputs) had get_param("base_color")
+        and scene.set() find the old group's param first, an orphan no cook reads, so the
+        value set went nowhere.
+        """
+        for chain, mapping in ((self._params, nested._params), (self._names, nested._names)):
+            chain.maps[1:] = [m for m in chain.maps[1:] if m is not mapping]
 
     @staticmethod
     def create_proxy(source: NameSyncedContainer, target: NameSyncedContainer):
@@ -1439,6 +1454,9 @@ class NameSyncedContainer(Generic[ChunkT], chunk_notice.ChunkNoticePropagator):
                 for nm in [n for n, k in list(names0.items()) if k == key]:
                     del names0[nm]
             self._params.maps[0].pop(key, None)
+            nested = getattr(obj, "children", None)
+            if isinstance(nested, NameSyncedContainer):  # a group or a chunk: its params go too
+                self.remove_nested(nested)
             if isinstance(obj, ChunkBase):
                 NameSyncedContainer.generation += 1
 

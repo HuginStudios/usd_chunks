@@ -83,6 +83,10 @@ This file starts with the first release; development before that is in the commi
 - Scatter Points places nothing on a surface with no face to place on (a mesh emptied upstream,
   or every face past Max Slope) and says why. Before, it put down the preview grid, or filled
   the emptied mesh's old bounds.
+- A param of a chunk that rebuilds its groups when it cooks, such as a MaterialX shader's
+  `base_color`, can be set again. Its name still found the param the rebuild replaced, an
+  orphan no cook reads, so `scene.set()` set a value that never reached the shader.
+  `scene.clear()` now forgets the chunks it removed in the same way.
 - A keyed network opens as it was saved: a chunk baking from keys, or wired to a param
   another chunk makes on load, cooks again once its wire resolves, and a param a chunk makes
   in its own cook gets its saved value, wire included, before the network is shown.
