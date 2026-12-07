@@ -54,6 +54,7 @@ from usd_chunks import (
     chunk_registry,
     chunk_resources,
     chunk_utils,
+    cook_cache,
     key_bake,
     skip_cook,
 )
@@ -140,6 +141,9 @@ def preview_cook(node: ChunkBase) -> bool:
     dragging = scene is not None and any(c.get_scene() is scene for c in _live(_DRAGGING))
     if dragging:
         _PREVIEWED[id(node)] = weakref.ref(node)
+        # A preview is not the result its cache key describes: kept, the release would read
+        # it back instead of cooking in full.
+        cook_cache.incomplete(node)
     else:
         _PREVIEWED.pop(id(node), None)
     return dragging

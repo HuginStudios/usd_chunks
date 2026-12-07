@@ -11,6 +11,10 @@ This file starts with the first release; development before that is in the commi
 
 ### Added
 
+- Scatter Points: Rules Per Row. Turn it on and each Prototypes row gets Fields, a slope band,
+  its own Spacing, and Keep Away From / Stay Near the rows above it. A row with a rule is
+  placed in a pass of its own, so one Scatter Points can lay out every layer of an island.
+  Off (the default), rows scatter as before and the rule params stay hidden.
 - Noise Field has a Fractal pattern: layered OpenSimplex2 noise for land and rock, with
   Detail, Roughness, Warp, Erosion and Ridges, read on the ground plane or in 3D. It paints
   a 0..1 primvar and moves nothing, so a shaper chunk can move the points by it. Patches,
@@ -69,6 +73,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- Scatter Points: below a drag (a handle, or a slider once sliders drag), each step keeps the
+  last layout and drops it onto the ground as it is now, instead of scattering again; the
+  release scatters in full. A drag on the scatter's own params still scatters on every step.
 - Scatter Points, Sampling Tiles: what depends only on the ground (slope bands, their cells and
   search trees) is worked out once per ground, not once per rule row. Same layout; seven rows
   on a 700 x 700 ground cook in 6.0 s instead of 10.6 s.
@@ -99,6 +106,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- Scatter Points places nothing on a surface with no face to place on (a mesh emptied upstream,
+  or every face past Max Slope) and says why. Before, it put down the preview grid, or filled
+  the emptied mesh's old bounds.
 - Noise Field, Proximity Field and Height Field say when their Primvar is not a name USD can
   use (a space, a slash, a leading digit). The cook raised a USD error instead.
 - Scatter Points cooks again when a prototype built in the same network changes, such as a
