@@ -145,6 +145,33 @@ def _anchored(value):
     return value
 
 
+def _instance_arcs(source: Usd.Prim, dest_prim: Sdf.PrimSpec, follow) -> None:
+    """Give the copy of an instance the source's references and payloads. The copy is made from the
+    composed stage, and an instance shows neither its arcs (they are not metadata) nor its children
+    (they live in a prototype): copied like any prim it comes out empty. An internal arc into the
+    copied subtree is moved onto the copy; one to a file is anchored to the layer it was written in."""
+    def move(item, layer):
+        if not item.assetPath:
+            path = follow(item.primPath) if not item.primPath.isEmpty else item.primPath
+            asset = ""
+        else:
+            path, asset = item.primPath, layer.ComputeAbsolutePath(item.assetPath)
+        if isinstance(item, Sdf.Payload):
+            return Sdf.Payload(asset, path, item.layerOffset)
+        return Sdf.Reference(asset, path, item.layerOffset, item.customData)
+
+    for field in ("referenceList", "payloadList"):
+        items = []
+        for spec in source.GetPrimStack():
+            ops = getattr(spec, field)
+            for item in (ops.explicitItems if ops.isExplicit else list(ops.prependedItems) + list(ops.appendedItems)):
+                moved = move(item, spec.layer)
+                if moved not in items:
+                    items.append(moved)
+        if items:
+            getattr(dest_prim, field).prependedItems = items
+
+
 def _instance_spec(writer: sdf_authoring.Writer, source: Usd.Prim, dest_path: str) -> None:
     """An instanceable internal reference to source at dest_path: its type, properties and
     children all come through the reference, and USD shares the subtree between instances."""
@@ -156,9 +183,10 @@ def _instance_spec(writer: sdf_authoring.Writer, source: Usd.Prim, dest_path: st
 def _copy_spec(writer: sdf_authoring.Writer, source: Usd.Prim, dest_path: str, roots=None):
     """Copy source and its subtree to dest_path.
 
-    A relationship target or attribute connection inside the copied subtree is moved onto the
-    copy, as a copy of a folder keeps its own links: an instancer copied with its prototypes,
-    or a material with its shaders, works without the source. One pointing elsewhere is kept.
+    A relationship target, attribute connection, or an instance's internal reference inside the
+    copied subtree is moved onto the copy, as a copy of a folder keeps its own links:
+    an instancer copied with its prototypes, an instance with the prototype it references, or a
+    material with its shaders, works without the source. One pointing elsewhere is kept.
     `roots` is (source root, copy root), set by the outermost call.
     """
     if not source.IsValid():
@@ -220,6 +248,9 @@ def _copy_spec(writer: sdf_authoring.Writer, source: Usd.Prim, dest_path: str, r
             else Sdf.RelationshipSpec(dest_prim, rel_name, True)
         if targets:
             dest_rel.targetPathList.explicitItems = [writer.target_path(follow(t)) for t in targets]
+
+    if source.IsInstance():
+        _instance_arcs(source, dest_prim, follow)
 
     # Recursively copy children
     for child in source.GetChildren():
