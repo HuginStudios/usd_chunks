@@ -99,6 +99,10 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A network cooks the same after you save and open it again. A float param is saved at
+  32 bits, so 0.47 came back from the file as 0.4699999988, and noise, cliffs and scatters
+  moved after a reopen. A value read back is now the shortest decimal that is the same
+  32-bit float: 0.47 again.
 - A text field in a list row that a chunk hides and then shows again (a switch that shows
   more of each row) comes back with its row. The row showed its label and no box to type in.
 - A chunk read back from the cook cache shows the readout of the cook it was stored from.
