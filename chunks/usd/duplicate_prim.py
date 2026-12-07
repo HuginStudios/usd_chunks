@@ -134,6 +134,17 @@ def _define_missing_ancestors(stage: Usd.Stage, writer: sdf_authoring.Writer, pa
             writer.define(prefix)
 
 
+def _anchored(value):
+    """value as the copy needs it: an asset path resolved. A relative one was written relative to
+    the layer it came from (a MaterialX file's textures/ beside it); the copy is in another layer,
+    where the same text finds nothing. One that does not resolve is kept as it was."""
+    if isinstance(value, Sdf.AssetPath):
+        return Sdf.AssetPath(value.resolvedPath) if value.resolvedPath else value
+    if isinstance(value, Sdf.AssetPathArray):
+        return Sdf.AssetPathArray([_anchored(v) for v in value])
+    return value
+
+
 def _instance_spec(writer: sdf_authoring.Writer, source: Usd.Prim, dest_path: str) -> None:
     """An instanceable internal reference to source at dest_path: its type, properties and
     children all come through the reference, and USD shares the subtree between instances."""
@@ -178,7 +189,7 @@ def _copy_spec(writer: sdf_authoring.Writer, source: Usd.Prim, dest_path: str, r
     for attr in source.GetAuthoredAttributes():
         # Copy default value
         dest_attr = sdf_authoring.attribute(
-            dest_prim, attr.GetName(), attr.GetTypeName(), attr.Get(Usd.TimeCode.Default()), custom=True
+            dest_prim, attr.GetName(), attr.GetTypeName(), _anchored(attr.Get(Usd.TimeCode.Default())), custom=True
         )
 
         # Copy time samples
@@ -186,7 +197,7 @@ def _copy_spec(writer: sdf_authoring.Writer, source: Usd.Prim, dest_path: str, r
         for t in time_samples:
             val = attr.Get(t)
             if val is not None:
-                writer.layer.SetTimeSample(dest_attr.path, t, val)
+                writer.layer.SetTimeSample(dest_attr.path, t, _anchored(val))
 
         connections = attr.GetConnections()
         if connections:
