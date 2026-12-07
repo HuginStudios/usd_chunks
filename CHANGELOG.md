@@ -61,6 +61,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- Scatter Points: a Density Field lookup no longer splits the ground into grid cells it never
+  reads when scipy is installed. Same weights; about 1.6 s less on an island recook with two
+  scatters on a 700 x 700 ground.
 - Mesh: a Grid builds about 30 times faster (700 x 700 points: 2.2 s to 0.08 s), with the same
   points, faces and UVs as before.
 - Scatter Points, Sampling Tiles: a Count well below what the ground holds cooks about twice as
