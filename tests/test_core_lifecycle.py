@@ -70,10 +70,9 @@ def test_removing_an_unknown_chunk_changes_nothing(scene):
     assert not scene.is_modified()
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "SceneSender.clear() clears only the ChainMap's first map: get_chunks() empties but "
-    "get_chunk(name) still finds the old chunk and its prim stays."))
 def test_clear_empties_the_scene(scene):
+    # clear() emptied only the ChainMap's first map: get_chunks() emptied, but get_chunk(name)
+    # still found the old chunks through the nested maps (see test_removed_group_not_found_by_name).
     _add(scene, "a")
     _add(scene, "b")
 
