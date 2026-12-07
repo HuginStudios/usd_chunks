@@ -32,7 +32,9 @@ def test_a_word_matches_whole_words_not_inside_them(registry) -> None:
 
 
 def test_a_menu_entry_is_found_by_its_own_name_not_its_modules_text(registry) -> None:
-    assert _names(registry, "terrain") == ["fence"]
+    # Fence's own entry says it follows the terrain; Picket and Ranch share its module's text only.
+    found = _names(registry, "terrain")
+    assert "fence" in found and not {"picket_fence", "ranch_fence"} & set(found)
     assert {"fence", "picket_fence", "ranch_fence"} <= set(_names(registry, "fence"))
 
 

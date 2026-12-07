@@ -11,6 +11,14 @@ This file starts with the first release; development before that is in the commi
 
 ### Added
 
+- Noise Field has a Fractal pattern: layered OpenSimplex2 noise for land and rock, with
+  Detail, Roughness, Warp, Erosion and Ridges, read on the ground plane or in 3D. It paints
+  a 0..1 primvar and moves nothing, so a shaper chunk can move the points by it. Patches,
+  today's blobs, stays the default and needs nothing new; Fractal asks to install
+  `pyfastnoiselite` the first time it cooks. Presets fill a tested look.
+- Noise Field: below a drag (a handle, or a slider once sliders drag), each step paints the
+  last values again instead of working the noise out over every point; the release paints in
+  full.
 - Keys on params, a first step towards animation in chunks: `chunk.set_key(param, frame,
   value)`, `chunk.get_keys`, `chunk.is_keyed`, `chunk.clear_key(param, frame)` and
   `chunk.clear_keys`, on number and vector params. Keys are time samples on the param's
@@ -61,6 +69,24 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- Scatter Points, Sampling Tiles: what depends only on the ground (slope bands, their cells and
+  search trees) is worked out once per ground, not once per rule row. Same layout; seven rows
+  on a 700 x 700 ground cook in 6.0 s instead of 10.6 s.
+- Scatter Points: a Density Field lookup no longer splits the ground into grid cells it never
+  reads when scipy is installed. Same weights; about 1.6 s less on an island recook with two
+  scatters on a 700 x 700 ground.
+- Proximity Field and Scatter Points' Grow Near weigh each source only as far as it reaches:
+  with sources of very different sizes (boulders beside grass tufts), every point used to look as
+  far as the biggest one. Same values; an island with 60,000 rocks and plants recooked after one
+  change in 30 s instead of 36 s.
+- Proximity Field: below a drag, each step paints the last full cook's values again instead of
+  weighing every vertex afresh; the release paints in full. Changing its own settings in a
+  drag still weighs afresh.
+- A slider drag in the Params panel or on a node is a drag, as a handle drag is: the chunks
+  below may cook a preview meanwhile (`chunk.preview_cook`) and cook in full on release. A
+  drag whose steps take longer than a quarter of a second cooks where the mouse rests and
+  where it is let go, instead of on every step it moves: dragging a slider above a slow
+  network no longer freezes it for a whole cook per step.
 - Mesh: a Grid builds about 30 times faster (700 x 700 points: 2.2 s to 0.08 s), with the same
   points, faces and UVs as before.
 - Scatter Points, Sampling Tiles: a Count well below what the ground holds cooks about twice as
@@ -75,6 +101,14 @@ This file starts with the first release; development before that is in the commi
 
 - A text field in a list row that a chunk hides and then shows again (a switch that shows
   more of each row) comes back with its row. The row showed its label and no box to type in.
+- A chunk read back from the cook cache shows the readout of the cook it was stored from.
+  An entry made by a recook that wrote the readout already shown held none, and the read-back
+  left whatever the readout said before (a Scatter Points saying "no prototype found").
+- Undo and redo move a list's rows back too: Edit > Undo after changing a Scatter Points
+  prototype row (its Scale, say) put the saved array back but left the row's value as edited.
+- A group inside a `ListGroup` row keeps each row's values: they are saved (as
+  `inputs:<list>:<group>:<param>`, one value per row) and come back on reopen. Before, the
+  params in such a group were never written, so they reset to their defaults.
 - A param of a chunk that rebuilds its groups when it cooks, such as a MaterialX shader's
   `base_color`, can be set again. Its name still found the param the rebuild replaced, an
   orphan no cook reads, so `scene.set()` set a value that never reached the shader.
