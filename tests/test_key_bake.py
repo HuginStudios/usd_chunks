@@ -155,6 +155,56 @@ def test_a_turn_is_exported_at_every_frame(camera, tmp_path) -> None:
     assert m.TransformDir((1, 0, 0))[0] == pytest.approx(-1.0, abs=1e-4), "half way round at frame 5"
 
 
+def _cooks_by_name(cam, monkeypatch) -> list:
+    """The names of the Camera chunks whose execute ran, in order."""
+    module = cam.get_chunk_module().module
+    real = module.execute
+    ran = []
+
+    def counted(node):
+        ran.append(node.name)
+        real(node)
+
+    monkeypatch.setattr(module, "execute", counted)
+    return ran
+
+
+def test_export_does_not_cook_a_chunk_below_that_reads_nothing_keyed(camera, tmp_path, monkeypatch) -> None:
+    """A chunk below the keyed one that reads none of what it changes keeps its layer at every
+    frame (skip_cook), as on a frame change: it is not cooked once a frame."""
+    scene, cam = camera
+    other = scene.create.camera(cam, primpath_location="/World/other", name="Other")
+    scene.set_output(other)
+    _zoom(cam)
+    _frame_range(scene, 1, 12)
+    ran = _cooks_by_name(cam, monkeypatch)
+    out = tmp_path / "zoom.usda"
+    scene.export(str(out))
+
+    assert "Other" not in ran, ran
+    assert ran.count(cam.name) >= 12, "the keyed one cooks at each frame"
+    exported = Usd.Stage.Open(str(out))
+    assert _focal(exported, 6) == pytest.approx(54.5, rel=1e-4)
+    assert exported.GetPrimAtPath("/World/other").GetAttribute("focalLength").GetNumTimeSamples() == 0
+
+
+def test_export_cooks_a_chunk_below_wired_to_a_keyed_param(camera, tmp_path, monkeypatch) -> None:
+    """Wired to the keyed param, the chunk below changes with it: it cooks at each frame."""
+    scene, cam = camera
+    other = scene.create.camera(cam, primpath_location="/World/other", name="Other")
+    scene.set_output(other)
+    other.get_param("focalLength").value = f"@{cam.name}.focalLength@"
+    _zoom(cam)
+    _frame_range(scene, 1, 12)
+    out = tmp_path / "zoom.usda"
+    scene.export(str(out))
+
+    exported = Usd.Stage.Open(str(out))
+    focal = exported.GetPrimAtPath("/World/other").GetAttribute("focalLength")
+    assert focal.GetTimeSamples() == [float(f) for f in range(1, 13)]
+    assert focal.Get(6) * 100.0 == pytest.approx(54.5, rel=1e-4)
+
+
 def test_a_param_wired_to_a_keyed_one_animates(camera, monkeypatch) -> None:
     scene, cam = camera
     driver = scene.create.camera(cam, primpath_location="/World/driver", name="Driver")
