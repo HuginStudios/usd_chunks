@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import fnmatch
 import logging
 import math
 import os
@@ -42,7 +43,7 @@ from importlib.util import find_spec
 import numpy as np
 from pxr import Gf, Pcp, Sdf, Usd, UsdGeom, Vt
 
-from usd_chunks import chunk, chunk_utils, kd_query, mesh_math, proximity
+from usd_chunks import chunk, chunk_core, chunk_utils, kd_query, mesh_math, proximity
 from usd_chunks import chunk_registry, chunk_stage
 
 logger = logging.getLogger(__name__)
@@ -96,10 +97,18 @@ class _TriangleSoup:
     coexist without either copying the other's vertices.
     """
 
-    __slots__ = ("v0", "v1", "v2", "n")
+    __slots__ = ("v0", "v1", "v2", "n", "_tile")
 
     def __init__(self, v0, v1, v2, n):
         self.v0, self.v1, self.v2, self.n = v0, v1, v2, n
+        self._tile = None  # (up axis, _TileGround), built on first use
+
+    def tile_ground(self, up_idx):
+        """What Sampling: Tiles reads of these triangles seen along *up_idx* (_TileGround),
+        worked out on first use and kept: every row of a scatter on the same ground reads it."""
+        if self._tile is None or self._tile[0] != up_idx:
+            self._tile = (up_idx, _TileGround(self, up_idx))
+        return self._tile[1]
 
     @classmethod
     def empty(cls):
@@ -189,11 +198,16 @@ def _collect_triangles(prim):
     if not prim or not prim.IsValid():
         return _TriangleSoup.empty()
 
-    parts = [soup for p in Usd.PrimRange(prim) if (soup := _mesh_soup(p)) is not None]
+    prims = list(Usd.PrimRange(prim))
+    parts = [soup for p in prims if (soup := _mesh_soup(p)) is not None]
     if parts:
         return _joined(parts)
+    if any(p.IsA(UsdGeom.Mesh) for p in prims):
+        # Meshes with no faces -- emptied upstream: nothing to place on, not their bounds.
+        return _TriangleSoup.empty()
 
-    # Fallback: a flat quad on the top face of the bounding box.
+    # Fallback, for a prim with no mesh (a Cube, a Sphere): a flat quad on the top face of
+    # the bounding box.
     bbox_cache = UsdGeom.BBoxCache(0, [UsdGeom.Tokens.default_])
     bbox_range = bbox_cache.ComputeWorldBound(prim).ComputeAlignedRange()
     if bbox_range.IsEmpty():
@@ -341,6 +355,24 @@ class _PoissonGrid:
         self._grid.setdefault(self._key(pt), []).append((pt[0], pt[1], pt[2]))
 
 
+#: A row with Slope Min at or above this many degrees is placed with Darts even under Sampling:
+#: Tiles. Seen from above, a 45-degree face covers 0.7 of its area, a 60-degree one half.
+_TILES_STEEP = 45.0
+
+
+def _edge_reach(reach, own_half, gap):
+    """(reach, extra_scale) for an edge-to-edge _AvoidSet: *reach* (per point) plus the
+    candidate's *own_half* (its half size at Scale Max), measured at the candidate's scale.
+
+    The sampler adds each candidate's half spacing, 0.5 * gap at Scale Max and less below it
+    when Spacing Follows Scale is on; scaled by own_half / (0.5 * gap) it is the candidate's
+    own half size. With no spacing there is nothing to scale by, so Scale Max is used.
+    """
+    if gap > 0.0:
+        return reach, own_half / (0.5 * gap)
+    return reach + own_half, 1.0
+
+
 class _AvoidSet:
     """Points to keep away from -- a curve's samples, another scatter -- on a spatial hash.
 
@@ -350,9 +382,18 @@ class _AvoidSet:
     A *footprint* (`_Footprint`) adds the ground under meshes: a point there is near too.
     """
 
-    def __init__(self, points, distance, radii=None, extra_max=0.0, footprint=None):
+    def __init__(self, points, distance, radii=None, extra_max=0.0, footprint=None, edge=False,
+                 extra_scale=1.0):
+        """*edge*: the radii may be below zero, so a distance can be held edge to edge exactly.
+        *extra_scale*: each candidate's half spacing (which near() adds) is multiplied by this,
+        turning it into another size that grows with the candidate's scale the same way: its
+        half footprint, when it is footprint / spacing."""
         points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
         radii = np.zeros(len(points)) if radii is None else np.asarray(radii, dtype=np.float64)
+        self._edge = edge
+        self._extra_scale = extra_scale
+        extra_max *= extra_scale
+        self._extra_max = extra_max
         self._dist = distance + (float(radii.max()) if len(radii) else 0.0)
         self._base = distance
         # One cell spans the furthest a point can reach, so a query only ever looks one cell out.
@@ -366,6 +407,8 @@ class _AvoidSet:
     @property
     def active(self):
         """Whether anything can be near: a reach past zero, or ground to keep off."""
+        if self._edge:
+            return bool(len(self._points)) and self._dist + self._extra_max > 0.0
         return self._dist > 0.0 or self._footprint is not None
 
     def _key(self, pt):
@@ -382,12 +425,15 @@ class _AvoidSet:
 
     def _near_points(self, pts, extra, kdtree):
         out = np.zeros(len(pts), dtype=bool)
-        if self._dist <= 0.0 or not len(self._points) or not len(pts):
+        if not len(self._points) or not len(pts):
             return out
+        ext = np.maximum(extra, 0.0) * self._extra_scale
+        reach = self._dist + ext
+        if (self._dist <= 0.0 and not self._edge) or reach.max() <= 0.0:
+            return out
+        reach = np.maximum(reach, 0.0)
         if self._tree is None:
             self._tree = kdtree(self._points)
-        ext = np.maximum(extra, 0.0)
-        reach = self._dist + ext
         # Every pair within the widest reach, as arrays (_within), then each point held to its
         # own below: a ball query per point built a Python list each, 19 of GrassValley's 85 s
         # on the woodland vista. A hair wider, so the query's own rounding can't drop a point
@@ -398,7 +444,7 @@ class _AvoidSet:
         q, e = pts[owner], self._points[flat]
         d2 = (q[:, 0] - e[:, 0]) ** 2 + (q[:, 1] - e[:, 1]) ** 2 + (q[:, 2] - e[:, 2]) ** 2
         lim = reach[owner] * reach[owner]
-        bad = (d2 < lim) & (d2 < (self._base + self._radii[flat] + ext[owner]) ** 2)
+        bad = (d2 < lim) & (d2 < np.maximum(self._base + self._radii[flat] + ext[owner], 0.0) ** 2)
         out[owner[bad]] = True
         return out
 
@@ -407,13 +453,14 @@ class _AvoidSet:
             reach = np.asarray([self._base + max(extra, 0.0)])
             if self._footprint.near_many(np.asarray([pt], dtype=np.float64), reach, None)[0]:
                 return True
-        if self._dist <= 0.0:
+        extra = max(extra, 0.0) * self._extra_scale
+        reach = self._dist + extra
+        if (self._dist <= 0.0 and not self._edge) or reach <= 0.0:
             return False
         if self._grid is None:
             self._grid = {}
             for p, r in zip(self._points, self._radii):
                 self._grid.setdefault(self._key(p), []).append((p, r))
-        reach = self._dist + max(extra, 0.0)
         r = int(math.ceil(reach / self._cell))
         kx, ky, kz = self._key(pt)
         lim = reach * reach
@@ -422,7 +469,7 @@ class _AvoidSet:
                 for dz in range(-r, r + 1):
                     for ex, er in self._grid.get((kx + dx, ky + dy, kz + dz), ()):
                         d2 = (pt[0] - ex[0]) ** 2 + (pt[1] - ex[1]) ** 2 + (pt[2] - ex[2]) ** 2
-                        if d2 < lim and d2 < (self._base + er + max(extra, 0.0)) ** 2:
+                        if d2 < lim and d2 < max(self._base + er + extra, 0.0) ** 2:
                             return True
         return False
 
@@ -852,6 +899,55 @@ def _drop_onto(tree, v0s, v1s, v2s, ab, a, b, up_idx, k=8):
     return rows, pos, near[rows, pick]
 
 
+#: Each Scatter Points' last full layout, by its layer identifier: (its own params, (N, 3)
+#: positions, sizes or None, rows or None). Below a drag, it is dropped onto the ground as it
+#: is now instead of being scattered again (_kept_layout).
+_LAYOUTS: dict = {}
+#: The params Scatter Points writes itself: not part of what decides its layout.
+_OUTPUTS = frozenset(("readout", "mix_readout", "out_count", "out_prototypes"))
+
+
+def _own_params(node) -> tuple:
+    """Every param value of *node* that decides its layout, list rows included."""
+    return tuple((p.name, repr(p.value)) for p in chunk_core.iter_params_and_rows(node)
+                 if p.name not in _OUTPUTS and hasattr(p, "value"))
+
+
+def _keep_layout(node, positions, sizes, rows) -> None:
+    """Remember a full cook's layout, for the previews of a drag above it."""
+    _LAYOUTS[node.get_layer_identifier()] = (
+        _own_params(node), np.asarray(positions, dtype=np.float64).reshape(-1, 3),
+        None if sizes is None else np.asarray(sizes, dtype=np.float64),
+        None if rows is None else np.asarray(rows, dtype=np.int64))
+
+
+def _kept_layout(node, triangles, up_idx):
+    """(positions, normals, sizes, rows): the last full layout, each point dropped from above
+    onto the surface as it is now -- or None, to scatter afresh.
+
+    Below a drag (chunk.preview_cook): a ground being reshaped took the whole scatter again on
+    every step, seconds each, while the instances only need to stay on the ground until the
+    drag ends and the real scatter runs. Only while this chunk's own params are as they were:
+    a drag on its count or spacing has to scatter.
+    """
+    kept = _LAYOUTS.get(node.get_layer_identifier())
+    if kept is None or not len(triangles) or kept[0] != _own_params(node) or not chunk.preview_cook(node):
+        return None
+    try:
+        from scipy.spatial import cKDTree
+    except ImportError:
+        return None
+    _, positions, sizes, rows = kept
+    a, b = [i for i in range(3) if i != up_idx]
+    v0s, v1s, v2s = (np.asarray(v, dtype=np.float64) for v in (triangles.v0, triangles.v1, triangles.v2))
+    tree = cKDTree(((v0s + v1s + v2s) / 3.0)[:, [a, b]])
+    landed, pos, tri = _drop_onto(tree, v0s, v1s, v2s, positions[:, [a, b]], a, b, up_idx)
+    normals = np.asarray(triangles.n, dtype=np.float64)[tri]
+    normals /= np.maximum(np.linalg.norm(normals, axis=1), 1e-12)[:, None]
+    return (Vt.Vec3fArray.FromNumpy(pos.astype(np.float32)), Vt.Vec3fArray.FromNumpy(normals.astype(np.float32)),
+            None if sizes is None else sizes[landed].tolist(), None if rows is None else rows[landed])
+
+
 def _copies_reaching(cells, wide, cell, origin, unsquash, side, ia, ib):
     """The tile copies, as (M, 2) integer (ia, ib) indices, that reach any of a band's grid
     *cells* (keys ix * *wide* + iy, *cell* wide from *origin*), among the copies *ia* x *ib*
@@ -882,6 +978,101 @@ def _copies_reaching(cells, wide, cell, origin, unsquash, side, ia, ib):
     return np.stack([ia[0] + keys // len(ib), ib[0] + keys % len(ib)], axis=1)
 
 
+class _TileGround:
+    """What Sampling: Tiles reads of a ground, whatever the spacing: each triangle's slope band,
+    the grid cells each band's triangles cover and the box round them, and a KD-tree per band.
+
+    Kept on its _TriangleSoup (tile_ground), so scatters and rows on the same ground work it out
+    once. Worked out on every call, it was half of each call's cook on a 700 x 700 ground: about
+    0.5 s a row, seven rows a scatter on an island.
+    """
+
+    def __init__(self, triangles, up_idx):
+        a, b = [i for i in range(3) if i != up_idx]
+        self.a, self.b, self.up_idx = a, b, up_idx
+        v0s, v1s, v2s = (np.asarray(x, dtype=np.float64) for x in (triangles.v0, triangles.v1, triangles.v2))
+        self.v0s, self.v1s, self.v2s = v0s, v1s, v2s
+        normals_all = np.asarray(triangles.n, dtype=np.float64)
+        self.normals = normals_all
+        # Slope bands. Darts spaces instances along the surface, so a slope takes more of them per
+        # metre of ground: seen from above, the same spacing is shorter along the fall line, by the
+        # slope's cosine, and unchanged across it. So each band -- a range of slope and the way it
+        # faces -- lays the one tile squashed along its fall line by its cosine: on the slope its
+        # points then stand as far apart as the tile's do. Where bands meet, the 3D settle in
+        # _scatter_tiles takes out the pairs that come too close.
+        up = np.zeros(3)
+        up[up_idx] = 1.0
+        length = np.maximum(np.linalg.norm(normals_all, axis=1), 1e-12)
+        cos = np.clip(np.abs(normals_all @ up) / length, 0.0, 1.0)
+        slope = np.minimum(np.floor((1.0 - cos) / _TILE_BAND_STEP).astype(np.int64), _TILE_BANDS - 1)
+        # Which way it falls: the normal's lateral part, in _TILE_ASPECTS sectors (none when flat).
+        aspect = np.round(np.arctan2(normals_all[:, b], normals_all[:, a]) / (2.0 * math.pi) * _TILE_ASPECTS)
+        aspect = np.where(slope > 0, aspect.astype(np.int64) % _TILE_ASPECTS, 0)
+        band_of = slope * _TILE_ASPECTS + aspect
+        self.band_of = band_of
+        # The grid cells each band's triangles cover, so a band keeps only the tiled points near
+        # its own triangles: on hilly ground every band is spread across the whole terrain, and
+        # dropping every band's points over all of it was most of a valley's cook.
+        lat = np.stack((v0s[:, [a, b]], v1s[:, [a, b]], v2s[:, [a, b]]))
+        tri_lo, tri_hi = lat.min(axis=0), lat.max(axis=0)
+        origin = tri_lo.min(axis=0)
+        span = tri_hi.max(axis=0) - origin
+        cell = max(float(np.median((tri_hi - tri_lo).max(axis=1))), float(span.max()) / 4096.0, 1e-6)
+        first = np.floor((tri_lo - origin) / cell).astype(np.int64)
+        last = np.floor((tri_hi - origin) / cell).astype(np.int64)
+        wide = int(last[:, 1].max()) + 2
+        per = (last[:, 0] - first[:, 0] + 1) * (last[:, 1] - first[:, 1] + 1)
+        owner = np.repeat(np.arange(len(per)), per)
+        within = np.arange(int(per.sum())) - np.repeat(np.cumsum(per) - per, per)
+        rows_b = np.repeat(last[:, 1] - first[:, 1] + 1, per)
+        covered = (np.repeat(first[:, 0], per) + within // rows_b) * wide + np.repeat(first[:, 1], per) + within % rows_b
+        tall = int(last[:, 0].max()) + 2
+        self.origin, self.cell, self.wide, self.tall = origin, cell, wide, tall
+        # The covered cells grouped by band once, and each band's raised on a grid of flags: the
+        # flags give its cells sorted and without repeats (as np.unique did, band by band over
+        # every covered cell).
+        flags = np.zeros(tall * wide, dtype=bool)
+        cell_band = band_of[owner]
+        by_band = np.argsort(cell_band, kind="stable")
+        all_bands = np.unique(band_of)
+        band_from = np.searchsorted(cell_band[by_band], all_bands)
+        band_to = np.searchsorted(cell_band[by_band], all_bands, side="right")
+        # Each band's triangles, ascending, as one run of a sort by band: picking them out with
+        # band_of == band scanned every triangle once per band, about fifty bands.
+        tri_by_band = np.argsort(band_of, kind="stable")
+        tri_from = np.searchsorted(band_of[tri_by_band], all_bands)
+        tri_to = np.searchsorted(band_of[tri_by_band], all_bands, side="right")
+        self._members = {}
+        #: {band: (its cells, sorted, the low and high corners of its triangles' box)}
+        self.bands = {}
+        for band, lo_at, hi_at, t_lo, t_hi in zip(all_bands.tolist(), band_from.tolist(), band_to.tolist(),
+                                                  tri_from.tolist(), tri_to.tolist()):
+            sel = tri_by_band[t_lo:t_hi]
+            self._members[band] = sel
+            flags[:] = False
+            flags[covered[by_band[lo_at:hi_at]]] = True
+            # The box of its corners: each triangle's own box already holds its three.
+            self.bands[band] = (np.flatnonzero(flags), tri_lo[sel].min(axis=0), tri_hi[sel].max(axis=0))
+        self._trees = {}
+
+    def flags(self, band):
+        """A grid of flags, raised on *band*'s cells: "is this point near the band" as a lookup."""
+        flags = np.zeros(self.tall * self.wide, dtype=bool)
+        flags[self.bands[band][0]] = True
+        return flags
+
+    def band_triangles(self, band, kdtree):
+        """(indices, KD-tree of their lateral centres, v0, v1, v2) of *band*'s triangles, built
+        on first use with *kdtree* (scipy's cKDTree): a point lands only on its own band."""
+        found = self._trees.get(band)
+        if found is None:
+            idx = self._members[band]
+            v0, v1, v2 = self.v0s[idx], self.v1s[idx], self.v2s[idx]
+            found = (idx, kdtree(((v0 + v1 + v2) / 3.0)[:, [self.a, self.b]]), v0, v1, v2)
+            self._trees[band] = found
+        return found
+
+
 def _scatter_tiles(triangles, count, rng, spacing, scale_rng, scale_lo, scale_hi, bias,
                    mask=None, avoid=None, vary=True, up_idx=2):
     """Sampling: Tiles. _scatter_sized's spacing rules, from a precomputed tile instead of
@@ -908,54 +1099,15 @@ def _scatter_tiles(triangles, count, rng, spacing, scale_rng, scale_lo, scale_hi
                               mask=mask, avoid=avoid, vary=vary)
     tile_seed = rng.getrandbits(63)
     gen = np.random.default_rng(scale_rng.getrandbits(63))
-    a, b = [i for i in range(3) if i != up_idx]
-    v0s, v1s, v2s = (np.asarray(x, dtype=np.float64) for x in (triangles.v0, triangles.v1, triangles.v2))
-    normals_all = np.asarray(triangles.n, dtype=np.float64)
-    # Slope bands. Darts spaces instances along the surface, so a slope takes more of them per
-    # metre of ground: seen from above, the same spacing is shorter along the fall line, by the
-    # slope's cosine, and unchanged across it. So each band -- a range of slope and the way it
-    # faces -- lays the one tile squashed along its fall line by its cosine: on the slope its
-    # points then stand as far apart as the tile's do. Where bands meet, the 3D settle below
-    # takes out the pairs that come too close.
+    ground = triangles.tile_ground(up_idx)
+    a, b = ground.a, ground.b
+    v0s, normals_all = ground.v0s, ground.normals
+    origin, cell, wide, tall = ground.origin, ground.cell, ground.wide, ground.tall
+    # The one tile each slope band lays, squashed along its fall line (see _TileGround).
     side, tile_ab, tile_sc, _ = _blue_tile(tile_seed, unit, r_lo, r_hi, scale_lo, scale_hi, bias, vary, spacing)
-    up = np.zeros(3)
-    up[up_idx] = 1.0
-    length = np.maximum(np.linalg.norm(normals_all, axis=1), 1e-12)
-    cos = np.clip(np.abs(normals_all @ up) / length, 0.0, 1.0)
-    slope = np.minimum(np.floor((1.0 - cos) / _TILE_BAND_STEP).astype(np.int64), _TILE_BANDS - 1)
-    # Which way it falls: the normal's lateral part, in _TILE_ASPECTS sectors (none when flat).
-    aspect = np.round(np.arctan2(normals_all[:, b], normals_all[:, a]) / (2.0 * math.pi) * _TILE_ASPECTS)
-    aspect = np.where(slope > 0, aspect.astype(np.int64) % _TILE_ASPECTS, 0)
-    band_of = slope * _TILE_ASPECTS + aspect
-    # The grid cells each band's triangles cover, so a band keeps only the tiled points near
-    # its own triangles: on hilly ground every band is spread across the whole terrain, and
-    # dropping every band's points over all of it was most of a valley's cook.
-    lat = np.stack((v0s[:, [a, b]], v1s[:, [a, b]], v2s[:, [a, b]]))
-    tri_lo, tri_hi = lat.min(axis=0), lat.max(axis=0)
-    origin = tri_lo.min(axis=0)
-    span = tri_hi.max(axis=0) - origin
-    cell = max(float(np.median((tri_hi - tri_lo).max(axis=1))), float(span.max()) / 4096.0, 1e-6)
-    first, last = np.floor((tri_lo - origin) / cell).astype(np.int64), np.floor((tri_hi - origin) / cell).astype(np.int64)
-    wide = int(last[:, 1].max()) + 2
-    per = (last[:, 0] - first[:, 0] + 1) * (last[:, 1] - first[:, 1] + 1)
-    owner = np.repeat(np.arange(len(per)), per)
-    within = np.arange(int(per.sum())) - np.repeat(np.cumsum(per) - per, per)
-    rows_b = np.repeat(last[:, 1] - first[:, 1] + 1, per)
-    covered = (np.repeat(first[:, 0], per) + within // rows_b) * wide + np.repeat(first[:, 1], per) + within % rows_b
-    # The covered cells grouped by band once, and each band's raised on a grid of flags: the
-    # flags give its cells sorted and without repeats (as np.unique did, band by band over every
-    # covered cell) and answer "is this point near the band" as a lookup rather than a search.
-    tall = int(last[:, 0].max()) + 2
-    flags = np.zeros(tall * wide, dtype=bool)
-    cell_band = band_of[owner]
-    by_band = np.argsort(cell_band, kind="stable")
-    all_bands = np.unique(band_of)
-    band_from = np.searchsorted(cell_band[by_band], all_bands)
-    band_to = np.searchsorted(cell_band[by_band], all_bands, side="right")
-    band_span = dict(zip(all_bands.tolist(), zip(band_from.tolist(), band_to.tolist())))
     # Per band, the tile laid over its own triangles' footprint: (band, ab, sc).
     laid = []
-    for band in np.unique(band_of).tolist():
+    for band, (cells, lo, hi) in ground.bands.items():
         s, q = divmod(band, _TILE_ASPECTS)
         # The band's flattest cosine: squashed no further than its gentlest slope needs, so
         # nothing in it lands closer than its spacing along the surface.
@@ -964,12 +1116,6 @@ def _scatter_tiles(triangles, count, rng, spacing, scale_rng, scale_lo, scale_hi
         fall = np.array([math.cos(phi), math.sin(phi)])
         squash = np.eye(2) - (1.0 - k) * np.outer(fall, fall)
         unsquash = np.eye(2) - (1.0 - 1.0 / k) * np.outer(fall, fall)
-        sel = band_of == band
-        flags[:] = False
-        flags[covered[by_band[slice(*band_span[band])]]] = True
-        cells = np.flatnonzero(flags)
-        corners = np.concatenate((v0s[sel], v1s[sel], v2s[sel]))[:, [a, b]]
-        lo, hi = corners.min(axis=0), corners.max(axis=0)
         # Every copy of the tile that overlaps the band's footprint, found in the tile's own
         # (unsquashed) frame, in a fixed order.
         box = np.array([[lo[0], lo[1]], [hi[0], lo[1]], [lo[0], hi[1]], [hi[0], hi[1]]]) @ unsquash.T
@@ -981,7 +1127,7 @@ def _scatter_tiles(triangles, count, rng, spacing, scale_rng, scale_lo, scale_hi
         # Near the band's own cells, then inside its box: the same points as box-then-cells.
         at = np.floor((ab - origin) / cell).astype(np.int64)
         near = (at[:, 0] >= 0) & (at[:, 0] < tall) & (at[:, 1] >= 0) & (at[:, 1] < wide)
-        near[near] = flags[at[near, 0] * wide + at[near, 1]]
+        near[near] = ground.flags(band)[at[near, 0] * wide + at[near, 1]]
         ab, sc = ab[near], sc[near]
         inside = np.all((ab >= lo) & (ab <= hi), axis=1)
         laid.append((band, ab[inside], sc[inside]))
@@ -993,18 +1139,16 @@ def _scatter_tiles(triangles, count, rng, spacing, scale_rng, scale_lo, scale_hi
     # Drawn for every point before the blocks split, so the result is the same on any machine.
     roll = gen.random(len(ab))
     rank = gen.random(len(ab))
-    # A tree per band, of its triangles' lateral centres: a point lands only on its band.
-    trees = {}
-    for band in np.unique(band_pt).tolist():
-        idx = np.flatnonzero(band_of == band)
-        trees[band] = (idx, cKDTree(((v0s[idx] + v1s[idx] + v2s[idx]) / 3.0)[:, [a, b]]))
+    # A tree per band, of its triangles' lateral centres: a point lands only on its band. Built
+    # here, before the threads start, so each is built once.
+    trees = {band: ground.band_triangles(band, cKDTree) for band in np.unique(band_pt).tolist()}
     _warm_lookups(mask, avoid, v0s[:1], cKDTree)
     many = getattr(getattr(mask, "__self__", None), "sample_many", None)
 
     def block(job):
         band, sel = job
-        idx, tree = trees[band]
-        rows, pos, tri = _drop_onto(tree, v0s[idx], v1s[idx], v2s[idx], ab[sel], a, b, up_idx)
+        idx, tree, v0, v1, v2 = trees[band]
+        rows, pos, tri = _drop_onto(tree, v0, v1, v2, ab[sel], a, b, up_idx)
         rows, tri = sel[rows], idx[tri]
         ok = np.ones(len(rows), dtype=bool)
         if mask is not None:
@@ -1763,6 +1907,10 @@ class _NearestWeight:
     Both halves are array work. Building the grid a vertex at a time, each one first
     transformed to world space through Gf, took tens of seconds on a scanned mesh -- and it
     happens on every cook, so a Scatter Brush upstream paid it on every stroke.
+
+    The grid's cells are filled on first use: with scipy the KD-tree answers every lookup and
+    they are never read. Filled on every build, they were split into a list per cell -- about
+    200,000 on a 700 x 700 ground, 1.6 s of an island's two scatters.
     """
 
     __slots__ = ("_points", "_weights", "_origin", "_cell", "_cells", "_neighbourhood", "_tree")
@@ -1776,11 +1924,7 @@ class _NearestWeight:
         divisions = _lookup_divisions(len(self._points))
         self._origin = low
         self._cell = span / divisions
-
-        keys = self._keys(self._points)
-        order = np.argsort(keys, kind="stable")
-        unique, starts = np.unique(keys[order], return_index=True)
-        self._cells = dict(zip(unique.tolist(), np.split(np.arange(len(keys))[order], starts[1:])))
+        self._cells = None  # {cell id: its vertices}, filled on first use (_nearby)
         # A cell's 27-neighbourhood, merged on first use. Candidates cluster -- a scatter
         # makes many of them in the same region -- so the merge is paid once per cell rather
         # than once per query, which is where the concatenation cost would otherwise land.
@@ -1800,6 +1944,11 @@ class _NearestWeight:
     def _nearby(self, key):
         merged = self._neighbourhood.get(key)
         if merged is None:
+            if self._cells is None:
+                keys = self._keys(self._points)
+                order = np.argsort(keys, kind="stable")
+                unique, starts = np.unique(keys[order], return_index=True)
+                self._cells = dict(zip(unique.tolist(), np.split(np.arange(len(keys))[order], starts[1:])))
             parts = [self._cells[k] for k in key + _KEY_OFFSETS if k in self._cells]
             merged = np.concatenate(parts) if parts else _NO_INDICES
             self._neighbourhood[key] = merged
@@ -2452,6 +2601,8 @@ class _Proto:
     scale_mult: float = 1.0
     label: str = ""
     path: str = ""
+    #: The Prototypes row it came from, for that row's rules. -1 for the fallback cube.
+    row: int = -1
     bmin: Gf.Vec3f = field(default_factory=lambda: Gf.Vec3f(-0.5, -0.5, -0.5))
     bmax: Gf.Vec3f = field(default_factory=lambda: Gf.Vec3f(0.5, 0.5, 0.5))
     scale: Gf.Vec3f = field(default_factory=lambda: Gf.Vec3f(1, 1, 1))
@@ -2566,6 +2717,7 @@ def _resolve_prototypes(node, scratch_stage, missing=None):
                             weight=weight,
                             scale_mult=scale_mult,
                             label=_proto_label(path, expanded),
+                            row=i,
                         )
                     )
     if len(protos) > _MAX_PROTOTYPES:
@@ -2578,6 +2730,283 @@ def _resolve_prototypes(node, scratch_stage, missing=None):
     for p in protos:
         p.weight /= per_source[p.src_path]
     return protos
+
+
+#: A row's Slope Max at this or over sets no limit of its own.
+_NO_SLOPE_LIMIT = 180.0
+
+
+@dataclass
+class _RowRules:
+    """One Prototypes row's own rules: where its prototypes may land, how far apart, and which
+    rows above it they keep away from or stay near."""
+
+    index: int = 0
+    text: str = ""
+    fields: tuple = ()
+    slope_min: float = 0.0
+    slope_max: float = _NO_SLOPE_LIMIT
+    spacing: float = 0.0
+    away: tuple = ()
+    away_distance: float = 0.0
+    near: tuple = ()
+    near_radius: float = 3.0
+
+    def same(self, other) -> bool:
+        """Whether *other* has the same rules: consecutive rows that do share one pass."""
+        keys = ("fields", "slope_min", "slope_max", "spacing", "away", "away_distance", "near", "near_radius")
+        return all(getattr(self, k) == getattr(other, k) for k in keys)
+
+    @property
+    def active(self):
+        """Whether the row has a rule: then it is placed in a pass of its own."""
+        return bool(self.fields or self.slope_min > 0.0 or self.slope_max < _NO_SLOPE_LIMIT
+                    or self.spacing > 0.0 or self.away or self.near)
+
+
+def _names(text):
+    """The names in a comma- or space-separated list."""
+    return tuple(t for t in re.split(r"[\s,]+", (text or "").strip()) if t)
+
+
+#: The row params Rules Per Row shows and hides.
+_RULE_PARAMS = ("rule_fields", "rule_slope_min", "rule_slope_max", "rule_spacing", "rule_away",
+                "rule_away_distance", "rule_near", "rule_near_radius")
+
+
+def _on_row_rules_changed(owner, notice, sender):
+    """Show the rule params in every row only while Rules Per Row is on."""
+    chunk_obj = owner.get_chunk()
+    rows = chunk_obj.get_param("prototypes") if chunk_obj else None
+    if rows is None:
+        return
+    for name in _RULE_PARAMS:
+        _set_hidden(rows.get_param(name), not owner.value)
+
+
+def _row_rules(node):
+    """Each Prototypes row's rules, by row index. Read whether Rules Per Row is on or not: the
+    caller decides what an off switch with rules set means."""
+    rows = node.get_param("prototypes", chunk.is_inst(chunk.ListGroup))
+    if rows is None:
+        return {}
+    out = {}
+    for i in range(min(rows.size, len(rows.get_my_params()))):
+        def get(name, default, i=i):
+            param = rows.get_indexed_param(name, i)
+            return default if param is None or param.value is None else param.value
+
+        out[i] = _RowRules(
+            index=i,
+            text=str(get("proto_path", "")).strip(),
+            fields=_names(get("rule_fields", "")),
+            slope_min=float(get("rule_slope_min", 0.0)),
+            slope_max=float(get("rule_slope_max", _NO_SLOPE_LIMIT)),
+            spacing=max(0.0, float(get("rule_spacing", 0.0))),
+            away=_names(get("rule_away", "")),
+            away_distance=max(0.0, float(get("rule_away_distance", 0.0))),
+            near=_names(get("rule_near", "")),
+            near_radius=max(0.0, float(get("rule_near_radius", 3.0))),
+        )
+    return out
+
+
+class _AvoidEither:
+    """Near either of two avoid sets: the chunk's Keep Away From and a row's own."""
+
+    def __init__(self, a, b):
+        self._a, self._b = a, b
+
+    @property
+    def active(self):
+        return self._a.active or self._b.active
+
+    def near_many(self, pts, extra, kdtree):
+        return self._a.near_many(pts, extra, kdtree) | self._b.near_many(pts, extra, kdtree)
+
+    def near(self, pt, extra=0.0):
+        return self._a.near(pt, extra) or self._b.near(pt, extra)
+
+
+@dataclass
+class _RowPass:
+    """What every row's pass shares: the chunk's own settings, which a row's rules narrow."""
+
+    world_up: Gf.Vec3f
+    spacing: float
+    auto_spacing: bool
+    foot: list  # each prototype's widest lateral size at Scale Max
+    scale_min: float
+    scale_max: float
+    bias: float
+    vary: bool
+    mask: object  # the chunk's Density Field and Grow Near
+    avoid: object  # the chunk's Keep Away From
+    surface: object
+    notes: list
+    per_area: bool = False  # the count is a Density per m²: a row's share follows its ground
+    tiles: bool = False  # Sampling: Tiles, used for a pass that can (spacing, nothing past 90°)
+    up_idx: int = 2
+
+
+def _matching(tokens, protos, rules, members):
+    """The prototypes among *members* a row's Keep Away From or Stay Near names: by the
+    row's Prim text as typed, or by the prim each prototype came from (globs work)."""
+    out = []
+    for k in members:
+        p = protos[k]
+        typed = rules[p.row].text if p.row in rules else ""
+        if any(t == typed or fnmatch.fnmatchcase(p.src_path, t) for t in tokens):
+            out.append(k)
+    return out
+
+
+def _scatter_by_rows(triangles, protos, rules, total, seed, cfg):
+    """Place each Prototypes row that has rules in a pass of its own, in row order, and the
+    rows without rules together in one pass where the first of them is. Consecutive rows with
+    the same rules share a pass: one layer of several assets, each with its own Mix and Scale.
+
+    A row's rules narrow the chunk's: its Fields multiply the Density Field, its Slope band
+    sits inside Max Slope, its Keep Away From adds to the chunk's. Its share of *total* is
+    its Mix %, as when no row has rules; its Spacing can leave it with fewer. With a Density
+    per m², the share is of the ground the row's slope band and Stay Near leave it, so a row
+    on a few steep faces gets the density asked for there, not the whole surface's count.
+
+    Rows in different passes keep the chunk's spacing from each other, as rows in one pass
+    do: their footprints apart with Auto Spacing, Spacing apart without it, free at 0. So grass
+    placed after rocks doesn't grow inside them. A row's own Spacing is only between its own.
+
+    Returns positions and normals (Vt.Vec3fArray), the scales drawn (a list) and each
+    instance's prototype index (an int array).
+    """
+    groups = []  # (rules or None, prototype indices)
+    shared = []
+    for k, p in enumerate(protos):
+        rule = rules.get(p.row)
+        if rule is None or not rule.active:
+            if not shared:
+                groups.append((None, shared))
+            shared.append(k)
+        elif groups and groups[-1][0] is not None and groups[-1][0].same(rule):
+            groups[-1][1].append(k)
+        else:
+            groups.append((rule, [k]))
+
+    quota = _quota([p.weight for p in protos], total)
+    foot = np.asarray(cfg.foot, dtype=np.float64)
+    pos_parts, nrm_parts, scales, assign = [], [], [], []
+    placed = {}  # prototype index -> (points, radii)
+    spaced = []  # (points, half spacing) of every pass so far
+    all_area = float(np.sum(triangles.areas())) if cfg.per_area and len(triangles) else 0.0
+
+    def placed_by(tokens):
+        ks = _matching(tokens, protos, rules, list(placed))
+        if not ks:
+            return np.zeros((0, 3)), np.zeros(0)
+        return (np.concatenate([placed[k][0] for k in ks]), np.concatenate([placed[k][1] for k in ks]))
+
+    for g, (rule, members) in enumerate(groups):
+        count = sum(quota[k] for k in members)
+        widest = float(foot[members].max()) if members else 0.0
+        gap = max(widest, 1e-6) if cfg.auto_spacing else cfg.spacing
+        tris, mask, avoid = triangles, cfg.mask, cfg.avoid
+        if rule is not None:
+            label = f"row {rule.index + 1}"
+            if rule.spacing > 0.0:
+                gap = rule.spacing
+            if rule.slope_min > 0.0 or rule.slope_max < _NO_SLOPE_LIMIT:
+                keep = triangles.slope_mask(cfg.world_up, rule.slope_max)
+                if rule.slope_min > 0.0:
+                    keep &= ~triangles.slope_mask(cfg.world_up, rule.slope_min)
+                tris = triangles.select(keep)
+            hooks = [mask]
+            for name in rule.fields:
+                hook = _density_mask(cfg.surface, name)
+                if hook is None:
+                    cfg.notes.append(f"{label}: no {name} field on the surface, so none placed")
+                    count = 0
+                hooks.append(hook)
+            if rule.near:
+                pts, _ = placed_by(rule.near)
+                if not len(pts):
+                    cfg.notes.append(f"{label}: nothing above it to stay near, so none placed")
+                    count = 0
+                else:
+                    near = proximity.Proximity(pts, None, radius=rule.near_radius, outside=0.0,
+                                               up=tuple(cfg.world_up))
+                    tris = tris.select(near.within_reach(*_centres(tris)))
+                    hooks.append(near.sample)
+            mask = _combine_masks(*hooks)
+            if rule.away:
+                pts, rad = placed_by(rule.away)
+                if len(pts):
+                    # Edge to edge: the candidate's own half footprint, at its own scale.
+                    # The sampler hands over its half spacing, which grows with scale as the
+                    # footprint does (Spacing Follows Scale), so footprint / spacing turns
+                    # one into the other.
+                    reach, ratio = _edge_reach(rad + rule.away_distance, 0.5 * widest, gap)
+                    own = _AvoidSet(pts, 0.0, reach, extra_max=gap * 0.5, edge=True, extra_scale=ratio)
+                    avoid = own if avoid is None else _AvoidEither(avoid, own)
+                elif not _matching(rule.away, protos, rules, range(len(protos))):
+                    cfg.notes.append(f"{label}: Keep Away From names no row")
+                elif not _matching(rule.away, protos, rules, list(placed)):
+                    cfg.notes.append(f"{label}: Keep Away From names a row placed after it; "
+                                     "rows are placed in order, so move that row above")
+            if cfg.per_area and all_area > 0.0 and tris is not triangles:
+                count = int(round(count * float(np.sum(tris.areas())) / all_area))
+        # The chunk's half spacing for this pass, at Scale Max.
+        own_half = 0.5 * (widest if cfg.auto_spacing else cfg.spacing)
+        if spaced:
+            pts = np.concatenate([q for q, _ in spaced])
+            half = np.concatenate([h for _, h in spaced])
+            # This row's half spacing at each candidate's own scale, as for Keep Away From.
+            reach, ratio = _edge_reach(half, own_half, gap)
+            if len(pts) and (half.max(initial=0.0) > 0.0 or own_half > 0.0):
+                before = _AvoidSet(pts, 0.0, reach, extra_max=gap * 0.5, edge=True, extra_scale=ratio)
+                if before.active:
+                    avoid = before if avoid is None else _AvoidEither(avoid, before)
+        if count <= 0 or not len(tris):
+            continue
+        # Tiles reads the ground from above, and sees little of a steep face: a row only on
+        # faces steeper than _TILES_STEEP (cliff pieces) is placed with Darts, which spaces
+        # instances along the face itself. Any other row keeps the Sampling chosen.
+        steep = rule is not None and rule.slope_min >= _TILES_STEEP
+        place = _scatter_tiles if cfg.tiles and gap > 0.0 and not steep else _scatter_sized
+        extra = {"up_idx": cfg.up_idx} if place is _scatter_tiles else {}
+        pos, nrm, drawn = place(
+            tris, count, random.Random(seed + 7919 * g), gap, random.Random(seed + 13 + 7919 * g),
+            cfg.scale_min, cfg.scale_max, cfg.bias, mask=mask, avoid=avoid, vary=cfg.vary, **extra)
+        n = len(drawn)
+        if not n:
+            continue
+        which = np.repeat(np.asarray(members), _quota([protos[k].weight for k in members], n))
+        np.random.default_rng(seed + 31 + g).shuffle(which)
+        pts = np.asarray(pos, dtype=np.float64).reshape(-1, 3)
+        # Half the instance's footprint at the scale it drew: Keep Away From measures edge to edge.
+        radii = 0.5 * foot[which] * np.asarray(drawn, dtype=np.float64) / max(cfg.scale_max, 1e-9)
+        for k in members:
+            sel = which == k
+            placed[k] = (pts[sel], radii[sel])
+        scale_share = np.asarray(drawn, dtype=np.float64) / max(cfg.scale_max, 1e-9) if cfg.vary else np.ones(n)
+        spaced.append((pts, radii if cfg.auto_spacing else 0.5 * cfg.spacing * scale_share))
+        pos_parts.append(pts)
+        nrm_parts.append(np.asarray(nrm, dtype=np.float64).reshape(-1, 3))
+        scales.extend(drawn)
+        assign.append(which)
+
+    if not pos_parts:
+        return Vt.Vec3fArray(), Vt.Vec3fArray(), [], np.zeros(0, dtype=np.int64)
+    return (Vt.Vec3fArray.FromNumpy(np.concatenate(pos_parts).astype(np.float32)),
+            Vt.Vec3fArray.FromNumpy(np.concatenate(nrm_parts).astype(np.float32)),
+            scales, np.concatenate(assign).astype(np.int64))
+
+
+def _centres(tris):
+    """Each triangle's centre and the distance to its furthest corner: what a reach test needs."""
+    v0, v1, v2 = (np.asarray(v, dtype=np.float64) for v in (tris.v0, tris.v1, tris.v2))
+    centre = (v0 + v1 + v2) / 3.0
+    size = np.max([np.linalg.norm(v - centre, axis=1) for v in (v0, v1, v2)], axis=0)
+    return centre, size
 
 
 def _topmost(paths):
@@ -3131,6 +3560,65 @@ def _hash_prims(stage, paths, prune_instancers=False, primvar=None) -> str:
     return h.hexdigest()
 
 
+def _hash_value(h, value) -> None:
+    """Feed one authored value to *h*: arrays by their bytes, anything else by its repr."""
+    try:
+        arr = np.asarray(value)
+    except Exception:  # noqa: BLE001 - not array-like: its repr will do
+        arr = None
+    if arr is not None and arr.dtype != object:
+        h.update(arr.tobytes())
+    else:
+        h.update(repr(value).encode())
+
+
+def _hash_prototype(root) -> str:
+    """A digest of what the stage's own layers say about a prototype: every spec under it,
+    in every layer of the stack (the chunk layers, the file's sublayers).
+
+    A prototype built by chunks in the network has no asset file for _layer_stamps to stamp,
+    and its size sets the spacing, so a change to it must cook the scatter again. Read off
+    the layers, not the composed stage: a library is often deactivated so it doesn't render,
+    and USD composes nothing under an inactive prim -- the scatter's own reference composes
+    it again. What an asset file holds is left to _layer_stamps, so a heavy asset is never
+    hashed. An internal reference is followed to the prim it names.
+    """
+    h = hashlib.blake2b(digest_size=16)
+    layers = root.GetStage().GetLayerStack(includeSessionLayers=True)
+    pending, seen = [root.GetPath()], set()
+    while pending:
+        path = pending.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        h.update(f"|{path}".encode())
+        for layer in layers:
+            if not layer.GetPrimAtPath(path):
+                continue
+            h.update(b"@")  # not the identifier: a chunk's layer is anonymous, new each session
+            spec_paths = []
+            layer.Traverse(path, spec_paths.append)
+            # Sorted: a diff cook leaves the specs in another order than a fresh cook.
+            for spec_path in sorted(spec_paths, key=str):
+                spec = layer.GetObjectAtPath(spec_path)
+                if spec is None:
+                    continue
+                h.update(str(spec_path).encode())
+                if isinstance(spec, Sdf.AttributeSpec):
+                    if spec.HasDefaultValue():
+                        _hash_value(h, spec.default)
+                    for time in layer.ListTimeSamplesForPath(spec_path):
+                        h.update(repr(time).encode())
+                        _hash_value(h, layer.QueryTimeSample(spec_path, time))
+                elif isinstance(spec, Sdf.PrimSpec):
+                    h.update(f"{spec.specifier}:{spec.typeName}:{spec.active}".encode())
+                    for ref in spec.referenceList.GetAddedOrExplicitItems():
+                        h.update(repr(ref).encode())
+                        if not ref.assetPath and not ref.primPath.isEmpty:
+                            pending.append(ref.primPath)
+    return h.hexdigest()
+
+
 def _layer_stamps(prim) -> list:
     """Size and mtime of every file the prim's references and payloads reach, transitively --
     its asset file, the files that one references, and on. A re-exported asset misses.
@@ -3158,7 +3646,8 @@ def _layer_stamps(prim) -> list:
 
 def cache_key(node):
     """The cook cache's key beyond the params: the surface, its density field, what Keep
-    Away From and Grow Near read, the painted points, and each prototype's asset files."""
+    Away From and Grow Near read, the painted points, and each prototype's asset files and
+    geometry."""
     stage = node.get_stage()
     if not stage:
         return None
@@ -3167,11 +3656,15 @@ def cache_key(node):
     surfaces = node.get_param("surface_prim").resolve_paths()[:1]
     return (
         ("surface", _hash_prims(scratch, surfaces, primvar=node.get_param("density_primvar").value or None)),
+        ("fields", tuple(_hash_prims(scratch, surfaces, primvar=name)
+                         for name in sorted({f for r in _row_rules(node).values() for f in r.fields}))
+         if node.get_param("row_rules").value else ()),
         ("avoid", _hash_prims(scratch, paths("avoid_prims"))),
         ("near", _hash_prims(scratch, paths("near_prims"), prune_instancers=True)),
         ("placed", _hash_prims(scratch, paths("points_prim")), _hash_painted(scratch, paths("points_prim"))),
         ("prototypes", tuple(
-            (p.src_path, repr(p.variants), _layer_stamps(scratch.GetPrimAtPath(p.src_path)))
+            (p.src_path, repr(p.variants), _layer_stamps(scratch.GetPrimAtPath(p.src_path)),
+             _hash_prototype(scratch.GetPrimAtPath(p.src_path)))
             for p in _resolve_prototypes(node, scratch) if scratch.GetPrimAtPath(p.src_path)
         )),
     )
@@ -3276,6 +3769,19 @@ def execute(node):
     _migrate_legacy_proto(node)
     missing: list[str] = []
     specs = _resolve_prototypes(node, scratch_stage, missing)
+    rules = _row_rules(node)
+    rule_notes = []
+    if not node.get_param("row_rules").value:
+        if any(r.active for r in rules.values()):
+            rule_notes.append("rows have rules, but Rules Per Row is off")
+        rules = {}
+    elif any(r.active for r in rules.values()):
+        # Row passes place over a surface; the other modes place where they are told.
+        mode = node.get_param("scatter_mode", is_s).value
+        if mode != "Surface":
+            rule_notes.append(f"row rules apply to Surface scattering, not {mode}")
+        elif node.get_param("points_prim").value:
+            rule_notes.append("row rules apply to Surface scattering, not to Painted Points")
     # A script's chunk cooks once before it is wired (chunk_scene.place), when the surface
     # and prototypes it names are above it in a moment but not yet: scattering then placed
     # nothing, and said "surface prim not found" for a network that was right -- every
@@ -3318,6 +3824,7 @@ def execute(node):
     points_input = node.get_param("points_prim").value
     notes = [n for n in (_painted_points_problem(scratch_stage, points_input),
                          _density_problem(surface_prim, node.get_param("density_primvar").value)) if n]
+    notes += rule_notes
     placed, placed_normals = _painted_points(scratch_stage, points_input, world_up)
     placed_ids = _painted_ids(scratch_stage, points_input, len(placed))
     placed_toward, placed_scale = _painted_extras(scratch_stage, points_input, len(placed))
@@ -3357,6 +3864,7 @@ def execute(node):
         # can end up turned any way within the lattice cell.
         foot_a = foot_b = 0.0
         height = 0.0
+        foot_each = []  # each prototype's widest lateral size, for a row's own spacing
         for proto, q in zip(protos, base_quats):
             corners = proto.corners(scale_max * proto.scale_mult)
             w, d = _lateral_size(corners, q, axis_vec[lat_a], axis_vec[lat_b])
@@ -3368,12 +3876,15 @@ def execute(node):
                 w = d = diag
             foot_a = max(foot_a, w)
             foot_b = max(foot_b, d)
+            foot_each.append(max(w, d))
             lo_u, hi_u = _extent_along(corners, q, world_up)
             height = max(height, hi_u - lo_u)
 
+        chunk_spacing = spacing
         if auto_spacing and scatter_mode != "Stack":
             # Centre-to-centre >= the largest instance's footprint -> no overlap.
             spacing = max(foot_a, foot_b, 1e-6)
+        by_rows = None  # each instance's prototype, when the rows' rules placed them
 
         if scatter_mode != "Stack" and points_input:
             # Hand-placed: the user said where. No sampling, no spacing, no slope filter --
@@ -3414,6 +3925,7 @@ def execute(node):
             # Surface -- slope pre-filters the triangle set (correct area weighting,
             # no wasted samples). The paint mask, being per-point, will instead be
             # passed as the `mask=` hook above.
+            kept = _kept_layout(node, triangles, up_idx)
             surf_tris = triangles.select(triangles.slope_mask(world_up, max_slope))
             if near is not None and near_outside <= 0.0 and len(surf_tris):
                 # Grow Near with nothing beyond reach: a triangle no source reaches can never
@@ -3438,7 +3950,19 @@ def execute(node):
                                   footprint=_avoid_footprint(scratch_stage, avoid_paths, up_idx))
                 if not avoid.active:
                     avoid = None
-            if len(surf_tris) and sampling == "Tiles" and spacing > 0 and max_slope <= 90.0:
+            if kept is not None:
+                # Below a drag: the last layout, on the ground as it is now.
+                positions, normals, sizes, by_rows = kept
+            elif len(surf_tris) and any(r.active for r in rules.values()):
+                # A row with rules of its own: each such row is placed in its own pass, with
+                # the chunk's Sampling where the pass allows it.
+                cfg = _RowPass(world_up, chunk_spacing, auto_spacing, foot_each, scale_min, scale_max,
+                               scale_bias, size_spacing, mask, avoid, surface_prim, notes,
+                               per_area=density_per_m2 > 0.0,
+                               tiles=sampling == "Tiles" and max_slope <= 90.0, up_idx=up_idx)
+                positions, normals, sizes, by_rows = _scatter_by_rows(surf_tris, protos, rules, max_count,
+                                                                      seed, cfg)
+            elif len(surf_tris) and sampling == "Tiles" and spacing > 0 and max_slope <= 90.0:
                 # Sampling: Tiles -- the same rules from a laid blue-noise tile (opt-in: a
                 # different layout). Tiles drops points from above, so it can't reach a face
                 # that points down: past 90, Max Slope asks for those, and Darts takes over.
@@ -3458,8 +3982,14 @@ def execute(node):
                 positions, normals = _scatter_on_triangles(surf_tris, max_count, rng, spacing, mask=mask)
             elif surface_missing:
                 positions, normals = [], []
+            elif surface_text:
+                # A surface with no face to place on -- emptied upstream, or every face past
+                # Max Slope: nothing, not the preview grid standing where it was.
+                positions, normals = [], []
+                notes.append("the surface has no faces" if not len(triangles)
+                             else "no face of the surface is left to place on (Max Slope, Grow Near)")
             else:
-                # No mesh / no qualifying faces -- fall back to a jittered grid.
+                # No surface set -- a preview: a jittered grid.
                 sp = max(spacing, 2.0)
                 n = int(math.sqrt(max_count))
                 off = (n - 1) * sp / 2
@@ -3472,6 +4002,8 @@ def execute(node):
                         b = y * sp - off + rng.uniform(-sp * 0.3, sp * 0.3)
                         positions.append(axis_vec[lat_a] * a + axis_vec[lat_b] * b)
                 normals = [world_up] * len(positions)
+            if kept is None and len(surf_tris):
+                _keep_layout(node, positions, sizes, by_rows)
             levels = [0] * len(positions)
 
         count = len(positions)
@@ -3484,7 +4016,10 @@ def execute(node):
         # from its id. A shuffle over the count gave every leaf a new one whenever the vine
         # grew a leaf, and a growing vine flickered.
         keys = placed_ids if placed and placed_ids is not None else None
-        if keys is not None:
+        if by_rows is not None:
+            assignment = by_rows
+            quota = np.bincount(assignment, minlength=len(protos)).tolist()
+        elif keys is not None:
             assignment = _pick_by_id([p.weight for p in protos], keys, seed + 31)
             quota = np.bincount(assignment, minlength=len(protos)).tolist()
         else:
@@ -3885,8 +4420,51 @@ def main():
             tooltip="Extra scale for this prototype only, on top of the random Scale Min/Max.",
         )
     )
+    # Rules: where this row's prototypes go. Any rule set places the row in a pass of its own,
+    # in row order, so it can keep away from or stay near the rows above it.
+    protos.add_param(chunk.LineEdit(
+        "rule_fields", "Fields", flags=_PF.LABELED,
+        tooltip="Rule: field primvars on the surface (0..1, from a field chunk) that say where "
+        "this row may land, multiplied together: inland, gentle. Empty: anywhere."))
+    protos.add_param(chunk.Slider(
+        "rule_slope_min", "Slope Min", default_value=0.0, min_value=0.0, max_value=180.0, flags=_PF.LABELED,
+        tooltip="Rule: only faces at least this many degrees from facing up. 0: no limit."))
+    protos.add_param(chunk.Slider(
+        "rule_slope_max", "Slope Max", default_value=_NO_SLOPE_LIMIT, min_value=0.0, max_value=180.0,
+        flags=_PF.LABELED,
+        tooltip="Rule: only faces at most this many degrees from facing up. 180: no limit. The "
+        "chunk's Max Slope still applies."))
+    protos.add_param(chunk.Slider(
+        "rule_spacing", "Spacing", default_value=0.0, min_value=0.0, max_value=20.0, flags=_PF.LABELED,
+        tooltip="Rule: this row's own distance between instances. 0: the chunk's Spacing."))
+    protos.add_param(chunk.LineEdit(
+        "rule_away", "Keep Away From", flags=_PF.LABELED,
+        tooltip="Rule: rows above this one to keep clear of, by their Prim (globs work): "
+        "/lib/rock_*."))
+    protos.add_param(chunk.Slider(
+        "rule_away_distance", "Away Distance", default_value=1.0, min_value=0.0, max_value=20.0,
+        flags=_PF.LABELED, tooltip="Gap kept from those rows' instances, edge to edge."))
+    protos.add_param(chunk.LineEdit(
+        "rule_near", "Stay Near", flags=_PF.LABELED,
+        tooltip="Rule: rows above this one to grow around, by their Prim (globs work). None "
+        "placed past Near Radius."))
+    protos.add_param(chunk.Slider(
+        "rule_near_radius", "Near Radius", default_value=3.0, min_value=0.0, max_value=20.0,
+        flags=_PF.LABELED, tooltip="How far from those rows' instances this row still grows."))
     protos.size = 1
     chunk_api.add_param(protos)
+    row_rules = chunk.Checkbox(
+        "row_rules", "Rules Per Row", default_value=False, flags=_PF.LABELED,
+        tooltip="Give each Prototypes row rules of its own: Fields, a slope band, its own Spacing, "
+        "and rows above it to keep away from or stay near. A row with a rule is placed in a pass of "
+        "its own, in row order; rows next to each other with the same rules are one layer. Surface "
+        "mode only. Off: every row scatters together, as without rules.")
+    # Hidden until it is on: a new chunk's rows look as they did before rules existed. On
+    # create, and so on reopen, the callback shows them if the saved switch is on.
+    for name in _RULE_PARAMS:
+        protos.get_param(name).set_state(chunk.ChunkFlags.State.HIDDEN)
+    row_rules.add_callback(_on_row_rules_changed, send_on_create=True)
+    chunk_api.add_param(row_rules)
     chunk_api.add_param(
         chunk.Checkbox(
             "hide_sources",
@@ -3987,7 +4565,8 @@ def main():
             "ground and drops it onto the surface -- the same spacing, many times faster on "
             "big terrains, read from above (a terrain, not a cave). A different layout: "
             "switching moves every instance. With Max Slope over 90, Darts is used, as "
-            "Tiles can't reach faces that point down.",
+            "Tiles can't reach faces that point down; so is it for a Prototypes row with "
+            "Slope Min 45 or more, as Tiles sees little of a steep face from above.",
         )
     )
     dist_grp.add_param(
@@ -4350,7 +4929,7 @@ def main():
         "out_count",
         "Instances Made",
         is_int=True,
-        flags=_PF.OUTPUT,
+        flags=_PF.OUTPUT | _PF.LABELED,
         tooltip="Read-only. How many instances the last cook actually placed.\n"
         "Usually lower than Max Count -- spacing, the slope filter, a density mask or the "
         "size of the surface can all mean fewer fit than you asked for.\n"
@@ -4360,7 +4939,7 @@ def main():
         "out_prototypes",
         "Prototypes Used",
         is_int=True,
-        flags=_PF.OUTPUT,
+        flags=_PF.OUTPUT | _PF.LABELED,
         tooltip="Read-only. How many prototypes the last cook resolved from the list.\n"
         "Higher than the number of rows when a glob (/props/crayon_*) or a variant "
         "wildcard ({color=*}) expanded one row into several; lower when a row's prim could "
@@ -4400,6 +4979,15 @@ def config():
             "prototype per variant in that set, splitting the row's share between them. Mix\n"
             "percentages are exact quotas, not probabilities -- except on points with ids (a\n"
             "Vine's leaves), where each point keeps its own pick as the cloud grows.\n"
+            "\n"
+            "Rules Per Row [row_rules] (Surface mode) gives each row rules of its own: Fields\n"
+            "[rule_fields] (0..1 primvars from field chunks, multiplied), a slope band\n"
+            "[rule_slope_min, rule_slope_max], its own Spacing [rule_spacing], and Keep Away From\n"
+            "[rule_away] / Stay Near [rule_near] rows above it, named by their Prim. A row with a\n"
+            "rule is placed in a pass of its own, in row order, and rows next to each other with\n"
+            "the same rules are one layer. So one Scatter Points can lay out a whole island: crags\n"
+            "on steep inland faces, boulders in hollows, trees away from the rocks, bushes near\n"
+            "the trees. A row's Prim can list several prims, all with its rules.\n"
             "\n"
             "Modes:\n"
             "  Surface  area-weighted sampling on the faces, Poisson-disk spacing.\n"

@@ -743,10 +743,12 @@ class ColorPicker(ChunkParamBase[tuple]):
         if attr.name in ("default_value", "value") and val is not None:
             if not isinstance(val, (tuple, list, str)):
                 try:
-                    return tuple(val)
+                    val = tuple(val)
                 except TypeError:
                     pass
 
+        # On through the base, which reads floats back as they were typed (0.47, not the
+        # 0.4699999988 a Color3f gives back).
         return super().convert_attr(attr, val)
 
     @classmethod

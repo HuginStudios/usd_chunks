@@ -448,20 +448,37 @@ def _in_order(chunks: list) -> list:
 
 
 class _Pass:
-    """A sampling pass over chunks (upstream first): each cooked alone at each frame asked
-    for, and what its layer holds recorded, then the frames added to it as samples over a
-    cook with the sliders (finish), and each cooked at the current frame again (restore).
+    """A sampling pass over chunks (upstream first): at each frame asked for, what each
+    chunk's layer holds is recorded, then the frames added to it as samples over its sliders'
+    result (finish), and each is at the current frame again (restore).
 
-    Each is cooked alone (nothing below it): the chunks below it are among chunks, or read
-    what it holds when they cook. What a chunk holds is read from its layer once it has
-    cooked, however it cooked: a cook read back from the cook cache runs no module. Only a
-    chunk's own anonymous layer is sampled, never a file layer.
+    Each frame is a frame change (_move_to): the keyed params that change are sent, and the
+    solve cooks what they reach, as when a host's timeline moves. A chunk below one whose
+    cook changed nothing it reads skips its cook (skip_cook): its layer still holds that
+    frame. A stepped pass (step) cooks every chunk at every frame instead: a chunk that
+    reacts to the solver below has no keys, and must cook each frame it is stepped through.
+    What a chunk holds is then read from its layer, however it got there: a cook read back
+    from the cook cache runs no module. Only a chunk's own anonymous layer is sampled, never
+    a file layer.
     """
 
-    def __init__(self, scene, chunks: list, first: int, last: int) -> None:
+    def __init__(self, scene, chunks: list, first: int, last: int, step: bool = False) -> None:
         self.scene, self.chunks, self.first, self.last = scene, chunks, first, last
+        self.step = step
         self.tracks = {c: _Track(float(first)) for c in chunks}
+        self.holding: list = []  # the chunks whose layers hold samples (finish)
         self.done = first - 1
+
+    def _at(self, frame: float | None) -> None:
+        """Put the chunks at frame (None: the sliders): a frame change, or, stepping, each
+        cooked."""
+        if not self.step:
+            _move_to(self.scene, self.chunks, frame)
+            return
+        for c in self.chunks:
+            _assign(c, frame)
+        for c in self.chunks:
+            c._cook()
 
     def cook(self, frame: int) -> None:
         """Cook the chunks at frame, and at any frame before it not cooked yet."""
@@ -469,10 +486,8 @@ class _Pass:
         for f in range(self.done + 1, min(int(frame), self.last) + 1):
             _cooking = float(f)
             try:
+                self._at(float(f))
                 for c in self.chunks:
-                    _assign(c, float(f))
-                for c in self.chunks:
-                    c._cook()
                     if (layer := _own_layer(c)) is not None:
                         self.tracks[c].record(float(f), layer, _beneath(c))
             finally:
@@ -495,12 +510,10 @@ class _Pass:
         global _at_sliders
         _at_sliders = True
         try:
-            for c in self.chunks:
-                _assign(c, None)
-            for c in self.chunks:
-                c._cook()
-                if apply and (layer := _own_layer(c)) is not None:
-                    self.tracks[c].apply(layer)
+            self._at(None)
+            if apply:
+                self.holding = [c for c in self.chunks
+                                if (layer := _own_layer(c)) is not None and self.tracks[c].apply(layer)]
         finally:
             _at_sliders = False
 
@@ -510,11 +523,26 @@ class _Pass:
         self.sliders(apply=True)
 
     def restore(self) -> None:
-        frame = current_frame(self.scene)
-        for c in self.chunks:
-            _assign(c, frame)
-        for c in self.chunks:
-            c._cook()
+        """Each chunk at the current frame again: a layer holding samples is cooked again, at
+        the sliders still, to drop them; then the current frame."""
+        if not self.step:
+            for c in self.holding:
+                c._cook()
+        self._at(current_frame(self.scene))
+
+
+def _move_to(scene, chunks: list, frame: float | None) -> None:
+    """Give chunks their keyed params' values at frame (None: the sliders) and cook what
+    that changes, now. A keyed param whose value is the same is not sent, so nothing below
+    it cooks for it."""
+    from usd_chunks import chunk_cook  # noqa: PLC0415 -- chunk_cook imports this
+
+    changed = []
+    for c in chunks:
+        changed.extend(_assign(c, frame))
+    if changed:
+        _send(scene, changed)
+    chunk_cook.pull_all()  # whatever the send left stale (a chunk dirtied but held back)
 
 
 @contextmanager
@@ -547,7 +575,7 @@ def _stepped(solver, scene, chunks: list, first: int, last: int) -> Iterator[Non
     if _sampling is not None or not chunks or last < first:
         yield
         return
-    run = _Pass(scene, chunks, first, last)
+    run = _Pass(scene, chunks, first, last, step=True)
     _sampling = run.tracks
     ids = {id(c.get_dag_node()) for c in chunks}
     _stepped_chunks.update(ids)
@@ -629,9 +657,10 @@ class _Track:
                     channel.add(self.first, beneath(path))  # before it was authored
             channel.add(frame, value)
 
-    def apply(self, layer: Sdf.Layer) -> None:
-        """Add the samples to layer, just cooked with the sliders, whose values stay the
-        defaults (none, where that cook authored none)."""
+    def apply(self, layer: Sdf.Layer) -> bool:
+        """Add the samples to layer, which holds the sliders' result, whose values stay the
+        defaults (none, where that cook authored none). Whether it added any."""
+        added = False
         with Sdf.ChangeBlock():
             for path, channel in self.channels.items():
                 samples = channel.finish()
@@ -645,6 +674,8 @@ class _Track:
                     spec = Sdf.AttributeSpec(prim, path.name, channel.type_name)
                 for time, value in samples.items():
                     layer.SetTimeSample(path, time, value)
+                added = True
+        return added
 
 
 def _same(a, b) -> bool:
