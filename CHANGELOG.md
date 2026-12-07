@@ -11,6 +11,14 @@ This file starts with the first release; development before that is in the commi
 
 ### Added
 
+- Noise Field has a Fractal pattern: layered OpenSimplex2 noise for land and rock, with
+  Detail, Roughness, Warp, Erosion and Ridges, read on the ground plane or in 3D. It paints
+  a 0..1 primvar and moves nothing, so a shaper chunk can move the points by it. Patches,
+  today's blobs, stays the default and needs nothing new; Fractal asks to install
+  `pyfastnoiselite` the first time it cooks. Presets fill a tested look.
+- Noise Field: below a drag (a handle, or a slider once sliders drag), each step paints the
+  last values again instead of working the noise out over every point; the release paints in
+  full.
 - Keys on params, a first step towards animation in chunks: `chunk.set_key(param, frame,
   value)`, `chunk.get_keys`, `chunk.is_keyed`, `chunk.clear_key(param, frame)` and
   `chunk.clear_keys`, on number and vector params. Keys are time samples on the param's
