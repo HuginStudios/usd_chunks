@@ -128,11 +128,12 @@ def test_a_new_pose_reuses_the_model_and_settles_as_a_fresh_one_would(urdf) -> N
 
 
 def test_without_motors_the_arm_is_not_held(urdf) -> None:
-    """The same settle with no stiffness: the pose is not held, so the motor is what held it
-    above -- not the settle simply leaving the pose alone."""
+    """The same settle with no motor (URDF Import's Drives off, so the joint is passive): the
+    pose is not held, so the motor is what held it above -- not the settle simply leaving the
+    pose alone."""
     with Scene.new() as scene:
         _z_up(scene.get_stage())
-        robot = scene.create.urdf_import(primpath_location="/World/robot", file_path=urdf)
+        robot = scene.create.urdf_import(primpath_location="/World/robot", file_path=urdf, drives=False)
         pose = scene.create.pose_articulation(robot, prim_path="/World/robot", upper=30.0)
         rbd = scene.create.rbd_solver(pose, prim_path="/World/robot", live_settle=True)
         scene.set_output(rbd)
