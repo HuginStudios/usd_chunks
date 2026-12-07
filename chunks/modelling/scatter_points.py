@@ -3192,6 +3192,65 @@ def _hash_prims(stage, paths, prune_instancers=False, primvar=None) -> str:
     return h.hexdigest()
 
 
+def _hash_value(h, value) -> None:
+    """Feed one authored value to *h*: arrays by their bytes, anything else by its repr."""
+    try:
+        arr = np.asarray(value)
+    except Exception:  # noqa: BLE001 - not array-like: its repr will do
+        arr = None
+    if arr is not None and arr.dtype != object:
+        h.update(arr.tobytes())
+    else:
+        h.update(repr(value).encode())
+
+
+def _hash_prototype(root) -> str:
+    """A digest of what the stage's own layers say about a prototype: every spec under it,
+    in every layer of the stack (the chunk layers, the file's sublayers).
+
+    A prototype built by chunks in the network has no asset file for _layer_stamps to stamp,
+    and its size sets the spacing, so a change to it must cook the scatter again. Read off
+    the layers, not the composed stage: a library is often deactivated so it doesn't render,
+    and USD composes nothing under an inactive prim -- the scatter's own reference composes
+    it again. What an asset file holds is left to _layer_stamps, so a heavy asset is never
+    hashed. An internal reference is followed to the prim it names.
+    """
+    h = hashlib.blake2b(digest_size=16)
+    layers = root.GetStage().GetLayerStack(includeSessionLayers=True)
+    pending, seen = [root.GetPath()], set()
+    while pending:
+        path = pending.pop()
+        if path in seen:
+            continue
+        seen.add(path)
+        h.update(f"|{path}".encode())
+        for layer in layers:
+            if not layer.GetPrimAtPath(path):
+                continue
+            h.update(b"@")  # not the identifier: a chunk's layer is anonymous, new each session
+            spec_paths = []
+            layer.Traverse(path, spec_paths.append)
+            # Sorted: a diff cook leaves the specs in another order than a fresh cook.
+            for spec_path in sorted(spec_paths, key=str):
+                spec = layer.GetObjectAtPath(spec_path)
+                if spec is None:
+                    continue
+                h.update(str(spec_path).encode())
+                if isinstance(spec, Sdf.AttributeSpec):
+                    if spec.HasDefaultValue():
+                        _hash_value(h, spec.default)
+                    for time in layer.ListTimeSamplesForPath(spec_path):
+                        h.update(repr(time).encode())
+                        _hash_value(h, layer.QueryTimeSample(spec_path, time))
+                elif isinstance(spec, Sdf.PrimSpec):
+                    h.update(f"{spec.specifier}:{spec.typeName}:{spec.active}".encode())
+                    for ref in spec.referenceList.GetAddedOrExplicitItems():
+                        h.update(repr(ref).encode())
+                        if not ref.assetPath and not ref.primPath.isEmpty:
+                            pending.append(ref.primPath)
+    return h.hexdigest()
+
+
 def _layer_stamps(prim) -> list:
     """Size and mtime of every file the prim's references and payloads reach, transitively --
     its asset file, the files that one references, and on. A re-exported asset misses.
@@ -3219,7 +3278,8 @@ def _layer_stamps(prim) -> list:
 
 def cache_key(node):
     """The cook cache's key beyond the params: the surface, its density field, what Keep
-    Away From and Grow Near read, the painted points, and each prototype's asset files."""
+    Away From and Grow Near read, the painted points, and each prototype's asset files and
+    geometry."""
     stage = node.get_stage()
     if not stage:
         return None
@@ -3232,7 +3292,8 @@ def cache_key(node):
         ("near", _hash_prims(scratch, paths("near_prims"), prune_instancers=True)),
         ("placed", _hash_prims(scratch, paths("points_prim")), _hash_painted(scratch, paths("points_prim"))),
         ("prototypes", tuple(
-            (p.src_path, repr(p.variants), _layer_stamps(scratch.GetPrimAtPath(p.src_path)))
+            (p.src_path, repr(p.variants), _layer_stamps(scratch.GetPrimAtPath(p.src_path)),
+             _hash_prototype(scratch.GetPrimAtPath(p.src_path)))
             for p in _resolve_prototypes(node, scratch) if scratch.GetPrimAtPath(p.src_path)
         )),
     )

@@ -99,6 +99,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- Scatter Points cooks again when a prototype built in the same network changes, such as a
+  Rock or a Mesh upstream. With the cook cache on, it read back the scatter made for the old
+  prototype: spacing for the wrong size, and a stale triangle count.
 - Scatter Points labels the two numbers it reports, Instances Made and Prototypes Used. Its
   node ended in two bare sliders, and nothing said what they were.
 - A network cooks the same after you save and open it again. A float param is saved at
