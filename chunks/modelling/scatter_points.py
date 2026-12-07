@@ -96,10 +96,18 @@ class _TriangleSoup:
     coexist without either copying the other's vertices.
     """
 
-    __slots__ = ("v0", "v1", "v2", "n")
+    __slots__ = ("v0", "v1", "v2", "n", "_tile")
 
     def __init__(self, v0, v1, v2, n):
         self.v0, self.v1, self.v2, self.n = v0, v1, v2, n
+        self._tile = None  # (up axis, _TileGround), built on first use
+
+    def tile_ground(self, up_idx):
+        """What Sampling: Tiles reads of these triangles seen along *up_idx* (_TileGround),
+        worked out on first use and kept: every row of a scatter on the same ground reads it."""
+        if self._tile is None or self._tile[0] != up_idx:
+            self._tile = (up_idx, _TileGround(self, up_idx))
+        return self._tile[1]
 
     @classmethod
     def empty(cls):
@@ -882,6 +890,101 @@ def _copies_reaching(cells, wide, cell, origin, unsquash, side, ia, ib):
     return np.stack([ia[0] + keys // len(ib), ib[0] + keys % len(ib)], axis=1)
 
 
+class _TileGround:
+    """What Sampling: Tiles reads of a ground, whatever the spacing: each triangle's slope band,
+    the grid cells each band's triangles cover and the box round them, and a KD-tree per band.
+
+    Kept on its _TriangleSoup (tile_ground), so scatters and rows on the same ground work it out
+    once. Worked out on every call, it was half of each call's cook on a 700 x 700 ground: about
+    0.5 s a row, seven rows a scatter on an island.
+    """
+
+    def __init__(self, triangles, up_idx):
+        a, b = [i for i in range(3) if i != up_idx]
+        self.a, self.b, self.up_idx = a, b, up_idx
+        v0s, v1s, v2s = (np.asarray(x, dtype=np.float64) for x in (triangles.v0, triangles.v1, triangles.v2))
+        self.v0s, self.v1s, self.v2s = v0s, v1s, v2s
+        normals_all = np.asarray(triangles.n, dtype=np.float64)
+        self.normals = normals_all
+        # Slope bands. Darts spaces instances along the surface, so a slope takes more of them per
+        # metre of ground: seen from above, the same spacing is shorter along the fall line, by the
+        # slope's cosine, and unchanged across it. So each band -- a range of slope and the way it
+        # faces -- lays the one tile squashed along its fall line by its cosine: on the slope its
+        # points then stand as far apart as the tile's do. Where bands meet, the 3D settle in
+        # _scatter_tiles takes out the pairs that come too close.
+        up = np.zeros(3)
+        up[up_idx] = 1.0
+        length = np.maximum(np.linalg.norm(normals_all, axis=1), 1e-12)
+        cos = np.clip(np.abs(normals_all @ up) / length, 0.0, 1.0)
+        slope = np.minimum(np.floor((1.0 - cos) / _TILE_BAND_STEP).astype(np.int64), _TILE_BANDS - 1)
+        # Which way it falls: the normal's lateral part, in _TILE_ASPECTS sectors (none when flat).
+        aspect = np.round(np.arctan2(normals_all[:, b], normals_all[:, a]) / (2.0 * math.pi) * _TILE_ASPECTS)
+        aspect = np.where(slope > 0, aspect.astype(np.int64) % _TILE_ASPECTS, 0)
+        band_of = slope * _TILE_ASPECTS + aspect
+        self.band_of = band_of
+        # The grid cells each band's triangles cover, so a band keeps only the tiled points near
+        # its own triangles: on hilly ground every band is spread across the whole terrain, and
+        # dropping every band's points over all of it was most of a valley's cook.
+        lat = np.stack((v0s[:, [a, b]], v1s[:, [a, b]], v2s[:, [a, b]]))
+        tri_lo, tri_hi = lat.min(axis=0), lat.max(axis=0)
+        origin = tri_lo.min(axis=0)
+        span = tri_hi.max(axis=0) - origin
+        cell = max(float(np.median((tri_hi - tri_lo).max(axis=1))), float(span.max()) / 4096.0, 1e-6)
+        first = np.floor((tri_lo - origin) / cell).astype(np.int64)
+        last = np.floor((tri_hi - origin) / cell).astype(np.int64)
+        wide = int(last[:, 1].max()) + 2
+        per = (last[:, 0] - first[:, 0] + 1) * (last[:, 1] - first[:, 1] + 1)
+        owner = np.repeat(np.arange(len(per)), per)
+        within = np.arange(int(per.sum())) - np.repeat(np.cumsum(per) - per, per)
+        rows_b = np.repeat(last[:, 1] - first[:, 1] + 1, per)
+        covered = (np.repeat(first[:, 0], per) + within // rows_b) * wide + np.repeat(first[:, 1], per) + within % rows_b
+        tall = int(last[:, 0].max()) + 2
+        self.origin, self.cell, self.wide, self.tall = origin, cell, wide, tall
+        # The covered cells grouped by band once, and each band's raised on a grid of flags: the
+        # flags give its cells sorted and without repeats (as np.unique did, band by band over
+        # every covered cell).
+        flags = np.zeros(tall * wide, dtype=bool)
+        cell_band = band_of[owner]
+        by_band = np.argsort(cell_band, kind="stable")
+        all_bands = np.unique(band_of)
+        band_from = np.searchsorted(cell_band[by_band], all_bands)
+        band_to = np.searchsorted(cell_band[by_band], all_bands, side="right")
+        # Each band's triangles, ascending, as one run of a sort by band: picking them out with
+        # band_of == band scanned every triangle once per band, about fifty bands.
+        tri_by_band = np.argsort(band_of, kind="stable")
+        tri_from = np.searchsorted(band_of[tri_by_band], all_bands)
+        tri_to = np.searchsorted(band_of[tri_by_band], all_bands, side="right")
+        self._members = {}
+        #: {band: (its cells, sorted, the low and high corners of its triangles' box)}
+        self.bands = {}
+        for band, lo_at, hi_at, t_lo, t_hi in zip(all_bands.tolist(), band_from.tolist(), band_to.tolist(),
+                                                  tri_from.tolist(), tri_to.tolist()):
+            sel = tri_by_band[t_lo:t_hi]
+            self._members[band] = sel
+            flags[:] = False
+            flags[covered[by_band[lo_at:hi_at]]] = True
+            # The box of its corners: each triangle's own box already holds its three.
+            self.bands[band] = (np.flatnonzero(flags), tri_lo[sel].min(axis=0), tri_hi[sel].max(axis=0))
+        self._trees = {}
+
+    def flags(self, band):
+        """A grid of flags, raised on *band*'s cells: "is this point near the band" as a lookup."""
+        flags = np.zeros(self.tall * self.wide, dtype=bool)
+        flags[self.bands[band][0]] = True
+        return flags
+
+    def band_triangles(self, band, kdtree):
+        """(indices, KD-tree of their lateral centres, v0, v1, v2) of *band*'s triangles, built
+        on first use with *kdtree* (scipy's cKDTree): a point lands only on its own band."""
+        found = self._trees.get(band)
+        if found is None:
+            idx = self._members[band]
+            v0, v1, v2 = self.v0s[idx], self.v1s[idx], self.v2s[idx]
+            found = (idx, kdtree(((v0 + v1 + v2) / 3.0)[:, [self.a, self.b]]), v0, v1, v2)
+            self._trees[band] = found
+        return found
+
+
 def _scatter_tiles(triangles, count, rng, spacing, scale_rng, scale_lo, scale_hi, bias,
                    mask=None, avoid=None, vary=True, up_idx=2):
     """Sampling: Tiles. _scatter_sized's spacing rules, from a precomputed tile instead of
@@ -908,54 +1011,15 @@ def _scatter_tiles(triangles, count, rng, spacing, scale_rng, scale_lo, scale_hi
                               mask=mask, avoid=avoid, vary=vary)
     tile_seed = rng.getrandbits(63)
     gen = np.random.default_rng(scale_rng.getrandbits(63))
-    a, b = [i for i in range(3) if i != up_idx]
-    v0s, v1s, v2s = (np.asarray(x, dtype=np.float64) for x in (triangles.v0, triangles.v1, triangles.v2))
-    normals_all = np.asarray(triangles.n, dtype=np.float64)
-    # Slope bands. Darts spaces instances along the surface, so a slope takes more of them per
-    # metre of ground: seen from above, the same spacing is shorter along the fall line, by the
-    # slope's cosine, and unchanged across it. So each band -- a range of slope and the way it
-    # faces -- lays the one tile squashed along its fall line by its cosine: on the slope its
-    # points then stand as far apart as the tile's do. Where bands meet, the 3D settle below
-    # takes out the pairs that come too close.
+    ground = triangles.tile_ground(up_idx)
+    a, b = ground.a, ground.b
+    v0s, normals_all = ground.v0s, ground.normals
+    origin, cell, wide, tall = ground.origin, ground.cell, ground.wide, ground.tall
+    # The one tile each slope band lays, squashed along its fall line (see _TileGround).
     side, tile_ab, tile_sc, _ = _blue_tile(tile_seed, unit, r_lo, r_hi, scale_lo, scale_hi, bias, vary, spacing)
-    up = np.zeros(3)
-    up[up_idx] = 1.0
-    length = np.maximum(np.linalg.norm(normals_all, axis=1), 1e-12)
-    cos = np.clip(np.abs(normals_all @ up) / length, 0.0, 1.0)
-    slope = np.minimum(np.floor((1.0 - cos) / _TILE_BAND_STEP).astype(np.int64), _TILE_BANDS - 1)
-    # Which way it falls: the normal's lateral part, in _TILE_ASPECTS sectors (none when flat).
-    aspect = np.round(np.arctan2(normals_all[:, b], normals_all[:, a]) / (2.0 * math.pi) * _TILE_ASPECTS)
-    aspect = np.where(slope > 0, aspect.astype(np.int64) % _TILE_ASPECTS, 0)
-    band_of = slope * _TILE_ASPECTS + aspect
-    # The grid cells each band's triangles cover, so a band keeps only the tiled points near
-    # its own triangles: on hilly ground every band is spread across the whole terrain, and
-    # dropping every band's points over all of it was most of a valley's cook.
-    lat = np.stack((v0s[:, [a, b]], v1s[:, [a, b]], v2s[:, [a, b]]))
-    tri_lo, tri_hi = lat.min(axis=0), lat.max(axis=0)
-    origin = tri_lo.min(axis=0)
-    span = tri_hi.max(axis=0) - origin
-    cell = max(float(np.median((tri_hi - tri_lo).max(axis=1))), float(span.max()) / 4096.0, 1e-6)
-    first, last = np.floor((tri_lo - origin) / cell).astype(np.int64), np.floor((tri_hi - origin) / cell).astype(np.int64)
-    wide = int(last[:, 1].max()) + 2
-    per = (last[:, 0] - first[:, 0] + 1) * (last[:, 1] - first[:, 1] + 1)
-    owner = np.repeat(np.arange(len(per)), per)
-    within = np.arange(int(per.sum())) - np.repeat(np.cumsum(per) - per, per)
-    rows_b = np.repeat(last[:, 1] - first[:, 1] + 1, per)
-    covered = (np.repeat(first[:, 0], per) + within // rows_b) * wide + np.repeat(first[:, 1], per) + within % rows_b
-    # The covered cells grouped by band once, and each band's raised on a grid of flags: the
-    # flags give its cells sorted and without repeats (as np.unique did, band by band over every
-    # covered cell) and answer "is this point near the band" as a lookup rather than a search.
-    tall = int(last[:, 0].max()) + 2
-    flags = np.zeros(tall * wide, dtype=bool)
-    cell_band = band_of[owner]
-    by_band = np.argsort(cell_band, kind="stable")
-    all_bands = np.unique(band_of)
-    band_from = np.searchsorted(cell_band[by_band], all_bands)
-    band_to = np.searchsorted(cell_band[by_band], all_bands, side="right")
-    band_span = dict(zip(all_bands.tolist(), zip(band_from.tolist(), band_to.tolist())))
     # Per band, the tile laid over its own triangles' footprint: (band, ab, sc).
     laid = []
-    for band in np.unique(band_of).tolist():
+    for band, (cells, lo, hi) in ground.bands.items():
         s, q = divmod(band, _TILE_ASPECTS)
         # The band's flattest cosine: squashed no further than its gentlest slope needs, so
         # nothing in it lands closer than its spacing along the surface.
@@ -964,12 +1028,6 @@ def _scatter_tiles(triangles, count, rng, spacing, scale_rng, scale_lo, scale_hi
         fall = np.array([math.cos(phi), math.sin(phi)])
         squash = np.eye(2) - (1.0 - k) * np.outer(fall, fall)
         unsquash = np.eye(2) - (1.0 - 1.0 / k) * np.outer(fall, fall)
-        sel = band_of == band
-        flags[:] = False
-        flags[covered[by_band[slice(*band_span[band])]]] = True
-        cells = np.flatnonzero(flags)
-        corners = np.concatenate((v0s[sel], v1s[sel], v2s[sel]))[:, [a, b]]
-        lo, hi = corners.min(axis=0), corners.max(axis=0)
         # Every copy of the tile that overlaps the band's footprint, found in the tile's own
         # (unsquashed) frame, in a fixed order.
         box = np.array([[lo[0], lo[1]], [hi[0], lo[1]], [lo[0], hi[1]], [hi[0], hi[1]]]) @ unsquash.T
@@ -981,7 +1039,7 @@ def _scatter_tiles(triangles, count, rng, spacing, scale_rng, scale_lo, scale_hi
         # Near the band's own cells, then inside its box: the same points as box-then-cells.
         at = np.floor((ab - origin) / cell).astype(np.int64)
         near = (at[:, 0] >= 0) & (at[:, 0] < tall) & (at[:, 1] >= 0) & (at[:, 1] < wide)
-        near[near] = flags[at[near, 0] * wide + at[near, 1]]
+        near[near] = ground.flags(band)[at[near, 0] * wide + at[near, 1]]
         ab, sc = ab[near], sc[near]
         inside = np.all((ab >= lo) & (ab <= hi), axis=1)
         laid.append((band, ab[inside], sc[inside]))
@@ -993,18 +1051,16 @@ def _scatter_tiles(triangles, count, rng, spacing, scale_rng, scale_lo, scale_hi
     # Drawn for every point before the blocks split, so the result is the same on any machine.
     roll = gen.random(len(ab))
     rank = gen.random(len(ab))
-    # A tree per band, of its triangles' lateral centres: a point lands only on its band.
-    trees = {}
-    for band in np.unique(band_pt).tolist():
-        idx = np.flatnonzero(band_of == band)
-        trees[band] = (idx, cKDTree(((v0s[idx] + v1s[idx] + v2s[idx]) / 3.0)[:, [a, b]]))
+    # A tree per band, of its triangles' lateral centres: a point lands only on its band. Built
+    # here, before the threads start, so each is built once.
+    trees = {band: ground.band_triangles(band, cKDTree) for band in np.unique(band_pt).tolist()}
     _warm_lookups(mask, avoid, v0s[:1], cKDTree)
     many = getattr(getattr(mask, "__self__", None), "sample_many", None)
 
     def block(job):
         band, sel = job
-        idx, tree = trees[band]
-        rows, pos, tri = _drop_onto(tree, v0s[idx], v1s[idx], v2s[idx], ab[sel], a, b, up_idx)
+        idx, tree, v0, v1, v2 = trees[band]
+        rows, pos, tri = _drop_onto(tree, v0, v1, v2, ab[sel], a, b, up_idx)
         rows, tri = sel[rows], idx[tri]
         ok = np.ones(len(rows), dtype=bool)
         if mask is not None:
@@ -1763,6 +1819,10 @@ class _NearestWeight:
     Both halves are array work. Building the grid a vertex at a time, each one first
     transformed to world space through Gf, took tens of seconds on a scanned mesh -- and it
     happens on every cook, so a Scatter Brush upstream paid it on every stroke.
+
+    The grid's cells are filled on first use: with scipy the KD-tree answers every lookup and
+    they are never read. Filled on every build, they were split into a list per cell -- about
+    200,000 on a 700 x 700 ground, 1.6 s of an island's two scatters.
     """
 
     __slots__ = ("_points", "_weights", "_origin", "_cell", "_cells", "_neighbourhood", "_tree")
@@ -1776,11 +1836,7 @@ class _NearestWeight:
         divisions = _lookup_divisions(len(self._points))
         self._origin = low
         self._cell = span / divisions
-
-        keys = self._keys(self._points)
-        order = np.argsort(keys, kind="stable")
-        unique, starts = np.unique(keys[order], return_index=True)
-        self._cells = dict(zip(unique.tolist(), np.split(np.arange(len(keys))[order], starts[1:])))
+        self._cells = None  # {cell id: its vertices}, filled on first use (_nearby)
         # A cell's 27-neighbourhood, merged on first use. Candidates cluster -- a scatter
         # makes many of them in the same region -- so the merge is paid once per cell rather
         # than once per query, which is where the concatenation cost would otherwise land.
@@ -1800,6 +1856,11 @@ class _NearestWeight:
     def _nearby(self, key):
         merged = self._neighbourhood.get(key)
         if merged is None:
+            if self._cells is None:
+                keys = self._keys(self._points)
+                order = np.argsort(keys, kind="stable")
+                unique, starts = np.unique(keys[order], return_index=True)
+                self._cells = dict(zip(unique.tolist(), np.split(np.arange(len(keys))[order], starts[1:])))
             parts = [self._cells[k] for k in key + _KEY_OFFSETS if k in self._cells]
             merged = np.concatenate(parts) if parts else _NO_INDICES
             self._neighbourhood[key] = merged
@@ -4411,7 +4472,7 @@ def main():
         "out_count",
         "Instances Made",
         is_int=True,
-        flags=_PF.OUTPUT,
+        flags=_PF.OUTPUT | _PF.LABELED,
         tooltip="Read-only. How many instances the last cook actually placed.\n"
         "Usually lower than Max Count -- spacing, the slope filter, a density mask or the "
         "size of the surface can all mean fewer fit than you asked for.\n"
@@ -4421,7 +4482,7 @@ def main():
         "out_prototypes",
         "Prototypes Used",
         is_int=True,
-        flags=_PF.OUTPUT,
+        flags=_PF.OUTPUT | _PF.LABELED,
         tooltip="Read-only. How many prototypes the last cook resolved from the list.\n"
         "Higher than the number of rows when a glob (/props/crayon_*) or a variant "
         "wildcard ({color=*}) expanded one row into several; lower when a row's prim could "
