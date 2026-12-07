@@ -69,6 +69,11 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- A slider drag in the Params panel or on a node is a drag, as a handle drag is: the chunks
+  below may cook a preview meanwhile (`chunk.preview_cook`) and cook in full on release. A
+  drag whose steps take longer than a quarter of a second cooks where the mouse rests and
+  where it is let go, instead of on every step it moves: dragging a slider above a slow
+  network no longer freezes it for a whole cook per step.
 - Mesh: a Grid builds about 30 times faster (700 x 700 points: 2.2 s to 0.08 s), with the same
   points, faces and UVs as before.
 - Scatter Points, Sampling Tiles: a Count well below what the ground holds cooks about twice as
