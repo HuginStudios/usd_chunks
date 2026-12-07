@@ -99,6 +99,8 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- Scatter Points labels the two numbers it reports, Instances Made and Prototypes Used. Its
+  node ended in two bare sliders, and nothing said what they were.
 - A network cooks the same after you save and open it again. A float param is saved at
   32 bits, so 0.47 came back from the file as 0.4699999988, and noise, cliffs and scatters
   moved after a reopen. A value read back is now the shortest decimal that is the same

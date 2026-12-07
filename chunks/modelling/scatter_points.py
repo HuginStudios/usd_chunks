@@ -4411,7 +4411,7 @@ def main():
         "out_count",
         "Instances Made",
         is_int=True,
-        flags=_PF.OUTPUT,
+        flags=_PF.OUTPUT | _PF.LABELED,
         tooltip="Read-only. How many instances the last cook actually placed.\n"
         "Usually lower than Max Count -- spacing, the slope filter, a density mask or the "
         "size of the surface can all mean fewer fit than you asked for.\n"
@@ -4421,7 +4421,7 @@ def main():
         "out_prototypes",
         "Prototypes Used",
         is_int=True,
-        flags=_PF.OUTPUT,
+        flags=_PF.OUTPUT | _PF.LABELED,
         tooltip="Read-only. How many prototypes the last cook resolved from the list.\n"
         "Higher than the number of rows when a glob (/props/crayon_*) or a variant "
         "wildcard ({color=*}) expanded one row into several; lower when a row's prim could "
