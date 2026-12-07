@@ -69,6 +69,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- Proximity Field: below a drag, each step paints the last full cook's values again instead of
+  weighing every vertex afresh; the release paints in full. Changing its own settings in a
+  drag still weighs afresh.
 - A slider drag in the Params panel or on a node is a drag, as a handle drag is: the chunks
   below may cook a preview meanwhile (`chunk.preview_cook`) and cook in full on release. A
   drag whose steps take longer than a quarter of a second cooks where the mouse rests and
