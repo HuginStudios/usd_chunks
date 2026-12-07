@@ -61,6 +61,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- Scatter Points, Sampling Tiles: what depends only on the ground (slope bands, their cells and
+  search trees) is worked out once per ground, not once per rule row. Same layout; seven rows
+  on a 700 x 700 ground cook in 6.0 s instead of 10.6 s.
 - Mesh: a Grid builds about 30 times faster (700 x 700 points: 2.2 s to 0.08 s), with the same
   points, faces and UVs as before.
 - Scatter Points, Sampling Tiles: a Count well below what the ground holds cooks about twice as
