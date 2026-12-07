@@ -15,6 +15,7 @@ from chunk_stubs import register_stub_module
 from pxr import Gf, Sdf, Usd, UsdGeom, Vt
 
 from usd_chunks import Scene, chunk, chunk_registry
+from usd_chunks import kd_query
 from usd_chunks import proximity as prox
 from usd_chunks.chunk_scene import SceneSender
 from usd_chunks.chunk_stage import initialize as _chunk_usd_init
@@ -245,6 +246,62 @@ def test_the_batched_lookup_matches_the_definition(clear, inside, outside, up) -
     np.testing.assert_allclose(w.sample_many(points), want, atol=1e-12)
     # The cached neighbourhoods give the same answer the second time round.
     np.testing.assert_allclose(w.sample_many(points), want, atol=1e-12)
+
+
+def test_sources_of_very_different_reach_match_the_definition_and_look_only_as_far_as_their_own() -> None:
+    # Plants of one size and a few rocks forty times bigger, as a contact field from a whole
+    # scatter gets: one lookup out to the big rocks' reach would weigh every plant round
+    # every point. Grouped by reach, each point weighs few pairs and the answer is the same.
+    rng = np.random.default_rng(7)
+    plants = rng.uniform(-30, 30, (3000, 3)) * [1, 1, 0.05]
+    rocks = rng.uniform(-30, 30, (6, 3)) * [1, 1, 0.05]
+    sources = np.concatenate([plants, rocks])
+    scales = np.concatenate([rng.uniform(0.8, 1.2, 3000), rng.uniform(30, 40, 6)])
+    points = rng.uniform(-35, 35, (4000, 3)) * [1, 1, 0.05]
+    for clear, inside, outside in ((0.0, 1.0, 0.0), (0.6, 0.8, 0.1)):
+        w = prox.Proximity(sources, scales, radius=0.5, clear=clear, softness=0.7, inside=inside,
+                           outside=outside, up=(0, 0, 1))
+        want = _brute(points, sources, scales, 0.5, clear, 0.7, inside, outside, (0, 0, 1))
+        np.testing.assert_allclose(w.sample_many(points), want, atol=1e-12)
+
+    w = prox.Proximity(sources, scales, radius=0.5, softness=0.7, up=(0, 0, 1))
+    # Out to the rocks' 20 m reach, each point would weigh about 1000 plants.
+    assert _sources_weighed(w, points) < 20 * len(points)
+
+
+def _sources_weighed(weight, points):
+    """How many (point, source) pairs within reach *weight* looked at to sample *points*."""
+    found = []
+    real = kd_query.query
+
+    def counting(tree, pts, **kwargs):
+        d, j = real(tree, pts, **kwargs)
+        found.append(int(np.isfinite(d).sum()))
+        return d, j
+
+    prox.kd_query.query = counting
+    try:
+        weight.sample_many(points)
+    finally:
+        prox.kd_query.query = real
+    return sum(found)
+
+
+@pytest.mark.parametrize("clear", [0.0, 0.5])
+def test_a_point_weighs_only_the_sources_that_can_decide_it(clear) -> None:
+    # Dense plants of varied size, as a contact field from a scatter gets. A source's weight
+    # depends on distance / scale alone, so the one with the least ratio decides a point and
+    # most sources in reach need not be weighed at all. Weighing them all was most of an
+    # island's contact field: about 20 a point over 490,000 vertices.
+    rng = np.random.default_rng(3)
+    points = rng.uniform(-50, 50, (20000, 3)) * [1, 0, 1]
+    sources = rng.uniform(-50, 50, (8000, 3)) * [1, 0, 1]
+    scales = rng.uniform(0.3, 1.2, 8000)
+    w = prox.Proximity(sources, scales, radius=1.6, clear=clear, softness=1.0, up=(0, 1, 0))
+    want = _brute(points[:2000], sources, scales, 1.6, clear, 1.0, 1.0, 0.0, (0, 1, 0))
+    np.testing.assert_allclose(w.sample_many(points[:2000]), want, atol=1e-12)
+    # Every source in reach is about 15 a point.
+    assert _sources_weighed(w, points) < 8 * len(points)
 
 
 def _trees_main():
