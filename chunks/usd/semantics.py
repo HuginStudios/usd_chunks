@@ -164,35 +164,43 @@ def execute(node):
     stage = node.get_stage()
 
     primpath_param = node.get_param("primpath_location")
-    if not primpath_param.value:
-        return
-
     label_list = node.get_param("labels", chunk.is_inst(chunk.ListGroup))
     taxonomy_t = label_list.get_param("taxonomy")
     values_t = label_list.get_param("label_values")
+    prim_t = label_list.get_param("row_prim")
 
-    taxonomies: dict[str, list[str]] = {}
+    # The rows by where they go: a row's own Prim Path, or the chunk's (""). One chunk labels a
+    # piece and its parts, each with its own class, where it took a chunk per prim.
+    by_target: dict[str, dict[str, list[str]]] = {}
     for i in range(label_list.size):
         taxonomy = (label_list.get_indexed_param(taxonomy_t, i).value or "").strip()
         raw_values = label_list.get_indexed_param(values_t, i).value or ""
         values = [v.strip() for v in raw_values.split(",") if v.strip()]
         if not taxonomy or not values:
             continue
-        # Two rows naming the same taxonomy merge rather than the last one winning --
-        # they both author the same semantics:labels:<taxonomy> attribute.
-        existing = taxonomies.setdefault(taxonomy, [])
+        target = (label_list.get_indexed_param(prim_t, i).value or "").strip() if prim_t is not None else ""
+        # Two rows naming the same taxonomy on the same prims merge rather than the last one
+        # winning -- they both author the same semantics:labels:<taxonomy> attribute.
+        existing = by_target.setdefault(target, {}).setdefault(taxonomy, [])
         existing.extend(v for v in values if v not in existing)
 
-    for target_path in chunk_utils.author_in_variant_contexts(stage, primpath_param):
-        target_prim = stage.OverridePrim(target_path)
-        for taxonomy, values in taxonomies.items():
-            # CanApply rejects instance names that aren't valid identifiers ("2bad",
-            # "my taxo"); skip those rows rather than raising, matching how variant.py
-            # skips rows with an empty variant set name.
-            if not UsdSemantics.LabelsAPI.CanApply(target_prim, taxonomy):
-                continue
-            api = UsdSemantics.LabelsAPI.Apply(target_prim, taxonomy)
-            api.CreateLabelsAttr().Set(Vt.TokenArray(values))
+    for target, taxonomies in by_target.items():
+        if target:
+            paths = chunk_utils.resolve_prim_paths(stage, target)
+        elif primpath_param.value:
+            paths = chunk_utils.author_in_variant_contexts(stage, primpath_param)
+        else:
+            continue
+        for target_path in paths:
+            target_prim = stage.OverridePrim(target_path)
+            for taxonomy, values in taxonomies.items():
+                # CanApply rejects instance names that aren't valid identifiers ("2bad",
+                # "my taxo"); skip those rows rather than raising, matching how variant.py
+                # skips rows with an empty variant set name.
+                if not UsdSemantics.LabelsAPI.CanApply(target_prim, taxonomy):
+                    continue
+                api = UsdSemantics.LabelsAPI.Apply(target_prim, taxonomy)
+                api.CreateLabelsAttr().Set(Vt.TokenArray(values))
 
     if not node.get_param("render_primvars").value:
         return
@@ -229,7 +237,14 @@ def main():
         flags=chunk.ChunkFlags.ParamFlags.LABELED,
         tooltip="Comma-separated labels for this taxonomy, e.g. chair, furniture.",
     )
-    label_list.add_params([taxonomy, values])
+    row_prim = chunk.LineEdit(
+        "row_prim",
+        "Prim Path",
+        flags=chunk.ChunkFlags.ParamFlags.LABELED,
+        tooltip="Where this row's labels go, if not the chunk's Prim Path: a path, glob or "
+        "%collection. Rows with their own label a piece's parts, each with its class.",
+    )
+    label_list.add_params([taxonomy, values, row_prim])
     label_list.size = 1
     chunk_api.add_param(label_list)
 
@@ -287,6 +302,8 @@ def config():
         tokens. A prim can carry any number of taxonomies at once, and labels
         accumulate down the hierarchy — descendants inherit whatever their
         ancestors declare, queryable via UsdSemantics.LabelsQuery.
+        A row's own Prim Path, if set, sends its labels there instead: one chunk
+        labels a piece and each of its parts with a class of its own.
         Rows with an empty taxonomy, no labels, or a taxonomy name that isn't a
         valid identifier are skipped. Each execution clears the edit-target layer
         and re-authors from scratch, so re-cooking replaces labels rather than

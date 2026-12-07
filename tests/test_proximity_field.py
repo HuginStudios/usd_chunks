@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from chunk_stubs import register_stub_module
 from pxr import Gf, Sdf, Usd, UsdGeom, Vt
 
-from usd_chunks import chunk_registry
+from usd_chunks import Scene, chunk, chunk_registry
 from usd_chunks import kd_query
 from usd_chunks import proximity as prox
 from usd_chunks.chunk_scene import SceneSender
@@ -301,3 +302,45 @@ def test_a_point_weighs_only_the_sources_that_can_decide_it(clear) -> None:
     np.testing.assert_allclose(w.sample_many(points[:2000]), want, atol=1e-12)
     # Every source in reach is about 15 a point.
     assert _sources_weighed(w, points) < 8 * len(points)
+
+
+def _trees_main():
+    c = chunk.Chunk("Trees")
+    c.add_param(chunk.Slider("x", min_value=-10.0, max_value=10.0, default_value=-5.0))
+    return c
+
+
+def _trees(node):
+    trees = UsdGeom.PointInstancer.Define(node.get_stage(), "/Trees")
+    trees.GetPositionsAttr().Set([Gf.Vec3f(float(node.get_param("x").value), 0, 0)])
+
+
+def test_below_a_drag_the_last_values_hold_and_the_release_paints_in_full():
+    """Each step of a drag above it weighed every vertex against every source again: seconds
+    a step under an island. The last values hold while the drag lasts."""
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    mesh, pts = _ground(stage)
+    with Scene(stage) as scene:
+        trees = register_stub_module(main=_trees_main, execute=_trees).load()[0]
+        scene.add_chunk(trees)
+        f = scene.create.proximity_field(trees, prim_path="/Ground", source_prims="/Trees", primvar="near",
+                                         radius=2.0, softness=0.0)
+        scene.set_output(f)
+        scene.cook(f)
+
+        def painted():
+            return np.asarray(UsdGeom.PrimvarsAPI(mesh).GetPrimvar("near").Get())
+
+        def ring(x):
+            return np.hypot(pts[:, 0] - x, pts[:, 1]) < 1.9
+
+        assert (painted()[ring(-5.0)] == 1.0).all()
+        trees.start_gizmo()
+        scene.set(trees, x=5.0)
+        assert (painted()[ring(-5.0)] == 1.0).all() and (painted()[ring(5.0)] == 0.0).all(), "weighed again"
+        scene.set(f, radius=1.0)  # its own setting: weighed afresh, even in a drag
+        assert (painted()[ring(5.0) & (np.hypot(pts[:, 0] - 5, pts[:, 1]) < 0.9)] == 1.0).all()
+        scene.set(f, radius=2.0)
+        trees.stop_gizmo()
+        assert (painted()[ring(5.0)] == 1.0).all() and (painted()[ring(-5.0)] == 0.0).all()
