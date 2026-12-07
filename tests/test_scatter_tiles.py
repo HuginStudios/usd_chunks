@@ -305,3 +305,25 @@ def test_the_copies_left_unlaid_have_no_point_near_the_band(band):
     assert set(reached) <= set(kept)
     order = {tuple(c): i for i, c in enumerate(every)}
     assert [order[c] for c in kept] == sorted(order[c] for c in kept)
+
+
+def test_rows_on_one_ground_work_it_out_once_and_lay_what_a_fresh_ground_lays(monkeypatch):
+    """The slope bands, their cells and their trees depend on the ground alone. Worked out on
+    every call, they were half of each row's cook on an island's ground; now the soup keeps
+    them, and a row on a ground already read lays exactly what it lays on a fresh one."""
+    built = []
+    real = sp._TileGround.__init__
+
+    def counting(self, triangles, up_idx):
+        built.append(up_idx)
+        real(self, triangles, up_idx)
+
+    monkeypatch.setattr(sp._TileGround, "__init__", counting)
+    shared = _hills()
+    first = _tiles(shared, count=400, seed=1)
+    second = _tiles(shared, count=900, seed=5)
+    assert built == [2]
+    fresh = _tiles(_hills(), count=900, seed=5)
+    for a, b in zip(second, fresh):
+        assert np.array_equal(a, b)
+    assert len(first[0]) == 400
