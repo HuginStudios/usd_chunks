@@ -22,6 +22,7 @@ import inspect
 import logging
 import os
 import re
+import struct
 import uuid
 import weakref
 from abc import abstractmethod
@@ -146,6 +147,31 @@ def preview_cook(node: ChunkBase) -> bool:
     else:
         _PREVIEWED.pop(id(node), None)
     return dragging
+
+
+def start_param_drag(chunk: ChunkBase) -> None:
+    """A host began dragging one of *chunk*'s params (a slider). Until stop_param_drag, the
+    chunks below may cook a preview (preview_cook), as below a dragged handle.
+
+    Args:
+        chunk: The chunk whose param is dragged.
+    """
+    _DRAGGING[id(chunk)] = weakref.ref(chunk)
+
+
+def stop_param_drag(chunk: ChunkBase, last: Callable[[], None] | None = None) -> None:
+    """The slider let go. *last* writes where it was let go, if the drag held that back: the
+    drag is closed by then, so it cooks in full. Then each chunk whose last cook was a preview,
+    and that write did not reach, cooks in full.
+
+    Args:
+        chunk: The chunk whose param was dragged.
+        last: Writes the value the drag still holds back, or None.
+    """
+    _DRAGGING.pop(id(chunk), None)
+    if last is not None:
+        last()
+    _cook_previewed()
 
 
 def key_source(param):
@@ -2625,6 +2651,43 @@ def _plain_scalar(val: Any) -> Any:
     return val
 
 
+_FLOAT32 = struct.Struct("<f")
+_FLOAT32_MAX = 3.4028234663852886e38  # the largest float32
+
+
+def _short_float32(val: float) -> float:
+    """A float that came out of a 32-bit attribute, as the shortest decimal that is the same
+    32-bit float: 0.4699999988079071 as 0.47. Any other float is left as it is.
+
+    A param holds a float at 64 bits but saves it at 32, so 0.47 typed, picked by a preset or
+    dragged (a drag rounds to three decimals) cooked as 0.47 and came back from the file as
+    0.4699999988. Noise moved by that much, and cliffs and scatters made from it moved
+    visibly after a reopen. Read back this way, the reopened value is the one first cooked.
+    """
+    try:
+        packed = _FLOAT32.pack(val)
+    except (OverflowError, struct.error):
+        return val
+    if _FLOAT32.unpack(packed)[0] != val:
+        return val  # not a 32-bit value: typed or worked out at full precision
+    for digits in range(1, 10):
+        short = float(f"{val:.{digits}g}")
+        if abs(short) > _FLOAT32_MAX:
+            continue  # rounded past the largest float32 ("3.403e+38"): more digits
+        if _FLOAT32.pack(short) == packed:
+            return short
+    return val
+
+
+def _short_floats(val: Any) -> Any:
+    """val with each float in it, alone or in a vector or colour, as _short_float32 gives it."""
+    if type(val) is float:
+        return _short_float32(val)
+    if type(val) in (tuple, list) and val and any(type(v) is float for v in val):
+        return type(val)(_short_float32(v) if type(v) is float else v for v in val)
+    return val
+
+
 class ChunkParamBase(Generic[ValueT], ChunkCommon, ChunkUsdAttributeSupport):
     """Base class for valued params.
 
@@ -2675,7 +2738,7 @@ class ChunkParamBase(Generic[ValueT], ChunkCommon, ChunkUsdAttributeSupport):
     @override
     def convert_attr(self, attr: attrs.Attribute, val: Any) -> Any:
         if attr.name in ("value", "default_value"):
-            val = _plain_scalar(val)
+            val = _short_floats(_plain_scalar(val))
         if attr.name == "value":
             if val is None:
                 return self.default_value

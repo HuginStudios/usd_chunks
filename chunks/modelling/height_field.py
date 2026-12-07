@@ -99,6 +99,10 @@ def execute(node) -> None:
     is_f, is_s = chunk.is_param_t(float), chunk.is_param_t(str)
     paths = [p.strip() for p in node.get_param("prim_path", is_s).value.split(",") if p.strip()]
     name = node.get_param("primvar", is_s).value.strip() or "height_band"
+    if not Sdf.Path.IsValidNamespacedIdentifier(name):
+        # USD refuses the attribute, and the error would come out of the cook.
+        _report(node, f"{name!r} is not a primvar name: use letters, digits and _, not starting with a digit")
+        return
     base_name = node.get_param("base_primvar", is_s).value.strip()
     subset_name = node.get_param("subset", is_s).value.strip()
     low, high = node.get_param("min_height", is_f).value, node.get_param("max_height", is_f).value

@@ -164,13 +164,14 @@ Some loops are sequential by nature, like dart throwing where each sample depend
 or a simulation step. Vectorize across the independent elements *inside* each step instead,
 for example every particle in one step.
 
-## Cook a preview while a handle is dragged
+## Cook a preview while a handle or slider is dragged
 
 Some chunks stay slow after all of the above, because their work is inherently large: an IK
-bake solves every frame of a 110-frame shot. Below a dragged handle, a cook like that runs on
-every drag step, and the result trails the mouse by seconds. `chunk.preview_cook(node)`
-returns True while a handle is being dragged anywhere in the scene. Cook something cheaper
-then, and the framework cooks the chunk again, in full, when the drag ends:
+bake solves every frame of a 110-frame shot. Below a dragged handle or slider, a cook like
+that runs on every drag step, and the result trails the mouse by seconds.
+`chunk.preview_cook(node)` returns True while a handle, or a param's slider, is being dragged
+anywhere in the scene. Cook something cheaper then, and the framework cooks the chunk again,
+in full, when the drag ends:
 
 ```python
 def execute(node):
@@ -179,6 +180,9 @@ def execute(node):
         frames = range(start, end + 1, 10)  # every tenth frame; USD interpolates between
     ...
 ```
+
+A slider drag whose steps still take longer than a quarter of a second cooks only where the
+mouse rests and where it is let go; the number beside the slider follows the mouse all along.
 
 The full cook on release gives the same result as a plain edit. A preview shouldn't
 overwrite anything the chunk keeps between cooks; IK Target keeps its last full solve and
