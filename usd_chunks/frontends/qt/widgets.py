@@ -1,5 +1,6 @@
 from __future__ import annotations
 import threading
+import time
 import weakref
 from PySide6 import QtWidgets, QtCore, QtGui
 from typing import Any, Generic, NamedTuple
@@ -605,7 +606,23 @@ class SpinSlider(QtWidgets.QWidget):
     def wheelEvent(self, event: QtGui.QWheelEvent):
         event.ignore()
 
+#: Seconds a cook may take and still run on every step of a slider drag. A slower one would
+#: freeze the slider for that long on each step, so the drag cooks where the mouse rests
+#: (SLIDER_REST) and where it is let go.
+SLIDER_FOLLOW = 0.25
+#: Milliseconds a slider held still waits, in a drag too slow to follow, before it cooks.
+SLIDER_REST = 120
+
+
 class ChunkSliderWidget(ChunkParamWidgetBase[chunk.Slider], SpinSlider):
+    """A number param's slider and field.
+
+    A drag on the slider is a drag on the chunk (chunk_core.start_param_drag): the chunks below
+    may cook a preview meanwhile (chunk.preview_cook), and cook in full on release. A drag
+    whose cooks take longer than SLIDER_FOLLOW cooks only where the mouse rests and where it is
+    let go; the number follows the mouse all along.
+    """
+
     def __init__(self, param: chunk.Slider):
         is_float = ChunkFlags.ParamType.FLOAT in param.evaluate_type()
         super().__init__(param, is_float=is_float)
@@ -621,6 +638,51 @@ class ChunkSliderWidget(ChunkParamWidgetBase[chunk.Slider], SpinSlider):
             # A drag sets the value once, when it ends; the number follows it meanwhile.
             self.slider.setTracking(False)
             self.slider.sliderMoved.connect(self._on_slider_changed)
+        else:
+            self.slider.sliderPressed.connect(self._drag_started)
+            self.slider.sliderReleased.connect(self._drag_stopped)
+        #: The open drag: {"waiting": value held back or None, "slow": bool}, or None.
+        self._drag = None
+        #: Whether this slider's last drag found its cooks slow: the next starts from it, so only
+        #: the first drag on a slow chain freezes for a step to find out.
+        self._was_slow = False
+        self._rest = QtCore.QTimer(self)
+        self._rest.setSingleShot(True)
+        self._rest.timeout.connect(self._write_waiting)
+
+    def _dragged_chunk(self):
+        return self.param.get_chunk() if self.param is not None and hasattr(self.param, "get_chunk") else None
+
+    def _drag_started(self):
+        target = self._dragged_chunk()
+        if target is None:
+            return
+        self._drag = {"waiting": None, "slow": self._was_slow}
+        chunk_core.start_param_drag(target)
+
+    def _drag_stopped(self):
+        drag, self._drag = self._drag, None
+        self._rest.stop()
+        target = self._dragged_chunk()
+        if drag is None or target is None:
+            return
+        waiting = drag["waiting"]
+        self._was_slow = drag["slow"]
+        chunk_core.stop_param_drag(target, None if waiting is None else partial(self._write, waiting))
+
+    def _write(self, value):
+        """Set the param; inside a drag, time the cook it sets off."""
+        began = time.monotonic()
+        ChunkParamWidgetBase.value_changed(self, value)
+        if getattr(self, "_drag", None) is not None:
+            self._drag["slow"] = time.monotonic() - began > SLIDER_FOLLOW
+
+    def _write_waiting(self):
+        """The mouse rested: cook what the drag held back."""
+        if self._drag is None or self._drag["waiting"] is None:
+            return
+        value, self._drag["waiting"] = self._drag["waiting"], None
+        self._write(value)
 
     def _apply_range(self) -> None:
         min_val = self.param.min_value
@@ -664,7 +726,14 @@ class ChunkSliderWidget(ChunkParamWidgetBase[chunk.Slider], SpinSlider):
         # it is an int, so it delivers one.
         if getattr(self.param, "is_int", False):
             result = int(result)
-        super().value_changed(result)
+        drag = getattr(self, "_drag", None)  # None too while __init__ is still running
+        if drag is not None and drag["slow"]:
+            # Too slow to cook on every step: the newest value waits for the mouse to rest
+            # (each step starts the wait again) or for the release.
+            drag["waiting"] = result
+            self._rest.start(SLIDER_REST)
+            return
+        self._write(result)
 
     def set_hidden(self, val: bool):
         self.setHidden(val)
@@ -1927,6 +1996,12 @@ class LabeledWidget(QtWidgets.QWidget):
         # a load that was one wasted call per param.
         if hidden != self.isHidden():
             self.setHidden(hidden)
+        # A field that hides itself when built (a LineEdit applies its state then) may never
+        # hear that it was shown again: a list row's own param, hidden after the rows were
+        # made, sends its state notice to this row and not to the field. Show it with its row,
+        # or the row shows its label and no box to type in.
+        if not hidden and isinstance(self.widget, ChunkParamWidgetBase) and self.widget.isHidden():
+            self.widget.set_hidden(False)
 
     def should_show_tooltip(self):
         if not isinstance(self.widget, ChunkParamWidgetBase):
