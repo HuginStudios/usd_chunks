@@ -73,6 +73,8 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- Noise Field, Proximity Field and Height Field say when their Primvar is not a name USD can
+  use (a space, a slash, a leading digit). The cook raised a USD error instead.
 - A param of a chunk that rebuilds its groups when it cooks, such as a MaterialX shader's
   `base_color`, can be set again. Its name still found the param the rebuild replaced, an
   orphan no cook reads, so `scene.set()` set a value that never reached the shader.
