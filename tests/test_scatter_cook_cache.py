@@ -1,6 +1,6 @@
 """Scatter Points in the cook cache: a reopen reads the scatter back, and a change to anything
 it reads besides its params -- the surface, its density field, what Keep Away From and Grow
-Near read, a prototype's asset file -- cooks it again.
+Near read, a prototype's asset file or the geometry of one built in the scene -- cooks it again.
 """
 
 from __future__ import annotations
@@ -65,6 +65,12 @@ def _network(tmp_path):
     entry = stage.DefinePrim("/Library/bush", "Xform")
     entry.GetReferences().AddReference(str(tmp_path / "bush.usda"))
     entry.SetActive(False)
+    # A prototype made in the scene itself, the way a chunk upstream builds one.
+    rock = UsdGeom.Mesh.Define(stage, "/Library/rock")
+    rock.CreatePointsAttr([Gf.Vec3f(0, 0, 0), Gf.Vec3f(0.3, 0, 0), Gf.Vec3f(0, 0.3, 0)])
+    rock.CreateFaceVertexCountsAttr([3])
+    rock.CreateFaceVertexIndicesAttr([0, 1, 2])
+    rock.GetPrim().SetActive(False)
     stage.GetRootLayer().Save()
 
     root = Sdf.Layer.CreateAnonymous("net.usda")
@@ -101,7 +107,7 @@ def test_a_reopen_reads_the_scatter_back(tmp_path, restores):
     assert _positions(path) == first
 
 
-@pytest.mark.parametrize("change", ["surface", "density", "blocker", "source"])
+@pytest.mark.parametrize("change", ["surface", "density", "blocker", "source", "prototype"])
 def test_a_change_to_what_it_reads_cooks_again(tmp_path, restores, change):
     path = _network(tmp_path)
     _positions(path)                      # read back: the cache holds this network's scatter
@@ -116,9 +122,13 @@ def test_a_change_to_what_it_reads_cooks_again(tmp_path, restores, change):
             pv.Set(Vt.FloatArray([0.5] * len(pv.Get())))
         elif change == "blocker":
             UsdGeom.Points(stage.GetPrimAtPath("/World/blocker")).GetPointsAttr().Set([Gf.Vec3f(2, 2, 0)])
-        else:
+        elif change == "source":
             UsdGeom.PointInstancer(stage.GetPrimAtPath("/World/source")).GetPositionsAttr().Set(
                 [Gf.Vec3f(-3, -3, 0)])
+        else:
+            # A prototype built in the scene has no asset file to stamp: its geometry is the key.
+            attr = stage.GetPrimAtPath("/Library/rock").GetAttribute("points")
+            attr.Set([Gf.Vec3f(p[0] * 4, p[1] * 4, p[2]) for p in attr.Get()])
 
     _edit(path, edit)
     _positions(path)

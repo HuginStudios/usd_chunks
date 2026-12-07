@@ -3131,6 +3131,29 @@ def _hash_prims(stage, paths, prune_instancers=False, primvar=None) -> str:
     return h.hexdigest()
 
 
+#: Gprim attributes that set a prototype's size, beside its points.
+_SHAPE_ATTRS = ("size", "radius", "height", "axis", "extent")
+
+
+def _hash_prototype(root) -> str:
+    """A digest of a prototype's own geometry: each prim's type, local transform, points and
+    size. A prototype built by chunks in the network has no asset file for _layer_stamps to
+    stamp, and its size sets the spacing, so a change to it must cook the scatter again.
+    Inactive prims too: a library is often deactivated so it doesn't render."""
+    h = hashlib.blake2b(digest_size=16)
+    for prim in Usd.PrimRange(root, Usd.PrimAllPrimsPredicate):
+        if not prim.IsA(UsdGeom.Xformable):
+            continue
+        h.update(f"|{prim.GetPath()}:{prim.GetTypeName()}".encode())
+        h.update(np.asarray(UsdGeom.Xformable(prim).GetLocalTransformation(), dtype=np.float64).tobytes())
+        for name in _POINT_ARRAYS + _SHAPE_ATTRS:
+            attr = prim.GetAttribute(name)
+            if attr and attr.HasValue():
+                h.update(name.encode())
+                h.update(np.asarray(attr.Get()).tobytes())
+    return h.hexdigest()
+
+
 def _layer_stamps(prim) -> list:
     """Size and mtime of every file the prim's references and payloads reach, transitively --
     its asset file, the files that one references, and on. A re-exported asset misses.
@@ -3158,7 +3181,8 @@ def _layer_stamps(prim) -> list:
 
 def cache_key(node):
     """The cook cache's key beyond the params: the surface, its density field, what Keep
-    Away From and Grow Near read, the painted points, and each prototype's asset files."""
+    Away From and Grow Near read, the painted points, and each prototype's asset files and
+    geometry."""
     stage = node.get_stage()
     if not stage:
         return None
@@ -3171,7 +3195,8 @@ def cache_key(node):
         ("near", _hash_prims(scratch, paths("near_prims"), prune_instancers=True)),
         ("placed", _hash_prims(scratch, paths("points_prim")), _hash_painted(scratch, paths("points_prim"))),
         ("prototypes", tuple(
-            (p.src_path, repr(p.variants), _layer_stamps(scratch.GetPrimAtPath(p.src_path)))
+            (p.src_path, repr(p.variants), _layer_stamps(scratch.GetPrimAtPath(p.src_path)),
+             _hash_prototype(scratch.GetPrimAtPath(p.src_path)))
             for p in _resolve_prototypes(node, scratch) if scratch.GetPrimAtPath(p.src_path)
         )),
     )

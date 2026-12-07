@@ -73,6 +73,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- Scatter Points cooks again when a prototype built in the same network changes, such as a
+  Rock or a Mesh upstream. With the cook cache on, it read back the scatter made for the old
+  prototype: spacing for the wrong size, and a stale triangle count.
 - A param of a chunk that rebuilds its groups when it cooks, such as a MaterialX shader's
   `base_color`, can be set again. Its name still found the param the rebuild replaced, an
   orphan no cook reads, so `scene.set()` set a value that never reached the shader.
