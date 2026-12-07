@@ -128,8 +128,9 @@ def test_sampled_for_an_export_it_is_not_stepped(tmp_path) -> None:
     scene, solver, seen = _network(tmp_path, reacts=False, stepped=stepped)
     with scene:
         pose = next(c for c in scene.get_chunks() if c.get_param("max_force") is not None)
-        for frame in (FIRST, FIRST + COUNT - 1):      # keyed: the controller below it is animated
-            chunk.set_key(pose.get_param("max_force"), frame, 50.0)
+        # Keyed to change: an export cooks what a frame's keys change (and nothing for a key that holds).
+        chunk.set_key(pose.get_param("max_force"), FIRST, 50.0)
+        chunk.set_key(pose.get_param("max_force"), FIRST + COUNT - 1, 80.0)
         scene.get_stage().SetStartTimeCode(FIRST)
         scene.get_stage().SetEndTimeCode(FIRST + 4)
         scene.set_output(solver)
