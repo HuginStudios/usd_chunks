@@ -905,6 +905,41 @@ def value_at(param: ChunkParamBase, frame: float) -> Any:
     return key_value(keys, frame) if keys else param.value
 
 
+def cooking_frame(node: ChunkBase) -> float | None:
+    """The frame `node` is cooking for: a frame of a solver's range while the solver steps
+    (a chunk that reacts_to_solver reads the stage at the frame before it) or while a range is
+    sampled for an export; otherwise the host's current frame, None in a script's Scene."""
+    return _key_bake.cooking_frame(node)
+
+
+def stepped(node: ChunkBase) -> bool:
+    """Whether a solver below `node` is stepping it frame by frame now, so
+    solver_stage(node) holds the simulation up to the frame before cooking_frame(node).
+    False while a frame range is only sampled (an export, a solver that does not step): a
+    chunk that reacts_to_solver then has nothing simulated to read and plays open loop."""
+    return _key_bake.stepped(node)
+
+
+def stepped_below(node: ChunkBase) -> bool:
+    """Whether a solver below `node` steps it frame by frame when it solves: node
+    reacts_to_solver, and a solver below it can step. Unlike stepped(node), true in its other
+    cooks too: the one with the sliders before the solve, and those after it at the current
+    frame, where a reacting chunk has nothing to read but is still in the loop."""
+    return _key_bake.stepped_below(node)
+
+
+def solver_stage(node: ChunkBase) -> Usd.Stage | None:
+    """The stage a chunk that reacts_to_solver reads the simulation below it from: while a
+    solver steps it, the stage that solver cooks on, where it writes each frame (a body's
+    transform, a joint's state:angular:physics:position). Read it at the frame before
+    cooking_frame(node).
+
+    Not the stage the chunk cooks on: that holds only what is above the chunk, and the
+    solver is below it. Nor the scene's: another branch's solver baking the same prims would
+    show there over this one."""
+    return _key_bake.solver_stage(node)
+
+
 def is_keyed(param: ChunkParamBase) -> bool:
     """Whether the param has any keys."""
     return bool(get_keys(param))

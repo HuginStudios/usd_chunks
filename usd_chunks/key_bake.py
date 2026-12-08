@@ -35,6 +35,15 @@ where the timeline was. Afterwards the chunks cook at the current frame again.
 A module that bakes its keys itself declares `reads_keys=True` in its config: its params
 read their sliders, and it reads their keys (chunk.value_at).
 
+A chunk can react to a simulation below it, as Houdini's Solver SOP reads the previous frame:
+its module declares `reacts_to_solver=True`, and reads `chunk.solver_stage(node)` at the frame
+before `chunk.cooking_frame(node)` -- where a box was, a joint's angle. A solver that can step frame
+by frame says so with a `steps_frames(node)` hook. When a reacting chunk is above it, the
+chunks above it are not sampled over the range before it cooks: it steps, and after each
+frame it writes that frame's result into its layer and asks for the next frame of the chunks
+above (stepper), whose values it then reads for the next step. The samples they hold
+afterwards are the same as a sampling pass would leave.
+
 Not sampled: what a chunk writes outside its own layer, a chunk with a file layer of its
 own (interactive), relationships and metadata. An attribute that exists at only some frames
 is given the value of the layers below it at the others.
@@ -68,6 +77,16 @@ _keyed_chunks: weakref.WeakSet = weakref.WeakSet()
 _sampling: dict | None = None
 #: The chunks that bake a frame range, while a frame change's cooks run (holds()).
 _holding: weakref.WeakSet = weakref.WeakSet()
+#: The frame a sampling pass is cooking, while it cooks one; None otherwise (cooking_frame).
+_cooking: float | None = None
+#: Whether a sampling pass is cooking with the sliders, the frame range's rest (cooking_frame).
+_at_sliders = False
+#: solver -> its _Pass, while it steps the chunks above it frame by frame (stepper()).
+_stepping: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+#: The chunks a solver is stepping, from its sliders' cook to its last frame (stepped()).
+_stepped_chunks: set[int] = set()
+#: The stage the stepping solver cooks on, once it has asked for its stepper (solver_stage()).
+_solver_stage: Usd.Stage | None = None
 
 
 def live_value(param) -> Any:
@@ -115,6 +134,59 @@ def _reads_keys(node) -> bool:
     """Whether node's module reads its keys itself, or node has no module to cook."""
     config = node.get_config()
     return config is None or bool(getattr(config, "reads_keys", False))
+
+
+def _reacts(node) -> bool:
+    """Whether node reads a simulation below it: its module's config says reacts_to_solver, or
+    the module's reacts_to_solver(node) hook says so for this chunk (a chunk that reacts only
+    with some params set)."""
+    config = node.get_config()
+    if config is not None and getattr(config, "reacts_to_solver", False):
+        return True
+    hook = node._module_hook("reacts_to_solver")
+    return bool(hook(node)) if hook is not None else False
+
+
+def cooking_frame(node) -> float | None:
+    """The frame node is cooking for: while a range is sampled or a solver steps, that frame,
+    and None for the cook with the sliders the range's samples go over; otherwise the host's
+    current frame, None in a host with no timeline (a script)."""
+    if _cooking is not None:
+        return _cooking
+    if _at_sliders:
+        return None
+    return current_frame(node.get_scene())
+
+
+def stepped(node) -> bool:
+    """Whether a solver below node is stepping it: its cooks are the solver's frames, one by
+    one, with the simulation up to the frame before on the solver's stage. False while a range
+    is only sampled (an export, a solver that does not step): then there is no simulation to
+    read at the frame before, and a reacting chunk plays open loop."""
+    return id(node.get_dag_node()) in _stepped_chunks
+
+
+def stepper(node) -> Callable[[int], None] | None:
+    """For a solver while it cooks (its steps_frames hook said it can step): a function that
+    cooks the chunks above it at a frame, once it has written the frame before into its
+    layer; None when nothing above reacts, so they were sampled over the range already.
+
+    Called once per frame in order, the first included. Before the solver starts, the chunks
+    above have cooked with their sliders, as a sampled range leaves them: that is the rest a
+    solver measures from (a joint's drive target's default). A frame it never asks for is
+    cooked when it ends, so the samples the chunks above hold are whole either way.
+
+    Ask once per solve, before reading the chunks above: a solve run again in the same cook
+    (a cook tried one way, then another) starts over, from the sliders' cook.
+    """
+    global _solver_stage
+    run = _stepping.get(node)
+    if run is None:
+        return None
+    run.rewind()
+    # What it writes as it steps is on the stage it cooks on: its inputs and its own layer.
+    _solver_stage = node.get_stage()
+    return run.cook
 
 
 def refresh(node) -> None:
@@ -181,6 +253,59 @@ def frame_range(scene) -> Iterator[None]:
         yield
 
 
+def _is_above(c, node) -> bool:
+    """Whether chunk c is upstream of node. By dag node: get_chunks() gives a new wrapper for a
+    chunk each call, so a solver's own wrapper is not the one it was cooked as."""
+    from usd_chunks import chunk_scheduler  # noqa: PLC0415 -- see _assign
+
+    dag, me = c.get_dag_node(), node.get_dag_node()
+    return dag is not me and me in chunk_scheduler.downstream_closure(dag)
+
+
+def _can_step(node) -> bool:
+    """Whether node is a solver that can step frame by frame: its steps_frames hook says so."""
+    hook = node._module_hook("steps_frames")
+    return hook is not None and bool(hook(node))
+
+
+def _reacting_above(node) -> list:
+    """The chunks above node that react to it, when node is a solver that steps (its
+    steps_frames hook); empty otherwise."""
+    if not _can_step(node) or (scene := node.get_scene()) is None:
+        return []
+    return [c for c in scene.get_chunks() if _reacts(c) and _is_above(c, node)]
+
+
+def _clear_solver_stage() -> None:
+    global _solver_stage
+    _solver_stage = None
+
+
+def solver_stage(node) -> Usd.Stage | None:
+    """While a solver steps node: the stage the solver cooks on, holding its inputs and the
+    frames it has written. Otherwise the scene's stage. Not the scene's stage while it steps:
+    that composes every branch of the network, and another solver's bake of the same prims
+    (a sibling branch) would stand over this one's."""
+    if _solver_stage is not None and stepped(node):
+        return _solver_stage
+    return node.get_scene_stage()
+
+
+def stepped_below(node) -> bool:
+    """Whether a solver below node steps it when it solves: node reacts, and a chunk below it
+    can step. Known before and after the solve too, unlike stepped(node)."""
+    if not _reacts(node) or (scene := node.get_scene()) is None:
+        return False
+    return any(_is_above(node, c) and _can_step(c) for c in scene.get_chunks())
+
+
+def steps(node) -> bool:
+    """Whether node is a solver that will step the chunks above it frame by frame: one that
+    steps_frames, with a chunk above it that reacts. Its result then depends on what those
+    chunks do in the loop, not on its inputs alone, so it is never read back from a cache."""
+    return bool(_reacting_above(node))
+
+
 @contextmanager
 def inputs_sampled(node) -> Iterator[None]:
     """Around node's cook, when its module bakes a frame range (its baked_frames hook): the
@@ -198,9 +323,18 @@ def inputs_sampled(node) -> Iterator[None]:
     from usd_chunks import chunk_scheduler  # noqa: PLC0415 -- see _assign
 
     scene = node.get_scene()
-    me = node.get_dag_node()
-    above = [c for c in animated(scene)
-             if c is not node and me in chunk_scheduler.downstream_closure(c.get_dag_node())]
+    above = [c for c in animated(scene) if _is_above(c, node)]
+    if reacting := _reacting_above(node):
+        # A reacting chunk, and every chunk between it and the solver, cooks each frame.
+        between = {}
+        for c in reacting:
+            between.update(chunk_scheduler.downstream_closure(c.get_dag_node()))
+        chunks = list({c.get_dag_node(): c for c in [*above, *reacting,
+                                          *(c for c in scene.get_chunks()
+                                            if c.get_dag_node() in between and _is_above(c, node))]}.values())
+        with _stepped(node, scene, _in_order(chunks), int(frames[0]), int(frames[1])):
+            yield
+        return
     with _sampled(scene, above, int(frames[0]), int(frames[1])):
         yield
 
@@ -313,46 +447,88 @@ def _in_order(chunks: list) -> list:
     return sorted(chunks, key=lambda c: chunk_scheduler.get_depth(c.get_dag_node()))
 
 
-@contextmanager
-def _sampled(scene, chunks: list, first: int, last: int) -> Iterator[None]:
-    """While inside, each of chunks (upstream first) holds frames first-last as time samples
-    in its layer, over what it cooks with the sliders. Afterwards they cook at the current
-    frame again.
+class _Pass:
+    """A sampling pass over chunks (upstream first): at each frame asked for, what each
+    chunk's layer holds is recorded, then the frames added to it as samples over its sliders'
+    result (finish), and each is at the current frame again (restore).
 
     Each frame is a frame change (_move_to): the keyed params that change are sent, and the
     solve cooks what they reach, as when a host's timeline moves. A chunk below one whose
     cook changed nothing it reads skips its cook (skip_cook): its layer still holds that
-    frame. What a chunk holds is then read from its layer, however it got there: a cook
-    read back from the cook cache runs no module. Only a chunk's own anonymous layer is
-    sampled, never a file layer.
+    frame. A stepped pass (step) cooks every chunk at every frame instead: a chunk that
+    reacts to the solver below has no keys, and must cook each frame it is stepped through.
+    What a chunk holds is then read from its layer, however it got there: a cook read back
+    from the cook cache runs no module. Only a chunk's own anonymous layer is sampled, never
+    a file layer.
     """
-    global _sampling
-    if _sampling is not None or not chunks or last < first:
-        yield
-        return
-    tracks = _sampling = {c: _Track(float(first)) for c in chunks}
-    holding = []  # the chunks whose layers hold samples while inside
-    try:
-        try:
-            for frame in range(first, last + 1):
-                _move_to(scene, chunks, float(frame))
-                for c in chunks:
-                    if (layer := _own_layer(c)) is not None:
-                        tracks[c].record(float(frame), layer, _beneath(c))
-            # The sliders, with the frames added as samples: the defaults are the sliders'.
-            _move_to(scene, chunks, None)
-            for c in chunks:
-                if (layer := _own_layer(c)) is not None and tracks[c].apply(layer):
-                    holding.append(c)
-        finally:
-            _sampling = None
-        yield
-    finally:
-        # A layer holding samples is cooked again, at the sliders still, to drop them; then
-        # the current frame, as a frame change.
-        for c in holding:
+
+    def __init__(self, scene, chunks: list, first: int, last: int, step: bool = False) -> None:
+        self.scene, self.chunks, self.first, self.last = scene, chunks, first, last
+        self.step = step
+        self.tracks = {c: _Track(float(first)) for c in chunks}
+        self.holding: list = []  # the chunks whose layers hold samples (finish)
+        self.done = first - 1
+
+    def _at(self, frame: float | None) -> None:
+        """Put the chunks at frame (None: the sliders): a frame change, or, stepping, each
+        cooked."""
+        if not self.step:
+            _move_to(self.scene, self.chunks, frame)
+            return
+        for c in self.chunks:
+            _assign(c, frame)
+        for c in self.chunks:
             c._cook()
-        _move_to(scene, chunks, current_frame(scene))
+
+    def cook(self, frame: int) -> None:
+        """Cook the chunks at frame, and at any frame before it not cooked yet."""
+        global _cooking
+        for f in range(self.done + 1, min(int(frame), self.last) + 1):
+            _cooking = float(f)
+            try:
+                self._at(float(f))
+                for c in self.chunks:
+                    if (layer := _own_layer(c)) is not None:
+                        self.tracks[c].record(float(f), layer, _beneath(c))
+            finally:
+                _cooking = None
+            self.done = f
+
+    def rewind(self) -> None:
+        """Start the frames over from the sliders' cook, if any were cooked: what they
+        recorded belonged to a solve that was thrown away."""
+        if self.done < self.first:
+            return
+        for c in self.chunks:
+            self.tracks[c] = _Track(float(self.first))
+        self.done = self.first - 1
+        self.sliders()
+
+    def sliders(self, apply: bool = False) -> None:
+        """Cook the chunks with their sliders (cooking_frame None), adding the frames recorded
+        as samples when apply: the defaults are the sliders'."""
+        global _at_sliders
+        _at_sliders = True
+        try:
+            self._at(None)
+            if apply:
+                self.holding = [c for c in self.chunks
+                                if (layer := _own_layer(c)) is not None and self.tracks[c].apply(layer)]
+        finally:
+            _at_sliders = False
+
+    def finish(self) -> None:
+        """The frames not cooked yet, then the sliders, with the frames added as samples."""
+        self.cook(self.last)
+        self.sliders(apply=True)
+
+    def restore(self) -> None:
+        """Each chunk at the current frame again: a layer holding samples is cooked again, at
+        the sliders still, to drop them; then the current frame."""
+        if not self.step:
+            for c in self.holding:
+                c._cook()
+        self._at(current_frame(self.scene))
 
 
 def _move_to(scene, chunks: list, frame: float | None) -> None:
@@ -367,6 +543,57 @@ def _move_to(scene, chunks: list, frame: float | None) -> None:
     if changed:
         _send(scene, changed)
     chunk_cook.pull_all()  # whatever the send left stale (a chunk dirtied but held back)
+
+
+@contextmanager
+def _sampled(scene, chunks: list, first: int, last: int) -> Iterator[None]:
+    """While inside, each of chunks (upstream first) holds frames first-last as time samples
+    in its layer, over what it cooks with the sliders (_Pass). Afterwards they cook at the
+    current frame again."""
+    global _sampling
+    if _sampling is not None or not chunks or last < first:
+        yield
+        return
+    run = _Pass(scene, chunks, first, last)
+    _sampling = run.tracks
+    try:
+        try:
+            run.finish()
+        finally:
+            _sampling = None
+        yield
+    finally:
+        run.restore()
+
+
+@contextmanager
+def _stepped(solver, scene, chunks: list, first: int, last: int) -> Iterator[None]:
+    """While inside, solver steps chunks frame by frame (stepper), from the sliders' cook a
+    sampled range would leave them in. Then, as _sampled leaves them, they hold the range as
+    samples and cook at the current frame again."""
+    global _sampling
+    if _sampling is not None or not chunks or last < first:
+        yield
+        return
+    run = _Pass(scene, chunks, first, last, step=True)
+    _sampling = run.tracks
+    ids = {id(c.get_dag_node()) for c in chunks}
+    _stepped_chunks.update(ids)
+    try:
+        try:
+            run.sliders()
+            _stepping[solver] = run
+            try:
+                yield
+            finally:
+                _stepping.pop(solver, None)
+            run.finish()
+        finally:
+            _sampling = None
+            _stepped_chunks.difference_update(ids)
+            _clear_solver_stage()
+    finally:
+        run.restore()
 
 
 def _own_layer(node) -> Sdf.Layer | None:

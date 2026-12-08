@@ -18,7 +18,7 @@ from pathlib import Path
 
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade, Vt
 
-from usd_chunks import chunk, chunk_registry, chunk_utils, cook_cache, sdf_authoring, sim_bake
+from usd_chunks import chunk, chunk_registry, chunk_utils, cook_cache, key_bake, sdf_authoring, sim_bake
 from usd_chunks.gizmo import runtime as chunk_gizmo
 from usd_chunks import chunk_stage
 
@@ -1245,6 +1245,16 @@ def _upstream_xform(prim: Usd.Prim, op_name: str,
     return mine.GetInverse() * local
 
 
+def _upstream_at(prim: Usd.Prim, op_name: str, frame: int, seen: dict | None) -> Gf.Matrix4d:
+    """What applied to `prim` before this chunk's op at `frame`: as it was while that frame was
+    stepped, when `seen` recorded it (the chunks above cooked that frame then; after the solve they
+    hold only their last frame's value, or keys the restore writes later), else read at that time."""
+    key = (str(prim.GetPath()), frame)
+    if seen is not None and key in seen:
+        return seen[key]
+    return _upstream_xform(prim, op_name, Usd.TimeCode(frame))
+
+
 def _write_prim_results(
     stage: Usd.Stage,
     prim: Usd.Prim,
@@ -1255,6 +1265,7 @@ def _write_prim_results(
     scale_xyz: tuple[float, float, float] | None = None,
     node=None,
     settle_only: bool = False,
+    seen: dict | None = None,
 ) -> None:
     """Write single-prim simulation results to USD (main-thread only).
 
@@ -1318,10 +1329,10 @@ def _write_prim_results(
             # divided out at each frame's own time, as the articulated path does. Its
             # default-time value left the animation in, on top of the simulated motion.
             # Read into a list before writing: write_samples authors inside a change block.
-            animated = UsdGeom.Xformable(prim).TransformMightBeTimeVarying()
+            animated = seen is not None or UsdGeom.Xformable(prim).TransformMightBeTimeVarying()
             samples = [
                 (start_frame + i, _local(mat) * (
-                    _upstream_xform(prim, op_name, Usd.TimeCode(start_frame + i)).GetInverse()
+                    _upstream_at(prim, op_name, start_frame + i, seen).GetInverse()
                     if animated else inv_upstream))
                 for i, mat in enumerate(all_mats)
             ]
@@ -1488,6 +1499,21 @@ def _prims_steps(
         logger.debug("Baked %d frames on %d prims", frame_count, len(targets))
     return results
 
+def _write_joint_state(stage, layer, joints, frame) -> None:
+    """Each joint's simulated angle (or offset) at frame, as UsdPhysics' joint state
+    (state:angular:physics:position, or linear for a prismatic joint), in drive units: what a
+    chunk reacting to the solver reads at the frame before the one it cooks."""
+    with Usd.EditContext(stage, chunk_utils.edit_target(stage, layer)):
+        for prim, value in joints:
+            if not prim or not prim.IsValid():
+                continue
+            kind = "linear" if prim.IsA(UsdPhysics.PrismaticJoint) else "angular"
+            attr = prim.GetAttribute(f"state:{kind}:physics:position")
+            if not attr:
+                attr = prim.CreateAttribute(f"state:{kind}:physics:position", Sdf.ValueTypeNames.Float)
+            sim_bake.write_samples(attr, [(float(frame), float(value))])
+
+
 def simulate_mujoco_articulated(*args, **kwargs) -> dict | None:
     """Simulate an articulated asset and bake a transform per link, straight through.
 
@@ -1557,6 +1583,37 @@ def _articulated_steps(
         world_xf = xform_cache.GetLocalToWorldTransform(prim)
         free.append(dict(t, prim=prim, translate=world_xf.ExtractTranslation(),
                          rot=world_xf.RemoveScaleShear().ExtractRotation()))
+    step = key_bake.stepper(node) if node is not None and not settle_only else None
+    on_frame = None
+    seen = None
+    if step is not None:
+        seen = {}
+        op_name = chunk_utils.xform_op_name(node)
+
+        def on_frame(index, mats, joints):
+            """A frame simulated: written into the layer as it will be baked, where the chunks
+            above read it (at the frame before the one they cook), then they cook the next.
+            Index -1: nothing simulated yet, the chunks above cook the first frame."""
+            frame = start_frame + index
+            if index < 0:
+                step(start_frame)
+                return
+            # What the chunks above put under each body this frame: the final bake divides it out
+            # per frame, as their keys (written after the solve) will compose it.
+            for prim in [found.prim for root in roots for found in _iter_links(root)] + [
+                    stage.GetPrimAtPath(t["path"]) for t in free]:
+                if prim and prim.IsValid():
+                    seen[(str(prim.GetPath()), frame)] = _upstream_xform(prim, op_name, Usd.TimeCode(frame))
+            _write_articulated_results(stage, roots, layer, {n: [m] for n, m in mats.items()
+                                                              if not n.startswith("__free_")},
+                                       frame, False, node)
+            for i, t in enumerate(free):
+                prim = stage.GetPrimAtPath(t["path"])
+                if prim and prim.IsValid() and f"__free_{i}" in mats:
+                    _write_prim_results(stage, prim, layer, t["parent_world_inv"], [mats[f"__free_{i}"]],
+                                        frame, t["scale_xyz"], node, False)
+            _write_joint_state(stage, layer, joints, frame)
+            step(frame + 1)
     gen = _sim_articulated_gen_mj(
         roots,
         frame_count=frame_count,
@@ -1589,6 +1646,7 @@ def _articulated_steps(
         progress=progress,
         cache=cache,
         extra=free,
+        on_frame=on_frame,
     )
 
     results = yield from gen
@@ -1598,14 +1656,14 @@ def _articulated_steps(
         logger.warning("Articulated simulation produced no results")
         return None
 
-    _write_articulated_results(stage, roots, layer, results, start_frame, settle_only, node)
+    _write_articulated_results(stage, roots, layer, results, start_frame, settle_only, node, seen)
     for i, t in enumerate(free):
         # Looked up again: the stage may have changed while the solve ran on a worker.
         prim = stage.GetPrimAtPath(t["path"])
         mats = results.get(f"__free_{i}")
         if prim and prim.IsValid() and mats:
             _write_prim_results(stage, prim, layer, t["parent_world_inv"], mats, start_frame,
-                                t["scale_xyz"], node, settle_only)
+                                t["scale_xyz"], node, settle_only, seen)
     logger.debug("Baked %d frames across %d links and %d free bodies", frame_count, len(results), len(free))
     return results
 
@@ -2870,6 +2928,7 @@ def _sim_articulated_gen_mj(
     progress=None,
     cache: dict | None = None,
     extra: list | None = None,
+    on_frame=None,
 ) -> Generator[int, None, dict | None]:
     """Simulate an articulated asset, yielding frame index and returning per-link matrices.
 
@@ -2881,6 +2940,14 @@ def _sim_articulated_gen_mj(
     on its geometry centre: joint anchors are authored in prim space, and an articulated
     asset is authored as a coherent mechanism, so the far-from-origin problem the rigid
     path guards against does not arise the same way.
+
+    `on_frame(index, mats, joints)`, when given, is called on the main thread after each
+    frame is simulated: mats is each body's world matrix there (by results name, free bodies
+    as they are written), joints is (joint prim, its angle or offset in drive units) per
+    motor. It may change the stage; the motors' targets for the next frame are read after
+    it, so what it has the chunks above write drives the next step (a closed loop). It is
+    called once before the first frame too, with index -1 and nothing simulated, once the
+    model and the targets' zeros are read: the first frame's targets are read after it.
     """
     if not roots:
         return None
@@ -2980,17 +3047,17 @@ def _sim_articulated_gen_mj(
     # Motors: each one's target per frame. The joints start where frame 0 asks, not at the
     # rest pose -- a robot animated from a reach would otherwise snap there on frame 1.
     act_ids, qpos_adr, tracks = _motor_tracks(model, ordered, start_frame, frame_count, zeros)
+    motors = _motors(model, ordered, zeros) if on_frame is not None and tracks is not None else []
+    joint_prims = [m["target"].GetPrim() for m in motors]
+    if motors:
+        # Closed loop: the zeros above are the sliders' rest; the chunks above cook the first
+        # frame now, and it is where the joints start.
+        on_frame(-1, None, None)
+        tracks[0] = _motor_row(motors, start_frame)
     if tracks is not None:
         data.qpos[qpos_adr] = tracks[0]
         data.ctrl[act_ids] = tracks[0]
         _mj.mj_forward(model, data)
-    # A set-down goal closes the loop on a carried body: each frame it is held, the joints
-    # are shifted so it will land on the goal (_set_down_step).
-    goals = [] if tracks is None else _set_down_goals(
-        roots, ordered, model, act_ids, [str(b["prim"].GetPath()) for b, _f in extra_pairs],
-        start_frame, frame_count, up_idx)
-    offsets = [_np.zeros(len(g["columns"])) for g in goals]
-    scratch = _mj.MjData(model) if goals else None
 
     phases = _force_phases(turb_seed)
     sim_t = 0.0
@@ -3003,13 +3070,10 @@ def _sim_articulated_gen_mj(
         _set_mocap(data, collider_tracks, frame)
         if tracks is not None:
             here, there = tracks[frame], tracks[frame + 1]
-            for goal, dq in zip(goals, offsets):
-                if goal["first"] <= frame < goal["until"]:
-                    dq[:] = _set_down_step(model, data, scratch, goal, tracks[goal["until"]], qpos_adr, dq)
-            shift = _np.zeros(len(act_ids))
-            for goal, dq in zip(goals, offsets):
-                if frame >= goal["first"]:          # kept after release, so the arm doesn't swing back
-                    shift[goal["columns"]] += dq
+        if motors:
+            # mj_step leaves the bodies' poses from before its last integration, a substep
+            # behind the joints: closed loop, what the chunks above read is what is baked.
+            _mj.mj_kinematics(model, data)
         for name, bid in ids.items():
             pos = data.xpos[bid]
             quat = data.xquat[bid]
@@ -3017,11 +3081,24 @@ def _sim_articulated_gen_mj(
             mat.SetRotate(Gf.Quatd(float(quat[0]), Gf.Vec3d(float(quat[1]), float(quat[2]), float(quat[3]))))
             mat.SetTranslateOnly(Gf.Vec3d(float(pos[0]), float(pos[1]), float(pos[2])))
             results[name].append(mat)
+        if motors:
+            # Closed loop: this frame goes to the stage, the chunks above cook the next one,
+            # and their targets drive the step to it.
+            mats = {name: results[name][-1] for name in ids}
+            for i, (_b, f) in enumerate(extra_pairs):
+                mats[f"__free_{i}"] = f["world_rest"] * f["rest_inv"] * mats[f"__free_{i}"]
+            joints = [(prim, float(data.qpos[m["adr"]]) / m["to_mj"] + m["zero"])
+                      for prim, m in zip(joint_prims, motors)]
+            yield sim_bake.MAIN
+            on_frame(frame, mats, joints)
+            tracks[frame + 1] = _motor_row(motors, start_frame + frame + 1)
+            yield sim_bake.WORKER
+            here, there = tracks[frame], tracks[frame + 1]
         for sub in range(substeps):
             if tracks is not None:
                 # Eased from this frame's target to the next one's, so a motor is not
                 # yanked once a frame -- a stair-stepped target rings at the frame rate.
-                data.ctrl[act_ids] = here + (there - here) * ((sub + 1) / substeps) + shift
+                data.ctrl[act_ids] = here + (there - here) * ((sub + 1) / substeps)
             # Wind pushes the free roots. A link inside a mechanism inherits the motion
             # through its joint rather than being blown independently, which is both
             # cheaper and what a hinged door on a tumbling appliance actually does.
@@ -3054,98 +3131,6 @@ def _sim_articulated_gen_mj(
         key = f"__free_{i}"
         results[key] = [f["world_rest"] * f["rest_inv"] * m for m in results[key]]
     return results
-
-
-_SET_DOWN = "setDown:"
-_SET_DOWN_CLAMP = math.radians(10.0)    # the most a set-down correction moves a joint
-
-
-def _set_down_goals(roots, ordered, model, act_ids, free_paths, start_frame: int, frame_count: int,
-                    up_idx: int) -> list[dict]:
-    """The set-down goals on the robots (``setDown:*`` on a root prim or an ancestor, as an
-    upstream chunk writes them), in MuJoCo's terms. Main thread: they are read off the stage.
-
-    A goal names a goal point, the box, the hand link holding it, the joints to correct, the
-    frames to correct over (from the grip shutting until it opens) and a gain. A goal naming
-    a joint that is not a motor here, or a body not in this world, is skipped with a warning.
-    """
-    links = {str(link.prim.GetPath()): link for link in ordered}
-    seen, goals = set(), []
-    for root in roots:
-        prim = root.prim
-        while prim and not prim.IsPseudoRoot():
-            path = str(prim.GetPath())
-            goal = prim.GetAttribute(_SET_DOWN + "goal")
-            if path not in seen and goal and goal.HasValue():
-                seen.add(path)
-                if (found := _set_down_goal(prim, goal, links, model, act_ids, free_paths)) is None:
-                    logger.warning("set-down goal on %s names a joint or body not simulated here: skipped", path)
-                else:
-                    found.update(up=up_idx,
-                                 first=max(0, int(prim.GetAttribute(_SET_DOWN + "from").Get()) - start_frame),
-                                 until=min(frame_count, int(prim.GetAttribute(_SET_DOWN + "until").Get()) - start_frame))
-                    goals.append(found)
-            prim = prim.GetParent()
-    return goals
-
-
-def _set_down_goal(prim, goal, links, model, act_ids, free_paths) -> dict | None:
-    """One set-down goal: motor columns, hand and box body ids, the goal point and gain; None
-    when something it names is not here."""
-    stage = prim.GetStage()
-
-    def body_id(path):
-        if (link := links.get(path)) is not None:
-            return _mj.mj_name2id(model, _mj.mjtObj.mjOBJ_BODY, link.name)
-        if path in free_paths:
-            return _mj.mj_name2id(model, _mj.mjtObj.mjOBJ_BODY, f"free_body_{free_paths.index(path)}")
-        return -1
-
-    columns = []
-    for path in prim.GetRelationship(_SET_DOWN + "joints").GetTargets():
-        joint = stage.GetPrimAtPath(path)
-        child = _joint_target(joint.GetRelationship("physics:body1")) if joint else None
-        link = links.get(str(child)) if child else None
-        aid = _mj.mj_name2id(model, _mj.mjtObj.mjOBJ_ACTUATOR, f"{link.name}_joint_motor") if link else -1
-        if aid < 0 or aid not in act_ids:
-            return None
-        columns.append(act_ids.index(aid))
-    hand = [str(p) for p in prim.GetRelationship(_SET_DOWN + "hand").GetTargets()]
-    box = [str(p) for p in prim.GetRelationship(_SET_DOWN + "box").GetTargets()]
-    hand_id = body_id(hand[0]) if hand else -1
-    box_id = body_id(box[0]) if box else -1
-    if not columns or hand_id < 0 or box_id < 0:
-        return None
-    return {"columns": _np.array(columns), "hand": hand_id, "box": box_id,
-            "goal": _np.array(goal.Get(), dtype=float), "gain": float(prim.GetAttribute(_SET_DOWN + "gain").Get())}
-
-
-def _set_down_step(model, data, scratch, goal: dict, release: _np.ndarray, qpos_adr, dq: _np.ndarray) -> _np.ndarray:
-    """One frame of a set-down correction: the motor offsets `dq` moved a `gain` share toward
-    landing the box on the goal (across the floor; its height is the move's). The box is
-    taken where it sits in the hand now and carried to the arm's pose at release (`release`
-    plus `dq`) by forward kinematics; its Jacobian over the joints comes from nudging each."""
-    hand, box = goal["hand"], goal["box"]
-    held = data.xmat[hand].reshape(3, 3).T @ (data.xpos[box] - data.xpos[hand])
-
-    def landing(motors):
-        scratch.qpos[:] = data.qpos
-        scratch.qpos[qpos_adr] = motors
-        _mj.mj_kinematics(model, scratch)
-        return scratch.xpos[hand] + scratch.xmat[hand].reshape(3, 3) @ held
-
-    q = release.copy()
-    q[goal["columns"]] += dq
-    here = landing(q)
-    jac = _np.zeros((3, len(dq)))
-    for k, c in enumerate(goal["columns"]):
-        nudged = q.copy()
-        nudged[c] += 1e-3
-        jac[:, k] = (landing(nudged) - here) / 1e-3
-    miss = goal["goal"] - here
-    miss[goal["up"]] = 0.0
-    step = jac.T @ _np.linalg.solve(jac @ jac.T + 1e-4 * _np.eye(3), miss)
-    return _np.clip(dq + goal["gain"] * step, -_SET_DOWN_CLAMP, _SET_DOWN_CLAMP)
 
 
 def _articulated_colliders(colliders, up_idx, friction, substeps, dt, hfield_res, floor_drop,
@@ -3450,8 +3435,18 @@ def _motor_tracks(model, ordered, start_frame: int, frame_count: int, zeros: dic
     `zeros` (by link name) replaces the defaults for a model kept from an earlier pose: its
     zero is the pose it was built in, so a target is measured from the default it had then.
     """
-    act_ids, qpos_adr, columns = [], [], []
-    times = [Usd.TimeCode(start_frame + f) for f in range(frame_count + 1)]
+    motors = _motors(model, ordered, zeros)
+    if not motors:
+        return [], [], None
+    rows = [_motor_row(motors, start_frame + f) for f in range(frame_count + 1)]
+    return [m["aid"] for m in motors], [m["adr"] for m in motors], _np.array(rows)
+
+
+def _motors(model, ordered, zeros: dict | None = None) -> list[dict]:
+    """The motors, in the order _motor_tracks gives their columns: each one's actuator id,
+    qpos address, drive target attribute, the target value its MuJoCo zero is, and the factor
+    to MuJoCo units. Main thread: read off the stage."""
+    motors = []
     for link in ordered:
         j = link.joint
         if j is None or not j.motor:
@@ -3460,20 +3455,22 @@ def _motor_tracks(model, ordered, start_frame: int, frame_count: int, zeros: dic
         jid = _mj.mj_name2id(model, _mj.mjtObj.mjOBJ_JOINT, f"{link.name}_joint")
         if aid < 0 or jid < 0:
             continue
-        to_mj = math.radians(1.0) if j.kind == "revolute" else 1.0
         current = j.target.Get(Usd.TimeCode.Default())
         current = float(current) if current is not None else 0.0
-        zero = zeros.get(link.name, current) if zeros is not None else current
-        act_ids.append(aid)
-        qpos_adr.append(int(model.jnt_qposadr[jid]))
-        column = []
-        for t in times:
-            value = j.target.Get(t)
-            column.append(((float(value) if value is not None else current) - zero) * to_mj)
-        columns.append(column)
-    if not act_ids:
-        return [], [], None
-    return act_ids, qpos_adr, _np.array(columns).T
+        motors.append({"aid": aid, "adr": int(model.jnt_qposadr[jid]), "target": j.target,
+                       "current": current,
+                       "zero": zeros.get(link.name, current) if zeros is not None else current,
+                       "to_mj": math.radians(1.0) if j.kind == "revolute" else 1.0})
+    return motors
+
+
+def _motor_row(motors: list[dict], frame: float) -> list[float]:
+    """Each motor's target at frame, in MuJoCo units from its zero (main thread)."""
+    row = []
+    for m in motors:
+        value = m["target"].Get(Usd.TimeCode(frame))
+        row.append(((float(value) if value is not None else m["current"]) - m["zero"]) * m["to_mj"])
+    return row
 
 
 def _exclude_initial_overlaps(spec, model, only=None) -> int:
@@ -3521,7 +3518,7 @@ def _exclude_initial_overlaps(spec, model, only=None) -> int:
 
 
 def _write_articulated_results(stage, roots, layer, results, start_frame,
-                               settle_only=False, node=None):
+                               settle_only=False, node=None, seen=None):
     """Author each link's simulated transform back onto its own prim.
 
     Follows _write_prim_results rather than authoring a plain transform op, for the two
@@ -3594,10 +3591,11 @@ def _write_articulated_results(stage, roots, layer, results, start_frame,
                 # animation in, and the link would move by it twice.
                 # Read into a list before writing: write_samples authors inside a change
                 # block, where reading the prim being written is not to be trusted.
-                animated = UsdGeom.Xformable(prim).TransformMightBeTimeVarying()
+                # Stepped, `seen` holds what was above at each frame as it was stepped.
+                animated = seen is not None or UsdGeom.Xformable(prim).TransformMightBeTimeVarying()
                 samples = [
                     (start_frame + i, mat * parent_world_inv * (
-                        _upstream_xform(prim, op_name, Usd.TimeCode(start_frame + i)).GetInverse()
+                        _upstream_at(prim, op_name, start_frame + i, seen).GetInverse()
                         if animated else inv_upstream))
                     for i, mat in enumerate(mats)
                 ]
@@ -3704,6 +3702,11 @@ def _run(owner, notice, sender) -> None:
     layer = owner.get_edit_context()
     if not layer:
         return
+    if key_bake.stepper(_chunk) is not None:
+        # The chunks above read each frame off the scene as it is simulated, so the frames
+        # written must win then, not only once the bake lands (finish). Now, before any prim
+        # is read: the reorder recomposes the stage.
+        sim_bake.promote(layer)
     # A fractured instancer with Breakable on bakes through the breakage path instead -- on a
     # worker thread, keeping the last bake on screen until the new one is ready.
     if not live and _chunk.get_param("breakable", chunk.is_param_t(bool)).value and _run_breakable(
@@ -3998,8 +4001,9 @@ def _run(owner, notice, sender) -> None:
                 + (f"\n{collider_warning}" if collider_warning else ""))
         _chunk.unset_state(chunk.ChunkFlags.State.STALE)
 
+    # Stepping the chunks above runs inside this cook (key_bake.stepper), so it finishes here.
     sim_bake.run(_chunk, bake, report=lambda text: _report(_chunk, text), finish=finish, name="RBDSolver",
-                 inline=live)
+                 inline=live or key_bake.stepper(_chunk) is not None)
 
 
 def _live_cache(node, path) -> dict:
@@ -4791,6 +4795,13 @@ def main() -> chunk.Chunk:
 
 
 
+def steps_frames(node) -> bool:
+    """It can step frame by frame: with a chunk above it that reacts to the solver, each frame
+    is written out and the chunks above cook the next before it is simulated (key_bake). The
+    articulated path does; the others bake as before, with the range sampled first."""
+    return True
+
+
 def baked_frames(node):
     """The frames it simulates: while it cooks, the animated chunks above it hold them as
     time samples (key_bake)."""
@@ -4814,10 +4825,9 @@ def config() -> chunk.DefaultConfig:
         of a PointInstancer — as keyframed animation over the frame range. Several
         selected prims are solved together and collide with each other. Add colliders
         for objects to rest on or in (a heightfield is built for concave shapes like
-        bowls). A robot carrying a box can be given a set-down goal (setDown:* on its
-        prim: goal point, box, hand, joints, frames, gain): while the box is held, the
-        solver shifts the joints' drive targets so it lands on the goal. Requires the
-        'mujoco' package.
+        bowls). A chunk above that reacts to the solver (key_bake) is cooked each frame
+        of an articulation's solve and sets the next frame's drive targets: a controller
+        in the loop. Requires the 'mujoco' package.
         """
         ),
         # Declared, not just described. Saying it in the description tells a person

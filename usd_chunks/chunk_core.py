@@ -4631,6 +4631,11 @@ class ChunkConfig(AttributesBase):
     # change does not cook it. Otherwise a keyed param reads the keys' value at the current
     # frame, and a frame change cooks its chunk as a new value does (key_bake).
     reads_keys: bool = attrs.field(default=False)
+    # The module reads a simulation below it (chunk.solver_stage): where the solver had a body
+    # or a joint at the frame before chunk.cooking_frame(node). A solver that steps (its steps_frames hook) then
+    # cooks it, and the chunks between it and the solver, once a frame as it simulates, and
+    # drives its next step with what they wrote: a controller in the loop (key_bake).
+    reacts_to_solver: bool = attrs.field(default=False)
     # Param values a chunk of this module gets when it is made new -- from a menu or a script
     # (MenuEntry.create) -- and not when a saved one is loaded. For a better default that must
     # not change saved networks: a saved chunk stores only the values that differ from main()'s
