@@ -291,6 +291,7 @@ def _send(scene, params: list) -> None:
     from usd_chunks.chunk_core import ChunkVectorBase  # noqa: PLC0415 -- chunk_core imports this
     from usd_chunks.chunk_notice import ChunkNoticeAlias  # noqa: PLC0415 -- see above
 
+    outer = chunk_cook.is_batching()
     _holding.update(c for c in scene.get_chunks() if c.get_config() is not None and _reads_keys(c))
     try:
         with chunk_cook.batched_solve():
@@ -302,6 +303,12 @@ def _send(scene, params: list) -> None:
                 sender.execute()
                 if isinstance(param, ChunkVectorBase):
                     sender.send_self(ChunkNoticeAlias.VALUE_CHANGED)
+        if outer:
+            # Inside another batch (an edit's, whose flush cooks the chunk this is sampled for),
+            # the block above joined it and solved nothing: the chunks below would cook after
+            # the whole range, each frame holding the first's result. Solved and cooked now.
+            chunk_cook.solve_batched()
+            chunk_cook.flush(force=True)
     finally:
         _holding.clear()
 

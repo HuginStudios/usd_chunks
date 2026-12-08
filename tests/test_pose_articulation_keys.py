@@ -201,3 +201,22 @@ def test_a_joint_at_rest_on_a_key_is_sampled_at_rest(tmp_path) -> None:
         assert target.Get(Usd.TimeCode(2)) == pytest.approx(4.0)
         assert target.Get(Usd.TimeCode.Default()) == pytest.approx(0.0), \
             "the slider at rest: the default is the layers below's, not the last frame's"
+
+
+def test_keys_bake_when_an_edit_cooks_the_solver(tmp_path, monkeypatch) -> None:
+    """An edit in a change block cooks the solver in the block's own solve: each frame the
+    pose is sampled at still cooks then, so the solver bakes from the keyed frames, not from
+    the slider held over the whole range."""
+    urdf = tmp_path / "arm.urdf"
+    urdf.write_text(URDF, encoding="utf-8")
+    with Scene.new() as scene:
+        robot = scene.create.urdf_import(primpath_location="/World/robot", file_path=str(urdf))
+        pose = scene.create.pose_articulation(robot, prim_path="/World/robot", upper=10.0)
+        chunk.set_key(pose.get_param("upper"), 1, 0.0)
+        chunk.set_key(pose.get_param("upper"), 11, 40.0)
+        after = scene.create.rbd_solver(pose, prim_path="/World/robot", frame_count=11, start_frame=1)
+        scene.set_output(after)
+        seen = _solver_reads(monkeypatch, after)
+        with chunk.change_block():
+            after.get_param("frame_count").value = 10
+        assert seen and seen[-1] == pytest.approx(20.0)
