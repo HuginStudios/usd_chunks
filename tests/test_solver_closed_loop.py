@@ -9,6 +9,8 @@ authors nothing: the rest is Pose Articulation's, whose targets go with its link
 """
 from __future__ import annotations
 
+import importlib.util
+
 import attrs
 import pytest
 from pxr import Usd, UsdGeom
@@ -16,6 +18,9 @@ from pxr import Usd, UsdGeom
 from usd_chunks import Scene, chunk, chunk_utils, cook_cache, key_bake
 
 from chunk_stubs import register_stub_module
+
+#: The solve these tests check (the arm reaching its targets) is MuJoCo's.
+needs_mujoco = pytest.mark.skipif(importlib.util.find_spec("mujoco") is None, reason="mujoco not installed")
 
 URDF = """<robot name="arm">
   <link name="base"><inertial><mass value="2"/></inertial>
@@ -86,6 +91,7 @@ def _network(tmp_path, reacts: bool, by_hook: bool = False, stepped: list | None
     return scene, solver, seen
 
 
+@needs_mujoco
 def test_a_reacting_chunk_drives_the_next_step(tmp_path) -> None:
     scene, solver, seen = _network(tmp_path, reacts=True)
     with scene:
@@ -111,6 +117,7 @@ def test_without_reacting_it_plays_blind(tmp_path) -> None:
         assert _turned(scene.get_stage(), FIRST + COUNT - 1) == pytest.approx(0.0, abs=1.0)
 
 
+@needs_mujoco
 def test_a_hook_can_say_a_chunk_reacts(tmp_path) -> None:
     """reacts_to_solver(node) in the module, for a chunk that reacts only with some params set."""
     stepped: list[bool] = []
@@ -140,6 +147,7 @@ def test_sampled_for_an_export_it_is_not_stepped(tmp_path) -> None:
         assert not any(stepped)
 
 
+@needs_mujoco
 def test_a_stepping_solve_is_not_read_back_from_the_cook_cache(tmp_path, monkeypatch) -> None:
     """Its result is the loop's, not its inputs' alone: a bake cached from the same inputs (solved open loop,
     in an earlier session) must not stand in for it, so a stepping solver never asks the cook cache. (Its
@@ -161,6 +169,7 @@ def test_a_stepping_solve_is_not_read_back_from_the_cook_cache(tmp_path, monkeyp
         assert _turned(scene.get_stage(), FIRST + COUNT - 1) == pytest.approx(THEN, abs=10.0)
 
 
+@needs_mujoco
 def test_it_reads_each_frame_in_a_scene_made_after_another(tmp_path) -> None:
     """The solver's layer is the weakest chunk layer until its bake lands (sim_bake.promote), and
     Pose Articulation authors the joint state's default over it: while stepping, the frames it
@@ -174,6 +183,7 @@ def test_it_reads_each_frame_in_a_scene_made_after_another(tmp_path) -> None:
         assert _turned(scene.get_stage(), FIRST + COUNT - 1) == pytest.approx(THEN, abs=10.0)
 
 
+@needs_mujoco
 def test_a_keyed_chunk_above_is_divided_out_at_each_frame(tmp_path) -> None:
     """Stepped, a keyed chunk above holds one frame's value at a time, and after the solve the
     frame the host is on. The bake divides out what was above each body as each frame was stepped,
