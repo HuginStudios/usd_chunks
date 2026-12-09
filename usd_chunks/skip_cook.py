@@ -1991,8 +1991,11 @@ def _execute(chunk, main: Usd.Stage, layer: Sdf.Layer, mask: set[Sdf.Path] | Non
     prims = _chunk_prims(chunk)
     whole = _whole(mask)
     with cook_stage(main, layer, EVERYTHING if whole else mask | prims, hidden, swap) as watch:
-        watch.parents = set() if whole else {parent for path in prims for parent in _ancestors(path)
-                         if parent.HasPrefix(_CHUNKS_ROOT) and parent not in prims}
+        # Walked once per distinct parent, as _chunk_prims does: siblings share one, and a cook wired to
+        # many chunks walked every ancestor of every one of them.
+        watch.parents = set() if whole else {parent for up in {path.GetParentPath() for path in prims}
+                                             for parent in _ancestors(up)
+                                             if parent.HasPrefix(_CHUNKS_ROOT) and parent not in prims}
         watches.append(watch)
         try:
             execute(chunk)
