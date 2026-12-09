@@ -106,6 +106,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A param hidden on its own inside an open group (a box a menu shows only for some choices)
+  has no port on its graph node unless it is wired. It had one parked at the middle of the
+  group: a stray dot beside whichever row sat there.
 - Scatter Points places nothing on a surface with no face to place on (a mesh emptied upstream,
   or every face past Max Slope) and says why. Before, it put down the preview grid, or filled
   the emptied mesh's old bounds.

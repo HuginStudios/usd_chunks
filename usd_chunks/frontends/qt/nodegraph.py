@@ -1815,7 +1815,12 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
                 # anyway is what put a port floating below the node entirely, disconnected
                 # from anything drawn. Anchor at the nearest visible ContainerWidget
                 # ancestor instead, same as the collapsed-group case above but for a
-                # param hidden on its own rather than by its group.
+                # param hidden on its own rather than by its group. Unwired, it gets no port at
+                # all, as in a collapsed group: parked at the group's middle, it was a stray dot
+                # beside whichever row sat there.
+                wired_row = chunk_graph.is_list_row(param) and chunk_utils.is_expression_text(param.raw_value)
+                if param.name not in connected and not wired_row:
+                    continue
                 effective: QtWidgets.QWidget | None = None
                 parent = widget.parent()
                 while parent is not None and parent is not chunk_widget:

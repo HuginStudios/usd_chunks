@@ -434,3 +434,49 @@ def test_collapsing_a_group_built_after_the_proxy_moves_its_ports(graph) -> None
     assert abs(wired_in.pos().y() - header_y) <= inner_container.height(), (
         "the wired port must sit at Inner's header"
     )
+
+
+def _hidden_in_group_module():
+    """A chunk whose open Material group shows one param and hides another, as a menu that shows only
+    the boxes its choice reads does."""
+    module = register_stub_module()
+
+    def main():
+        c = chunk_mod.Chunk(module.module_name)
+        group = chunk_mod.Group("Material", flags=_GF)
+        group.add_param(chunk_mod.Slider("shown", "Shown", default_value=1.0))
+        group.add_param(chunk_mod.Slider("wired", "Wired", default_value=1.0))
+        hidden = chunk_mod.Slider("hidden", "Hidden", default_value=1.0)
+        hidden.set_state(ChunkFlags.State.HIDDEN)
+        group.add_param(hidden)
+        c.add_param(group)
+        return c
+
+    module.module.main = main
+    return module
+
+
+def test_a_hidden_param_in_an_open_group_has_no_port_unless_wired(graph) -> None:
+    """Regression: a param hidden on its own inside an open group kept a port, parked at the middle of
+    the group: a stray dot beside whichever row sat there. Unwired, it has nothing to point at, as in a
+    collapsed group; wired, it keeps its port so the wire still lands."""
+    qapp, reg, scene, docker = graph
+    src = _mk(reg.get_chunk_module("transform"), scene)
+    chunk = _mk(_hidden_in_group_module(), scene)
+    qapp.processEvents()
+    gv = docker.tab_widget.get_current_graph_view()
+    node_src = gv.scene()._nodes[get_chunk_prim_path(src)]
+    node = gv.scene()._nodes[get_chunk_prim_path(chunk)]
+    _pump(qapp, 0.3)
+
+    node_path = str(node.prim.GetPath())
+    assert node.get_port(f"{node_path}.inputs:shown") is not None
+    assert node.get_port(f"{node_path}.inputs:hidden") is None, "an unwired hidden param has no port"
+    assert node.get_port(f"{node_path}.outputs:hidden") is None
+
+    src_out = node_src.get_port(f"{node_src.prim.GetPath()}.outputs:tx")
+    gv._author_connection(src_out, node.get_port(f"{node_path}.inputs:wired"))
+    gv.scene()._build_edges()
+    chunk.get_param("wired").set_state(ChunkFlags.State.HIDDEN)
+    _pump(qapp, 0.3)
+    assert node.get_port(f"{node_path}.inputs:wired") is not None, "a wired hidden param keeps its port"
