@@ -77,3 +77,23 @@ def test_the_panel_keeps_asking_a_wrapped_label_its_height(qapp):
     widget, _ = _label(qapp, "a long readout " * 20)
     widget.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Minimum)
     assert widget.sizePolicy().hasHeightForWidth()
+
+
+def test_a_wrapped_label_shrinks_when_wider_or_shorter(qapp):
+    """Reported in the node graph: a readout already set when its node was built kept the height its
+    text needed at the narrow width it was first laid out at -- a tall empty block round three lines.
+    Qt's heightForWidth never answers less than the minimum height, so a minimum height taken from it
+    could only grow."""
+    widget, readout = _label(qapp, "a long readout " * 20)
+    widget.show()
+    widget.resize(100, 40)
+    qapp.processEvents()
+    narrow = widget.minimumHeight()
+
+    widget.resize(400, 40)
+    qapp.processEvents()
+    assert widget.minimumHeight() < narrow, "wider, the wrapped text needs fewer lines"
+
+    readout.value = "short"
+    qapp.processEvents()
+    assert widget.minimumHeight() <= widget.fontMetrics().height() + 2, "one line of text, one line high"

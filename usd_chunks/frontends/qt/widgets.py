@@ -882,8 +882,13 @@ class ChunkLabelWidget(ChunkParamWidgetBase[chunk.Label], QtWidgets.QLabel):
         Height-for-width alone was not enough: a node graph's panel sits in a graphics proxy
         whose layouts go by minimum sizes, so the row stayed one height and the text spilled
         over its neighbours. A minimum height travels up every layout to the panel.
+
+        Measured with the minimum cleared: QLabel.heightForWidth never answers less than the
+        minimum height, so a readout first laid out narrow kept that height when it got wider
+        or shorter -- a tall empty block round a few lines of text.
         """
         if self.wordWrap() and self.width() > 0:
+            self.setMinimumHeight(0)
             self.setMinimumHeight(self.heightForWidth(self.width()))
 
     def resizeEvent(self, event):  # noqa: N802 - Qt's name

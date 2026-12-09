@@ -106,6 +106,10 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A readout in a graph node fits its text. One already set when the node was built (a chunk
+  that cooked while the network opened) kept the height its text needed at the narrow width it
+  was first laid out at: a tall empty block round a few lines. It now shrinks when it gets
+  wider or its text shorter.
 - Scatter Points places nothing on a surface with no face to place on (a mesh emptied upstream,
   or every face past Max Slope) and says why. Before, it put down the preview grid, or filled
   the emptied mesh's old bounds.
