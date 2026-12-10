@@ -376,6 +376,12 @@ def _pivot_changed(owner, notice, sender):
     node = owner.get_chunk()
     if node is None:
         return
+    if not hasattr(node, _PIVOT_APPLIED):
+        # Not cooked yet: the pivot is being given, not moved -- a script making the chunk with
+        # its pivot, rotation and translate. Compensating here would shift translate by the
+        # rotation about a pivot that was never anywhere else (in a change block, after every
+        # param is set, so nothing overwrites the shift). The first cook remembers this pivot.
+        return
     _set_pivot(node, pivot(node) or (0.0, 0.0, 0.0))
 
 

@@ -106,6 +106,10 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A Transform made by a script with a pivot and a rotation turns about that pivot. Before, the
+  pivot was taken as a move and translate shifted to make up for it: inside `chunk.change_block()`
+  always, and outside it whenever a translate axis was left out. A part drawn 7.7 m from its
+  origin landed 10 m away.
 - Scatter Points places nothing on a surface with no face to place on (a mesh emptied upstream,
   or every face past Max Slope) and says why. Before, it put down the preview grid, or filled
   the emptied mesh's old bounds.
