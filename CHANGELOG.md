@@ -11,6 +11,10 @@ This file starts with the first release; development before that is in the commi
 
 ### Added
 
+- CAD Import: Origin. Bottom Middle moves the assembly so the middle of its base sits on the
+  location's origin (along the stage's up axis), as a SimReady asset has it; Centre uses the
+  middle of its bounds. As In File, the default, keeps the CAD file's origin as before. A part
+  drawn metres from its file's origin made a rigid body Newton's MuJoCo Warp could not step.
 - Scatter Points: Rules Per Row. Turn it on and each Prototypes row gets Fields, a slope band,
   its own Spacing, and Keep Away From / Stay Near the rows above it. A row with a rule is
   placed in a pass of its own, so one Scatter Points can lay out every layer of an island.

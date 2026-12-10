@@ -266,6 +266,23 @@ def test_sibling_names_never_collide() -> None:
     assert ci._unique("2 bad/name", set()).isidentifier()
 
 
+def test_bounds_come_from_the_points_not_a_box_per_part() -> None:
+    """A part turned 45 degrees: the box of its own corners, turned with it, reaches 1.41
+    up where the part reaches 0.71, and Bottom Middle would then sit below the part."""
+    proto = ci._Proto(name="tri", points=[Gf.Vec3f(0, 0, 0), Gf.Vec3f(1, 0, 0), Gf.Vec3f(0, 1, 0)],
+                      counts=[3], indices=[0, 1, 2], face_colors=[None])
+    turned = Gf.Matrix4d().SetRotate(Gf.Rotation(Gf.Vec3d(0, 0, 1), 45.0)) * Gf.Matrix4d().SetTranslate(Gf.Vec3d(5, 0, 0))
+    bounds = ci._bounds(ci._Scene(protos=[proto], roots=[_placed("a", 0, matrix=turned)]))
+
+    half = 0.5 ** 0.5
+    assert bounds.GetMin() == pytest.approx(Gf.Vec3d(5 - half, 0, 0), abs=1e-6)
+    assert bounds.GetMax() == pytest.approx(Gf.Vec3d(5 + half, half, 0), abs=1e-6)
+
+    shift = ci._origin_shift(bounds, "Bottom Middle", 1)
+    assert shift.ExtractTranslation() == pytest.approx(Gf.Vec3d(-5, 0, 0), abs=1e-6)
+    assert ci._origin_shift(bounds, "As In File", 1) is None
+
+
 # ---------------------------------------------------------------------------
 # reading -- needs the OCCT wheel
 # ---------------------------------------------------------------------------
@@ -598,3 +615,39 @@ def test_a_revision_with_the_same_name_keeps_the_location(step_file, tmp_path) -
         cad.get_param("file_path").value = str(revision)
         assert cad.get_param("primpath_location").value == "/widget"
         assert scene.get_stage().GetPrimAtPath("/widget/Widget/left")
+
+
+@needs_ocp
+@pytest.mark.parametrize("keep_hierarchy", [True, False])
+def test_origin_moves_the_assembly_onto_the_location(step_file, keep_hierarchy) -> None:
+    """The widget runs -20..300 mm in x, -20..250 in y and 0..160 in z, its origin at a corner.
+    Bottom Middle puts the middle of its base on /W's origin, Centre the middle of its bounds,
+    As In File leaves it; "bottom" is along the stage's up axis."""
+    found = {}
+    for origin in ("As In File", "Bottom Middle", "Centre"):
+        with Scene.new() as scene:
+            cad = scene.create.cad_import(file_path=step_file, primpath_location="/W", origin=origin,
+                                          keep_hierarchy=keep_hierarchy)
+            scene.set_output(cad)
+            stage = scene.get_stage()
+            up = 1 if UsdGeom.GetStageUpAxis(stage) == UsdGeom.Tokens.y else 2
+            metres = UsdGeom.GetStageMetersPerUnit(stage)
+            cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_])
+            placed = [p for p in stage.GetPrimAtPath("/W").GetChildren() if p.GetName() != "Prototypes"]
+            box = Gf.Range3d()
+            for prim in placed:
+                box.UnionWith(cache.ComputeWorldBound(prim).ComputeAlignedRange())
+            found[origin] = (Gf.Vec3d(box.GetMin()) * metres, Gf.Vec3d(box.GetMax()) * metres, up)
+
+    low, high, up = found["As In File"]
+    assert low == pytest.approx(Gf.Vec3d(-0.02, -0.02, 0.0), abs=1e-6)
+    assert high == pytest.approx(Gf.Vec3d(0.3, 0.25, 0.16), abs=1e-6)
+
+    low, high, up = found["Bottom Middle"]
+    middle = (low + high) / 2
+    assert low[up] == pytest.approx(0.0, abs=1e-6)
+    assert [middle[axis] for axis in range(3) if axis != up] == pytest.approx([0.0, 0.0], abs=1e-6)
+    assert high - low == pytest.approx(Gf.Vec3d(0.32, 0.27, 0.16), abs=1e-6), "moved, not resized"
+
+    low, high, _up = found["Centre"]
+    assert (low + high) / 2 == pytest.approx(Gf.Vec3d(0, 0, 0), abs=1e-6)
