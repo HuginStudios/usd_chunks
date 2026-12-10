@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import importlib
 import shutil
+from collections import Counter
 
 import pytest
 from pxr import Gf, Sdf, Usd, UsdGeom
@@ -25,11 +26,17 @@ from pxr import Gf, Sdf, Usd, UsdGeom
 from usd_chunks import Scene, chunk, sdf_authoring
 
 try:
-    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder
-    from OCP.gp import gp_Trsf, gp_Vec
+    from OCP.BRepPrimAPI import (
+        BRepPrimAPI_MakeBox,
+        BRepPrimAPI_MakeCone,
+        BRepPrimAPI_MakeCylinder,
+        BRepPrimAPI_MakeSphere,
+    )
+    from OCP.gp import gp_Pnt, gp_Pnt2d, gp_Trsf, gp_Vec
+    from OCP.Poly import Poly_Triangle, Poly_Triangulation
     from OCP.Quantity import Quantity_Color, Quantity_TOC_RGB
     from OCP.STEPCAFControl import STEPCAFControl_Writer
-    from OCP.STEPControl import STEPControl_StepModelType
+    from OCP.STEPControl import STEPControl_StepModelType, STEPControl_Writer
     from OCP.TCollection import TCollection_ExtendedString
     from OCP.TDataStd import TDataStd_Name
     from OCP.TDocStd import TDocStd_Document
@@ -405,6 +412,81 @@ def test_faces_are_not_welded_together(widget) -> None:
 def test_a_file_that_is_not_there_is_reported_not_raised() -> None:
     with pytest.raises(RuntimeError):
         ci._extract("no_such_file.stp", ci._Settings(0.1, True, 30.0, False))
+
+
+# ---------------------------------------------------------------------------
+# a mesh that passes a simulator's mesh checks
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def pointed(tmp_path_factory):
+    """A ball and a cone. OCCT meshes a sphere's poles and a cone's tip with several nodes on
+    one spot, and the triangles between them have no area."""
+    pytest.importorskip("OCP", reason="needs cadquery-ocp")
+    writer = STEPControl_Writer()
+    writer.Transfer(BRepPrimAPI_MakeSphere(20.0).Shape(), STEPControl_StepModelType.STEPControl_AsIs)
+    writer.Transfer(BRepPrimAPI_MakeCone(20.0, 0.0, 40.0).Shape(), STEPControl_StepModelType.STEPControl_AsIs)
+    path = tmp_path_factory.mktemp("cad") / "pointed.stp"
+    writer.Write(str(path))
+    return ci._extract(str(path), ci._Settings(0.01, True, 20.0, False))
+
+
+@needs_ocp
+def test_no_triangle_without_area_and_no_unused_point(pointed) -> None:
+    """NVIDIA's asset validator warns on a face with no area and fails a mesh with a point
+    no face uses. Area is measured as it measures it: float32, the corners in written order.
+    Its manifold rule is kept too: no point at the end of more than two open edges."""
+    assert len(pointed.protos) == 2
+    for proto in pointed.protos:
+        p = proto.points
+        corners = [proto.indices[i:i + 3] for i in range(0, len(proto.indices), 3)]
+        flat = [abc for abc in corners if Gf.Cross(p[abc[1]] - p[abc[0]], p[abc[2]] - p[abc[0]]).GetLength() == 0.0]
+        assert not flat, f"{len(flat)} triangles with no area"
+        assert set(proto.indices) == set(range(len(p))), "a point no triangle uses"
+        assert len(proto.uvs) == len(p) and len(proto.face_colors) == len(proto.counts)
+
+        edges = Counter(tuple(sorted(edge)) for a, b, c in corners for edge in ((a, b), (b, c), (c, a)))
+        open_ends = Counter(point for edge, faces in edges.items() if faces == 1 for point in edge)
+        assert max(open_ends.values(), default=0) <= 2, "a point at the end of more than two open edges"
+
+
+@needs_ocp
+def test_a_node_no_triangle_uses_is_left_out() -> None:
+    """Some flat faces in real STEP files come out of OCCT's mesher with boundary nodes no
+    triangle uses. A face made by hand stands in for them: node 4 is in no triangle, and node
+    5 sits on node 2, so the only triangle using it has no area."""
+    triangulation = Poly_Triangulation(5, 2, True)
+    for i, (x, y) in enumerate([(0, 0), (1, 0), (0, 1), (2, 2), (1, 0)], start=1):
+        triangulation.SetNode(i, gp_Pnt(x, y, 0.0))
+        triangulation.SetUVNode(i, gp_Pnt2d(x, y))
+    triangulation.SetTriangle(1, Poly_Triangle(1, 2, 3))
+    triangulation.SetTriangle(2, Poly_Triangle(2, 5, 3))
+
+    nodes, points, triangles = ci._face_mesh(triangulation, gp_Trsf(), False)
+    assert nodes == [1, 2, 3]
+    assert [tuple(p) for p in points] == [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+    assert triangles == [(0, 1, 2)]
+    assert ci._face_mesh(triangulation, gp_Trsf(), True)[2] == [(0, 2, 1)], "a reversed face winds the other way"
+    assert len(ci._face_uvs(triangulation, nodes, points, triangles)) == 3
+
+
+@needs_ocp
+def test_a_triangle_with_no_area_is_closed_up_not_left_as_a_slit() -> None:
+    """A sphere's pole as OCCT meshes it: a node per triangle at the pole (1 and 2 on one
+    spot), with a triangle of no area between them. Dropping only that triangle leaves its
+    neighbours with no shared edge; closing it up makes node 2 node 1, and they share 1-4."""
+    triangulation = Poly_Triangulation(5, 3, True)
+    for i, (x, y, z) in enumerate([(0, 0, 1), (0, 0, 1), (1, 0, 0), (0, 1, 0), (-1, 0, 0)], start=1):
+        triangulation.SetNode(i, gp_Pnt(x, y, z))
+        triangulation.SetUVNode(i, gp_Pnt2d(i, 0))
+    triangulation.SetTriangle(1, Poly_Triangle(1, 3, 4))
+    triangulation.SetTriangle(2, Poly_Triangle(1, 4, 2))
+    triangulation.SetTriangle(3, Poly_Triangle(2, 4, 5))
+
+    nodes, _points, triangles = ci._face_mesh(triangulation, gp_Trsf(), False)
+    assert nodes == [1, 3, 4, 5]
+    assert triangles == [(0, 1, 2), (0, 2, 3)]
 
 
 # ---------------------------------------------------------------------------

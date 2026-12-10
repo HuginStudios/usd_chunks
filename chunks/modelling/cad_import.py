@@ -45,7 +45,9 @@ So the four things a converter usually throws away all survive here:
 its own vertices, so a renderer computing normals averages them *within* a face and creases
 *between* faces. That is exactly the CAD look -- smooth cylinders, sharp edges -- for free,
 with no authored normals to go stale. `subdivisionScheme` is set to `none` for the same
-reason: the default would round every hard edge off.
+reason: the default would round every hard edge off. What OCCT's mesher leaves that is not
+surface is dropped, face by face: triangles with no area (a sphere's pole, a cone's tip) and
+nodes no triangle uses. Mesh checks such as NVIDIA's asset validator reject both.
 
 Units: the file is read with OCCT's target unit set to metres, so whatever the STEP declares
 is converted for us, and the result is then divided by the stage's `metersPerUnit`. The
@@ -365,7 +367,77 @@ def _open_document(path: str):
     return XCAFDoc_DocumentTool.ShapeTool_s(main), XCAFDoc_DocumentTool.ColorTool_s(main)
 
 
-def _face_uvs(triangulation, points, indices, base, node_count, first_triangle) -> list:
+def _face_mesh(triangulation, trsf, reversed_face: bool) -> tuple[list, list, list]:
+    """One face's points and triangles, without triangles that cover no area or unused nodes.
+
+    OCCT's mesher leaves two things in a face that a mesh check rejects. NVIDIA's asset
+    validator, for one, fails a mesh with points no face uses and warns on faces with no
+    area. The first: triangles with no area, where several nodes sit on one spot (a sphere's
+    pole, a cone's tip, a degenerate B-spline edge). The second: on some flat faces, nodes on
+    the boundary that no triangle uses. Both go here, before the points are numbered.
+
+    A triangle with two corners on one spot is closed up, not just dropped: the later node
+    becomes the earlier one wherever it is used, so the triangles either side share an edge
+    again. Dropped alone, it leaves a slit whose ends touch four open edges, which the same
+    validator counts as non-manifold. The node kept brings its own UV, so the triangles round
+    a pole share one there and a tiling texture swirls a little tighter at the pole (it swirled
+    before too: a pole is where a surface's own UVs pinch). Nodes on one spot that share no
+    such triangle, like the two sides of a seam, stay apart.
+
+    The area is measured as such a check measures it: on the float32 points, in the order the
+    corners are written, so a triangle kept here does not come out as zero there.
+
+    Args:
+        triangulation: The face's `Poly_Triangulation`.
+        trsf: The face location's `gp_Trsf`, which puts the nodes in the part's space.
+        reversed_face: Whether the face is reversed, so its triangles are wound the other way.
+
+    Returns:
+        (nodes, points, triangles): the 1-based triangulation node numbers kept, in order;
+        their positions; and the kept triangles as corner triples indexing those.
+    """
+    every_point = []
+    for i in range(1, triangulation.NbNodes() + 1):
+        node = triangulation.Node(i).Transformed(trsf)
+        every_point.append(Gf.Vec3f(node.X(), node.Y(), node.Z()))
+
+    same_as = list(range(len(every_point)))
+
+    def kept(node: int) -> int:
+        while same_as[node] != node:
+            node = same_as[node]
+        return node
+
+    corners = []
+    for i in range(1, triangulation.NbTriangles() + 1):
+        tri = triangulation.Triangle(i)
+        a, b, c = tri.Value(1) - 1, tri.Value(2) - 1, tri.Value(3) - 1
+        if reversed_face:
+            b, c = c, b
+        corners.append((a, b, c))
+        for x, y in ((a, b), (b, c), (a, c)):
+            if every_point[x] == every_point[y]:
+                x, y = sorted((kept(x), kept(y)))
+                same_as[y] = x
+
+    triangles = []
+    for written in corners:
+        a, b, c = (kept(node) for node in written)
+        if a == b or b == c or a == c:
+            continue
+        if Gf.Cross(every_point[b] - every_point[a], every_point[c] - every_point[a]).GetLength() > 0.0:
+            triangles.append((a, b, c))
+
+    used = sorted({corner for triangle in triangles for corner in triangle})
+    renumbered = {old: new for new, old in enumerate(used)}
+    return (
+        [i + 1 for i in used],
+        [every_point[i] for i in used],
+        [(renumbered[a], renumbered[b], renumbered[c]) for a, b, c in triangles],
+    )
+
+
+def _face_uvs(triangulation, nodes: list, points: list, triangles: list) -> list:
     """This face's UVs, rescaled so one UV unit is one metre of surface.
 
     OCCT hands back each node's position in the *surface's own* parameter domain, which is
@@ -388,18 +460,26 @@ def _face_uvs(triangulation, points, indices, base, node_count, first_triangle) 
 
     A face whose surface has no parameterisation to offer comes back at (0, 0); nothing
     downstream has to care, because the array still lines up one-to-one with the points.
+
+    Args:
+        triangulation: The face's `Poly_Triangulation`, which holds the UV of every node.
+        nodes: The 1-based node numbers kept for this face, as `_face_mesh` returns them.
+        points: Their positions.
+        triangles: The face's triangles, as corner triples indexing `nodes` and `points`.
+
+    Returns:
+        One `Gf.Vec2f` per kept node.
     """
     if not triangulation.HasUVNodes():
-        return [Gf.Vec2f(0.0, 0.0)] * node_count
+        return [Gf.Vec2f(0.0, 0.0)] * len(nodes)
 
-    raw = [triangulation.UVNode(i) for i in range(1, node_count + 1)]
+    raw = [triangulation.UVNode(i) for i in nodes]
     area_3d = 0.0
     area_uv = 0.0
-    for triangle in range(first_triangle, len(indices) // 3):
-        a, b, c = indices[triangle * 3], indices[triangle * 3 + 1], indices[triangle * 3 + 2]
+    for a, b, c in triangles:
         p0, p1, p2 = points[a], points[b], points[c]
         area_3d += Gf.Cross(p1 - p0, p2 - p0).GetLength() * 0.5
-        u0, u1, u2 = raw[a - base], raw[b - base], raw[c - base]
+        u0, u1, u2 = raw[a], raw[b], raw[c]
         area_uv += abs(
             (u1.X() - u0.X()) * (u2.Y() - u0.Y()) - (u2.X() - u0.X()) * (u1.Y() - u0.Y())
         ) * 0.5
@@ -438,25 +518,18 @@ def _tessellate(shape_tool, color_tool, label, settings: _Settings) -> _Proto | 
         if triangulation is None:
             continue
 
-        trsf = location.Transformation()
-        base = len(points)
-        node_count = triangulation.NbNodes()
-        for i in range(1, node_count + 1):
-            node = triangulation.Node(i).Transformed(trsf)
-            points.append(Gf.Vec3f(node.X(), node.Y(), node.Z()))
-
         reversed_face = face.Orientation() == TopAbs_Orientation.TopAbs_REVERSED
-        first_triangle = len(counts)
-        for i in range(1, triangulation.NbTriangles() + 1):
-            tri = triangulation.Triangle(i)
-            a, b, c = tri.Value(1), tri.Value(2), tri.Value(3)
-            if reversed_face:
-                b, c = c, b
-            indices.extend((base + a - 1, base + b - 1, base + c - 1))
-            counts.append(3)
-            face_colors.append(colour)
+        nodes, face_points, triangles = _face_mesh(triangulation, location.Transformation(), reversed_face)
+        if not triangles:
+            continue
 
-        uvs.extend(_face_uvs(triangulation, points, indices, base, node_count, first_triangle))
+        base = len(points)
+        points.extend(face_points)
+        for a, b, c in triangles:
+            indices.extend((base + a, base + b, base + c))
+        counts.extend([3] * len(triangles))
+        face_colors.extend([colour] * len(triangles))
+        uvs.extend(_face_uvs(triangulation, nodes, face_points, triangles))
 
     if not counts:
         return None
