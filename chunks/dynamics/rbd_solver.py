@@ -507,6 +507,7 @@ def _add_colliders(
         pg.size = [0.0, 0.0, 0.01]
         pg.friction = [friction, 0.005, 0.0001]
         pg.condim = 3
+        pg.conaffinity = _ALL_CONTACT_BITS  # a floor for every collision group (see the catch plane)
         return mocap_col_names
 
     # Catch-all ground plane at the lowest point of the colliders -- the "table"
@@ -535,6 +536,10 @@ def _add_colliders(
         gpg.friction = [friction, 0.005, 0.0001]
         gpg.solref = [contact_tc, 1.0]
         gpg.condim = 3
+        # On purpose, it meets every collision group, an inverted one too, which UsdPhysics
+        # would part from every ungrouped collider: the solver's own floor is not in the
+        # stage's groups, and without it such a body falls forever.
+        gpg.conaffinity = _ALL_CONTACT_BITS
 
     default_friction = friction
     for i, read in enumerate(reads):
@@ -2796,9 +2801,11 @@ def _collider_shape(prim, to_link):
 
 # --- UsdPhysics collision filtering --------------------------------------------------------
 
-#: Collision groups a model can tell apart: group i takes contact bit i + 1, bit 0 is the
+#: Collision groups a model can tell apart: each takes a contact bit from 1 up, bit 0 is the
 #: ungrouped colliders', and MuJoCo's masks are 32-bit signed ints.
 _MAX_GROUPS = 30
+#: Every contact bit: the affinity of the ground planes the solver adds (_add_colliders).
+_ALL_CONTACT_BITS = 0x7FFFFFFF
 
 
 def _collision_enabled(prim: Usd.Prim) -> bool:
@@ -2820,44 +2827,56 @@ def _enabled_parts(prim: Usd.Prim) -> list[Usd.Prim]:
     return [p for p in parts if _collision_enabled(p)]
 
 
-def _group_masks(stage: Usd.Stage):
-    """A lookup from a collider's path to its (contype, conaffinity) under the stage's collision groups.
+def _group_masks(stage: Usd.Stage, paths) -> dict:
+    """Each collider's (contype, conaffinity) under the stage's collision groups.
 
     UsdPhysics' own group table resolves filteredGroups, invertFilteredGroups and mergeGroup.
-    Group i's colliders get contact bit i + 1, and an affinity of every group it collides
-    with plus bit 0, which ungrouped colliders keep (MuJoCo's default 1, 1), so they meet
-    every group. A pair touches when one's bit is in the other's affinity: exactly the
-    table's answer. A collider in two groups takes the first.
+    Each group holding one of *paths* takes a contact bit from 1 up, shared by groups the
+    table can't tell apart (merged ones). Its affinity is every group it collides with, plus
+    bit 0, which ungrouped colliders keep (MuJoCo's default 1, 1), so they meet it; but not
+    for an inverted group, which collides with its filtered groups only. A pair touches when
+    one's bit is in the other's affinity: exactly the table's answer. A collider in two
+    groups takes the first.
+
+    Args:
+        stage: The stage.
+        paths: The colliders' paths.
 
     Returns:
-        A function of a path giving (contype, conaffinity), or None for an ungrouped collider.
+        {path: (contype, conaffinity)} for each of *paths* in a group.
     """
     table = UsdPhysics.CollisionGroup.ComputeCollisionGroupTable(stage)
     groups = list(table.GetGroups())
     if not groups:
-        return lambda path: None
-    if len(groups) > _MAX_GROUPS:
-        logger.warning("RBD Solver: %d collision groups, more than the %d it can tell apart; groups ignored",
-                       len(groups), _MAX_GROUPS)
-        return lambda path: None
-    affinity = []
-    for a in groups:
-        bits = 1
-        for j, b in enumerate(groups):
-            if table.IsCollisionEnabled(a, b):
-                bits |= 1 << (j + 1)
-        affinity.append(bits)
-    queries = [UsdPhysics.CollisionGroup(stage.GetPrimAtPath(g)).GetCollidersCollectionAPI().ComputeMembershipQuery()
-               for g in groups]
-
-    def lookup(path):
-        p = Sdf.Path(path)
-        for i, query in enumerate(queries):
-            if query.IsPathIncluded(p):
-                return 1 << (i + 1), affinity[i]
-        return None
-
-    return lookup
+        return {}
+    schemas = [UsdPhysics.CollisionGroup(stage.GetPrimAtPath(g)) for g in groups]
+    queries = [schema.GetCollidersCollectionAPI().ComputeMembershipQuery() for schema in schemas]
+    member = {}
+    for path in paths:
+        index = next((i for i, query in enumerate(queries) if query.IsPathIncluded(Sdf.Path(path))), None)
+        if index is not None:
+            member[path] = index
+    used = sorted(set(member.values()))
+    # A merged group is inverted where any group merged into it is, as in the table.
+    merge = [schema.GetMergeGroupNameAttr().Get() or "" for schema in schemas]
+    flipped = [bool(schema.GetInvertFilteredGroupsAttr().Get()) for schema in schemas]
+    flipped_merges = {name for name, flip in zip(merge, flipped) if name and flip}
+    inverted = [flip or name in flipped_merges for name, flip in zip(merge, flipped)]
+    bit, rows = {}, {}
+    for a in used:
+        row = (inverted[a], tuple(table.IsCollisionEnabled(groups[a], groups[b]) for b in used))
+        bit[a] = rows.setdefault(row, len(rows) + 1)
+    if len(rows) > _MAX_GROUPS:
+        logger.warning("RBD Solver: %d collision groups among the colliders, more than the %d it can tell apart; "
+                       "groups ignored", len(rows), _MAX_GROUPS)
+        return {}
+    affinity = {}
+    for a in used:
+        affinity[a] = 0 if inverted[a] else 1
+        for b in used:
+            if table.IsCollisionEnabled(groups[a], groups[b]):
+                affinity[a] |= 1 << bit[b]
+    return {path: (1 << bit[i], affinity[i]) for path, i in member.items()}
 
 
 def _owner(path: str, owners: dict) -> str | None:
@@ -2913,22 +2932,23 @@ class _CollisionFilter:
             The filter.
         """
         flt = cls()
-        group_of = _group_masks(stage)
         colliders = [p for link in links for p in Usd.PrimRange(link) if p.HasAPI(UsdPhysics.CollisionAPI)]
+        owns = [[p for p in Usd.PrimRange(prim) if p == prim or p.HasAPI(UsdPhysics.CollisionAPI)]
+                for prim in singles]
+        group_of = _group_masks(stage, [str(p.GetPath()) for p in colliders + [p for own in owns for p in own]])
         for prim in colliders:
-            mask = (0, 0) if not _collision_enabled(prim) else group_of(str(prim.GetPath()))
+            mask = (0, 0) if not _collision_enabled(prim) else group_of.get(str(prim.GetPath()))
             if mask is not None:
                 flt.masks[str(prim.GetPath())] = mask
         inner = []
-        for prim in singles:
+        for prim, own in zip(singles, owns):
             path = str(prim.GetPath())
             flt.singles.add(path)
-            own = [p for p in Usd.PrimRange(prim) if p == prim or p.HasAPI(UsdPhysics.CollisionAPI)]
             inner += own[1:]
             if not _enabled_parts(prim):
                 flt.masks[path] = (0, 0)  # its collision off, or that of every collider in it
                 continue
-            mask = next((m for m in (group_of(str(p.GetPath())) for p in own) if m is not None), None)
+            mask = next((m for m in (group_of.get(str(p.GetPath())) for p in own) if m is not None), None)
             if mask is not None:
                 flt.masks[path] = mask
         for prim in (*links, *colliders, *singles, *inner):

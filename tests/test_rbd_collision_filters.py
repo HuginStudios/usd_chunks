@@ -221,20 +221,49 @@ def test_the_contact_bits_agree_with_the_usdphysics_group_table() -> None:
     _group(stage, "/g/D", [paths["d"]], merge="m")
     _group(stage, "/g/E", [paths["e"]], filtered=["/g/E"])  # its own members never touch
 
-    lookup = rbd._group_masks(stage)
+    masks = rbd._group_masks(stage, [*paths.values(), "/c/ungrouped"])
     table = UsdPhysics.CollisionGroup.ComputeCollisionGroupTable(stage)
     group_of = {"a": "/g/A", "b": "/g/B", "c": "/g/C", "d": "/g/D", "e": "/g/E"}
     for first in "abcde":
         for second in "abcde":
-            ct1, ca1 = lookup(paths[first])
-            ct2, ca2 = lookup(paths[second])
+            ct1, ca1 = masks[paths[first]]
+            ct2, ca2 = masks[paths[second]]
             meets = bool(ct1 & ca2 or ct2 & ca1)
             assert meets == table.IsCollisionEnabled(Sdf.Path(group_of[first]), Sdf.Path(group_of[second])), \
                 (first, second)
-        # A collider in no group keeps MuJoCo's (1, 1) and meets every group.
-        ct, ca = lookup(paths[first])
-        assert ct & 1 or ca & 1
-    assert lookup("/c/ungrouped") is None
+        # A collider in no group keeps MuJoCo's (1, 1) and meets every group but the inverted
+        # one, which collides with nothing but its filtered groups.
+        ct, ca = masks[paths[first]]
+        assert bool(ct & 1 or ca & 1) == (first != "c"), first
+    assert "/c/ungrouped" not in masks
+
+
+def test_an_inverted_group_falls_through_an_ungrouped_table_onto_the_catch_ground() -> None:
+    """Inverted, a group meets its filtered groups only: not the table. The solver's own ground still catches it."""
+    def inverted(box, _table):
+        _group(box.GetStage(), "/groups/box", [str(box.GetPath())], invert=True)
+    assert _drop_on_table(inverted) == pytest.approx(0.95, abs=0.02)
+
+
+def test_only_the_groups_holding_a_collider_of_the_solve_count_to_the_limit() -> None:
+    """Forty groups on the stage, two of them used: the two still part the door from the lid."""
+    stage = _hinge_scene(lid=True)
+    _group(stage, "/groups/doors", ["/root/Door"], filtered=["/groups/lids"])
+    _group(stage, "/groups/lids", ["/root/Lid"])
+    for i in range(40):
+        _group(stage, f"/groups/other_{i}", [f"/elsewhere/c{i}"])
+    assert _swing(stage) > THROUGH
+
+
+def test_groups_the_table_cant_tell_apart_share_a_contact_bit() -> None:
+    """Forty merged groups, each holding a collider of the solve, are one group: one bit, not over the limit."""
+    stage = Usd.Stage.CreateInMemory()
+    paths = [f"/c/c{i}" for i in range(40)]
+    for i, path in enumerate(paths):
+        UsdPhysics.CollisionAPI.Apply(UsdGeom.Cube.Define(stage, path).GetPrim())
+        _group(stage, f"/g/G{i}", [path], merge="all")
+    masks = rbd._group_masks(stage, paths)
+    assert len(masks) == 40 and len(set(masks.values())) == 1
 
 
 # --- the rigid path ----------------------------------------------------------------------
