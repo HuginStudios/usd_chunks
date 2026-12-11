@@ -52,10 +52,18 @@ is converted for us, and the result is then divided by the stage's `metersPerUni
 `Extra Scale` slider exists only for files that lie about their units, which in CAD is not
 rare.
 
+Origin: a CAD file's origin is wherever its designer left it, sometimes metres from the part.
+`Bottom Middle` moves the assembly so the middle of its base sits on the location's origin,
+along the stage's up axis, as a SimReady asset has it; `Centre` uses the middle of its
+bounds. The bounds come from every placed point, and the move goes on the top-level
+placements, so the prototypes and the tree stay as they were. Physics wants it too: a rigid
+body whose parts sit metres from its origin is one some solvers cannot step (Newton's MuJoCo
+Warp goes NaN on one).
+
 Tessellation is cached against the file's mtime and the three meshing params, so changing
-Extra Scale, or the hierarchy and instancing toggles, re-authors without re-meshing. That
-matters: meshing a real assembly is the slow part, and OCCT through Python bindings is not
-fast.
+Extra Scale, Origin, or the hierarchy and instancing toggles, re-authors without re-meshing.
+That matters: meshing a real assembly is the slow part, and OCCT through Python bindings is
+not fast.
 
 **DXF** goes through `ezdxf` instead, and lands in the same intermediate form, so everything
 above about prototypes, instancing, colour subsets and caching applies unchanged. A DXF has
@@ -87,11 +95,16 @@ import logging
 import math
 import os
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from pxr import Gf, Sdf, Tf, Usd, UsdGeom, Vt
 
 from usd_chunks import chunk, chunk_utils, sdf_authoring
+
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - comes with both readers: ezdxf needs it, and so does OCP's vtk
+    np = None
 
 logger = logging.getLogger(__name__)
 
@@ -154,6 +167,9 @@ _GF = (
 #: because it is the same XCAF reader underneath; DXF is ezdxf's.
 _EXTENSIONS = [".step", ".stp", ".STEP", ".STP", ".iges", ".igs", ".IGES", ".IGS", ".dxf", ".DXF"]
 
+#: The Origin menu: which point of the assembly goes on the location's origin.
+_ORIGINS = ("As In File", "Bottom Middle", "Centre")
+
 #: Tessellated scenes, keyed by the chunk layer's identifier. See `_fingerprint` -- only the
 #: file and the meshing params are in the key, so the cheap params re-author without
 #: re-meshing.
@@ -204,6 +220,10 @@ class _Scene:
     note: str = ""
     #: What was left out, e.g. "12 TEXT, 3 HATCH" -- shown in the readout.
     skipped: str = ""
+    #: Every placed point's bounds, in metres: see `_bounds`. Worked out once, when needed.
+    bounds: Gf.Range3d | None = None
+    #: Placed points left out of `bounds` for being NaN or infinite -- shown in the readout.
+    non_finite: int = 0
 
 
 @dataclass
@@ -1035,6 +1055,71 @@ def _flatten(node: _Node, matrix: Gf.Matrix4d, out: list) -> None:
         _flatten(child, combined, out)
 
 
+def _bounds(scene: _Scene) -> Gf.Range3d:
+    """The assembly's bounds in metres, from every placed point.
+
+    Every point, not a box per part: a box turned with its part reaches past the part (a
+    bar at 45 degrees gets a box 1.4 times as tall), and the bottom of the assembly would
+    then sit below its lowest point. Kept on the scene, so a change of Origin is free.
+
+    Args:
+        scene: The tessellated file.
+
+    Returns:
+        The bounds, empty when nothing is placed.
+    """
+    if scene.bounds is not None:
+        return scene.bounds
+    flat: list = []
+    for tree in scene.roots:
+        _flatten(tree, Gf.Matrix4d(1.0), flat)
+    # One part's points at a time: every part of a big assembly in float64 at once is a lot.
+    placements: dict = {}
+    for leaf in flat:
+        placements.setdefault(leaf.proto, []).append(leaf.matrix)
+    lowest, highest = np.full(3, np.inf), np.full(3, -np.inf)
+    scene.non_finite = 0
+    for index, matrices in placements.items():
+        proto = scene.protos[index]
+        points = np.asarray(Vt.Vec3fArray(proto.points + proto.curve_points), dtype=np.float64).reshape(-1, 3)
+        if not len(points):
+            continue
+        for matrix in matrices:
+            matrix = np.asarray(matrix)
+            placed = points @ matrix[:3, :3] + matrix[3, :3]
+            # One NaN point would make the bounds NaN, and Origin then move nothing.
+            finite = np.isfinite(placed).all(axis=1)
+            if not finite.all():
+                scene.non_finite += int(len(finite) - finite.sum())
+                placed = placed[finite]
+            if len(placed):
+                lowest = np.minimum(lowest, placed.min(axis=0))
+                highest = np.maximum(highest, placed.max(axis=0))
+    scene.bounds = Gf.Range3d(Gf.Vec3d(*lowest), Gf.Vec3d(*highest)) if np.all(np.isfinite(lowest)) else Gf.Range3d()
+    return scene.bounds
+
+
+def _origin_shift(bounds: Gf.Range3d, origin: str, up: int) -> Gf.Matrix4d | None:
+    """The move that puts the chosen point of the assembly on its root's origin.
+
+    Args:
+        bounds: The assembly's bounds, in metres (`_bounds`).
+        origin: An Origin menu item: "As In File", "Bottom Middle" or "Centre".
+        up: The stage's up axis, 1 for Y or 2 for Z: "bottom" is along it.
+
+    Returns:
+        The translation to put after every top-level placement, in metres, or None when
+        nothing moves. Nothing moves for a value that is no menu item, too: an @Node.param@
+        expression hands its text over as written, and "as in file" fell through to Centre.
+    """
+    if origin not in ("Bottom Middle", "Centre") or bounds.IsEmpty():
+        return None
+    point = Gf.Vec3d(bounds.GetMidpoint())
+    if origin == "Bottom Middle":
+        point[up] = bounds.GetMin()[up]
+    return Gf.Matrix4d().SetTranslate(-point)
+
+
 # ---------------------------------------------------------------------------
 # Chunk
 # ---------------------------------------------------------------------------
@@ -1160,6 +1245,22 @@ def execute(node):
     keep_hierarchy = node.get_param("keep_hierarchy", is_b).value
     instance_parts = node.get_param("instance_parts", is_b).value
 
+    if keep_hierarchy:
+        tops = list(scene.roots)
+    else:
+        tops = []
+        for tree in scene.roots:
+            _flatten(tree, Gf.Matrix4d(1.0), tops)
+    origin = node.get_param("origin").value
+    moves = origin in _ORIGINS[1:]
+    if moves and np is None:
+        _report(node, "numpy is not installed — pip install numpy")
+        return
+    up = 1 if UsdGeom.GetStageUpAxis(stage) == UsdGeom.Tokens.y else 2
+    shift = _origin_shift(_bounds(scene), origin, up) if moves else None
+    if shift is not None:
+        tops = [replace(top, matrix=top.matrix * shift) for top in tops]
+
     counters = {"parts": 0, "uses": [p.uses for p in scene.protos]}
 
     with Usd.EditContext(stage, chunk_utils.edit_target(stage, layer)):
@@ -1180,15 +1281,8 @@ def execute(node):
                     proto_paths.append(proto_path)
 
                 taken = set()
-                if keep_hierarchy:
-                    for tree in scene.roots:
-                        _author_node(writer, root_path, tree, proto_paths, instance_parts, scale, taken, counters)
-                else:
-                    flat: list = []
-                    for tree in scene.roots:
-                        _flatten(tree, Gf.Matrix4d(1.0), flat)
-                    for leaf in flat:
-                        _author_node(writer, root_path, leaf, proto_paths, instance_parts, scale, taken, counters)
+                for top in tops:
+                    _author_node(writer, root_path, top, proto_paths, instance_parts, scale, taken, counters)
 
     # Triangles, not faces: a DXF keeps its quads, and a quad is two.
     unique_by_proto = [sum(p.counts) - 2 * len(p.counts) for p in scene.protos]
@@ -1199,6 +1293,8 @@ def execute(node):
     extra = f" · {curves:,} curves" if curves else ""
     if scene.skipped:
         extra += f" · skipped {scene.skipped}"
+    if moves and scene.non_finite:
+        extra += f" · Origin left out {scene.non_finite:,} NaN/inf point{'s' if scene.non_finite != 1 else ''}"
     _report(
         node,
         f"{counters['parts']:,} parts · {len(scene.protos):,} distinct · {triangles:,} tris{shared}{extra}",
@@ -1329,6 +1425,18 @@ def main():
                 "already converted to the stage's units. Only needed when a file\n"
                 "lies about what it is in — which, in CAD, happens.",
             ),
+            chunk.Menu(
+                "origin",
+                "Origin",
+                menu_items=list(_ORIGINS),
+                default_value=_ORIGINS[0],
+                tooltip="Which point of the assembly sits on the location's origin.\n"
+                "As In File: the CAD file's own origin, which can be far from the part.\n"
+                "Bottom Middle: the middle of its base, along the stage's up axis, as a\n"
+                "SimReady asset has it: it stands on the ground where it is put, and a\n"
+                "rigid body on the location has its parts round its origin.\n"
+                "Centre: the middle of its bounds.",
+            ),
         ]
     )
     cad_chunk.add_param(structure)
@@ -1362,7 +1470,7 @@ def config():
     return chunk.DefaultConfig(
         category=chunk.StandardCategory.MODELLING,
         icon="cube",
-        requirements=["cadquery-ocp>=7.8,<9", "ezdxf>=1.1"],
+        requirements=["cadquery-ocp>=7.8,<9", "ezdxf>=1.1", "numpy>=1.24,<3"],
         cache_cook=True,
         description=(
             """
@@ -1373,12 +1481,17 @@ def config():
 
         Keeps the three things a converter usually drops: the assembly hierarchy (as
         nested Xforms), part instancing (a repeated part is tessellated once into a
-        class prim and referenced), and per-face colour (as GeomSubsets in the
-        materialBind family, ready for a material library to bind against).
+        prim under an invisible Prototypes scope, and each placement references it),
+        and per-face colour (as GeomSubsets in the materialBind family, ready for a
+        material library to bind against).
 
         Points are not welded across B-rep face boundaries, so renderer-computed
         normals smooth within a face and crease between them — curved surfaces stay
         smooth and machined edges stay sharp with no authored normals.
+
+        Origin moves the whole assembly so the middle of its base (or of its bounds)
+        sits on the location's origin, as a SimReady asset has it, instead of wherever
+        the CAD file put its origin.
 
         A DXF's blocks become the instanced parts and its INSERTs their placements,
         with model space split into one Xform per layer. Meshes, 3D faces and
