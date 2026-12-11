@@ -471,12 +471,15 @@ def test_a_hidden_param_in_an_open_group_has_no_port_unless_wired(graph) -> None
     _pump(qapp, 0.3)
 
     node_path = str(node.prim.GetPath())
+    pump_until(qapp, lambda: node.get_port(f"{node_path}.inputs:shown") is not None)
     assert node.get_port(f"{node_path}.inputs:shown") is not None
     assert node.get_port(f"{node_path}.inputs:hidden") is None, "an unwired hidden param has no port"
     assert node.get_port(f"{node_path}.outputs:hidden") is None
 
     src_out = node_src.get_port(f"{node_src.prim.GetPath()}.outputs:tx")
-    gv._author_connection(src_out, node.get_port(f"{node_path}.inputs:wired"))
+    wired_in = node.get_port(f"{node_path}.inputs:wired")
+    assert src_out is not None and wired_in is not None
+    gv._author_connection(src_out, wired_in)
     gv.scene()._build_edges()
     chunk.get_param("wired").set_state(ChunkFlags.State.HIDDEN)
     _pump(qapp, 0.3)
