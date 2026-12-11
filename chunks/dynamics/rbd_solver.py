@@ -923,7 +923,10 @@ def _body_frame(prim: Usd.Prim, translate: Gf.Vec3d, rot: Gf.Rotation, shape_typ
     if shape_type == "Convex Hull":
         _xc = UsdGeom.XformCache()
         hull_verts = []
-        for _child in Usd.PrimRange(prim):
+        # A mesh with its collision off is not in the hull, unless every one is: then the body
+        # touches nothing (its contact bits are 0) and the hull only gives it its inertia.
+        _meshes = [c for c in Usd.PrimRange(prim) if UsdGeom.Mesh(c)]
+        for _child in [c for c in _meshes if _collision_enabled(c)] or _meshes:
             _mesh = UsdGeom.Mesh(_child)
             _pts = _mesh.GetPointsAttr().Get()
             if not _pts:
@@ -2916,8 +2919,8 @@ class _CollisionFilter:
             flt.singles.add(path)
             own = [p for p in Usd.PrimRange(prim) if p == prim or p.HasAPI(UsdPhysics.CollisionAPI)]
             inner += own[1:]
-            if not _collision_enabled(prim):
-                flt.masks[path] = (0, 0)
+            if not _enabled_parts(prim):
+                flt.masks[path] = (0, 0)  # its collision off, or that of every collider in it
                 continue
             mask = next((m for m in (group_of(str(p.GetPath())) for p in own) if m is not None), None)
             if mask is not None:

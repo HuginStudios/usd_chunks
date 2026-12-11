@@ -290,6 +290,31 @@ def test_a_free_body_falls_through_a_table_whose_child_collider_is_off(collider_
     assert _drop_on_table(build=build, collider_mode=collider_mode) < 0.5
 
 
+@pytest.mark.parametrize("collider_mode", ["Box", "Auto"])
+def test_a_free_body_whose_child_collider_is_off_falls_through_the_table(collider_mode) -> None:
+    """RigidBodyAPI on an Xform, CollisionAPI off on its mesh: the body touches nothing, the catch-all ground too."""
+    def build(stage):
+        UsdGeom.Xform.Define(stage, "/box")
+        geo = _box_mesh(stage, "/box/geo", (0.0, 0.0, 1.3), (0.1, 0.1, 0.1))
+        UsdPhysics.CollisionAPI.Apply(geo).CreateCollisionEnabledAttr(False)
+        return stage.GetPrimAtPath("/box"), _box_mesh(stage, "/table", (0.0, 0.0, 0.95), (1.0, 1.0, 0.1))
+    assert _drop_on_table(build=build, collider_mode=collider_mode) < 0.5
+
+
+def test_a_mesh_with_collision_off_is_left_out_of_the_body_hull() -> None:
+    """A 10 cm cube on top collides, the one just under it doesn't: the top one lands on the table, the other sinks in.
+
+    At rest the two span 0.9 to 1.1 m, centre 1.0; with the lower one in the hull, 1.0 to 1.2.
+    """
+    def build(stage):
+        UsdGeom.Xform.Define(stage, "/box")
+        UsdPhysics.CollisionAPI.Apply(_box_mesh(stage, "/box/top", (0.0, 0.0, 1.5), (0.1, 0.1, 0.1)))
+        under = _box_mesh(stage, "/box/under", (0.0, 0.0, 1.4), (0.1, 0.1, 0.1))
+        UsdPhysics.CollisionAPI.Apply(under).CreateCollisionEnabledAttr(False)
+        return stage.GetPrimAtPath("/box"), _box_mesh(stage, "/table", (0.0, 0.0, 0.95), (1.0, 1.0, 0.1))
+    assert _drop_on_table(build=build) == pytest.approx(1.0, abs=0.02)
+
+
 def test_an_instancer_falls_through_a_table_with_collision_off() -> None:
     """The instancer path builds the colliders the same way: the slab is not built as a box of its bounds."""
     stage, root = _layered_stage()
