@@ -949,6 +949,38 @@ def _body_frame(prim: Usd.Prim, translate: Gf.Vec3d, rot: Gf.Rotation, shape_typ
     )
 
 
+#: A point set thinner than this share of its own size counts as flat (or straight).
+_FLAT = 1e-4
+#: How thick a flat collider is made, as a share of its size.
+_FLAT_THICKNESS = 0.01
+
+
+def _thicken_flat(points):
+    """The points of a mesh collider, made into a thin slab when they lie in one plane.
+
+    MuJoCo hulls every mesh collider, and when a mesh's points lie in one plane it refuses
+    the whole model ("mesh has coplanar vertices"). A CAD glass pane, a label, a leaf card or
+    one flat piece of a convex decomposition then stopped the solve for every part. A flat
+    set gets a copy of its points moved to each side, along each axis it lacks, so its hull
+    is a slab of the same outline, a hundredth of its size thick. A straight set (a wire)
+    gets the same on both missing axes. A set that already spans a solid comes back as is.
+    """
+    pts = _np.asarray(points, dtype=_np.float64)
+    if len(pts) == 0:
+        return points
+    centred = pts - pts.mean(axis=0)
+    _, _, axes = _np.linalg.svd(centred, full_matrices=True)
+    spans = _np.ptp(centred @ axes.T, axis=0)
+    size = float(spans.max())
+    thin = spans <= size * _FLAT
+    if size <= 0.0 or not thin.any():
+        return points
+    half = size * _FLAT_THICKNESS * 0.5
+    for axis in axes[thin]:
+        pts = _np.concatenate([pts - axis * half, pts + axis * half])
+    return pts.astype(_np.asarray(points).dtype)
+
+
 def _add_dynamic_body(spec, name: str, joint_name: str, hull_name: str, b: dict, f: dict,
                       contact_tc: float, collision_margin: float, lat, hull_max_verts: int):
     """One free rigid body, as the rigid path makes it: its frame on the geometry centre, a
@@ -989,7 +1021,7 @@ def _add_dynamic_body(spec, name: str, joint_name: str, hull_name: str, b: dict,
     elif shape_type == "Convex Hull" and mesh_pts is not None:
         hull_ma = spec.add_mesh()
         hull_ma.name = hull_name
-        hull_ma.uservert = mesh_pts.flatten()
+        hull_ma.uservert = _thicken_flat(mesh_pts).flatten()
         # MuJoCo builds a convex hull internally from the vertex cloud --
         # maxhullvert caps the output vertex count for the collision hull.
         hull_ma.maxhullvert = max(hull_max_verts, 64) if hull_max_verts > 0 else 1024
@@ -1814,9 +1846,9 @@ def _instancer_steps(
                 # Recentre on that prototype's geometry centre: the body frame sits there, so
                 # the hull has to be expressed about it rather than about the proto's origin.
                 ctr = proto_ctrs[pi]
-                verts = verts - _np.asarray(
+                verts = _thicken_flat(verts - _np.asarray(
                     [float(ctr[0]), float(ctr[1]), float(ctr[2])], dtype=_np.float32
-                )
+                ))
             hull_bases.append(verts)
     hull_bases += [None] * (len(proto_exts) - len(hull_bases))
 
@@ -2810,7 +2842,7 @@ def _add_link_geoms(spec, body, link_prim, link_world_inv, friction, contact_tc,
                 # The body's name where it has one: unique in the model, where two copies of a
                 # robot share every prim name.
                 mesh_spec.name = f"hull_{body.name or link_prim.GetName()}_{count}"
-                mesh_spec.uservert = verts.flatten()
+                mesh_spec.uservert = _thicken_flat(verts).flatten()
                 mesh_spec.maxhullvert = 64
                 geom.type = _mj.mjtGeom.mjGEOM_MESH
                 geom.meshname = mesh_spec.name
