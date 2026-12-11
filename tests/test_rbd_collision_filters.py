@@ -116,6 +116,43 @@ def test_a_joint_authored_to_collide_touches_where_mujoco_would_part_them() -> N
     assert _swing(stage, free_root=True) < STOPPED
 
 
+def test_joints_in_a_scope_beside_the_links_count_too() -> None:
+    """Links under /root/links, joints under /root/joints: the joints read_articulations found are the ones read."""
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    UsdGeom.Xform.Define(stage, "/root/links")
+    UsdGeom.Scope.Define(stage, "/root/joints")
+    base = _body(stage, "/root/links/Base", (0.2, 0.2, 0.2), (0.0, 0.0, 0.2))
+    door = _body(stage, "/root/links/Door", (0.01, 0.1, 0.15), (0.0, 0.0, 0.15), translate=(0.0, 0.0, 0.42), lean=20.0)
+    _joint(stage, "/root/joints/pin", UsdPhysics.FixedJoint, None, base)
+    _joint(stage, "/root/joints/hinge", UsdPhysics.RevoluteJoint, base, door, axis="Y")
+    assert _swing(stage) > THROUGH
+
+
+def test_a_base_fixed_to_a_collider_still_lands_on_it_when_freed() -> None:
+    """A joint to a collider only anchors the base, and a freed root drops that: it filters nothing.
+
+    Read as a pair that never touches, the base fell through the table it was fixed to.
+    """
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    table = _box_mesh(stage, "/table", (0.0, 0.0, 0.45), (2.0, 2.0, 0.9))
+    UsdPhysics.CollisionAPI.Apply(table)
+    UsdGeom.Xform.Define(stage, "/root")
+    base = _body(stage, "/root/Base", (0.1, 0.1, 0.05), (0.0, 0.0, 0.0), translate=(0.0, 0.0, 1.0))
+    _joint(stage, "/root/Base/mount", UsdPhysics.FixedJoint, table, base)
+    roots = rbd.read_articulations(stage.GetPrimAtPath("/root"))
+    model, data, _ordered = rbd.build_articulated_spec(
+        roots, gravity=-9.81, friction=0.5, restitution=0.0, mass=1.0, substeps=10, dt=1 / 24.0,
+        up_idx=2, solver_iters=30, collision_prims=[table], free_root=True,
+    )
+    for _ in range(int(1.0 / model.opt.timestep)):
+        mujoco.mj_step(model, data)
+    assert data.xpos[model.body("Base").id][2] == pytest.approx(0.95, abs=0.02)
+
+
 # --- filtered pairs ----------------------------------------------------------------------
 
 

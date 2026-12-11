@@ -2398,7 +2398,7 @@ _JOINT_FIXED = "PhysicsFixedJoint"
 class _Link:
     """One rigid body in an articulated asset, and the joint attaching it to its parent."""
 
-    __slots__ = ("prim", "parent", "joint", "children", "name", "anchored")
+    __slots__ = ("prim", "parent", "joint", "children", "name", "anchored", "joint_prims")
 
     def __init__(self, prim):
         self.prim = prim
@@ -2409,6 +2409,8 @@ class _Link:
         # Fixed to the world by a joint with no body0: a robot bolted to its mount (URDF
         # Import's Fixed Base), or an appliance's sim-ready anchor.
         self.anchored = False
+        # On a root: every joint prim read_articulations found, for their collision filtering.
+        self.joint_prims = []
 
 
 class _Joint:
@@ -2631,6 +2633,8 @@ def read_articulations(root_prim, keep_colliderless=False):
             del links[path]
 
     roots = [lk for lk in links.values() if lk.parent is None]
+    for root in roots:
+        root.joint_prims = joints
     if not roots:
         # Every link claims a parent: a closed loop, which MuJoCo's tree cannot express.
         logger.warning("articulation has no root link (closed kinematic loop) -- skipping")
@@ -2874,10 +2878,12 @@ class _CollisionFilter:
 
     * ``physics:collisionEnabled = false`` on a collider: it touches nothing, and its mass
       still counts;
-    * ``physics:collisionEnabled`` on a joint, false unless authored: the joint's two bodies
-      don't touch. MuJoCo already skips a body against its parent, but not a parent welded to
-      the world (a pinned base), nor a joint kept out of the tree. Authored true, the two
-      touch, which MuJoCo's parent filter would stop: they get explicit contact pairs;
+    * ``physics:collisionEnabled`` on a joint between two links, false unless authored: the
+      joint's two bodies don't touch. MuJoCo already skips a body against its parent, but not
+      a parent welded to the world (a pinned base), nor a joint kept out of the tree. Authored
+      true, the two touch, which MuJoCo's parent filter would stop: they get explicit contact
+      pairs. A joint to a collider or to the world is anchoring, which the solver frees or
+      welds to the world and never simulates, so it filters nothing;
     * ``physics:filteredPairs`` (PhysicsFilteredPairsAPI) on a body or collider: never those;
     * PhysicsCollisionGroup (filteredGroups, invertFilteredGroups, mergeGroup and its
       colliders collection).
@@ -2894,14 +2900,14 @@ class _CollisionFilter:
         self.touching = set()   # (path, path) a joint says do touch
 
     @classmethod
-    def read(cls, stage: Usd.Stage, links=(), singles=(), joint_root: Usd.Prim | None = None) -> _CollisionFilter:
+    def read(cls, stage: Usd.Stage, links=(), singles=(), joints=()) -> _CollisionFilter:
         """Read what filters the contacts between these bodies.
 
         Args:
             stage: The stage they are on.
             links: Bodies whose colliders are the prims with CollisionAPI below them.
             singles: Prims built as one collider each: static colliders, free rigid bodies.
-            joint_root: Where to look for joints, for their physics:collisionEnabled; None for nowhere.
+            joints: Joint prims, for their physics:collisionEnabled.
 
         Returns:
             The filter.
@@ -2929,12 +2935,13 @@ class _CollisionFilter:
             if prim.HasAPI(UsdPhysics.FilteredPairsAPI):
                 for target in UsdPhysics.FilteredPairsAPI(prim).GetFilteredPairsRel().GetTargets():
                     flt.pairs.add(tuple(sorted((str(prim.GetPath()), str(target)))))
-        for prim in Usd.PrimRange(joint_root) if joint_root else ():
+        bodies = {str(link.GetPath()): True for link in links}
+        for prim in joints:
             if not prim.IsA(UsdPhysics.Joint):
                 continue
             joint = UsdPhysics.Joint(prim)
             body0, body1 = joint.GetBody0Rel().GetTargets(), joint.GetBody1Rel().GetTargets()
-            if body0 and body1:
+            if body0 and body1 and _owner(str(body0[0]), bodies) and _owner(str(body1[0]), bodies):
                 pair = tuple(sorted((str(body0[0]), str(body1[0]))))
                 (flt.touching if joint.GetCollisionEnabledAttr().Get() else flt.pairs).add(pair)
         return flt
@@ -3026,21 +3033,15 @@ def _collider_prims(collision_prims) -> list[Usd.Prim]:
 def _articulated_filter(roots, collision_prims, extra=None) -> _CollisionFilter:
     """The collision filter of an articulated solve: its links, its colliders, the free bodies it handles.
 
-    Joints are looked for under the prim holding every link, or above it while that is a
-    link itself (a robot's links nested in its base link, its joints beside them).
+    Its joints are the ones read_articulations found, wherever they sit under the prim it read.
     """
     ordered = [link for root in roots for link in _iter_links(root)]
     if not ordered:
         return _CollisionFilter()
-    stage = ordered[0].prim.GetStage()
-    scope = ordered[0].prim.GetPath()
-    for link in ordered[1:]:
-        scope = scope.GetCommonPrefix(link.prim.GetPath())
-    while scope.GetParentPath() != Sdf.Path.absoluteRootPath and \
-            stage.GetPrimAtPath(scope).HasAPI(UsdPhysics.RigidBodyAPI):
-        scope = scope.GetParentPath()
+    joints = {str(p.GetPath()): p for root in roots for p in root.joint_prims}
     singles = _collider_prims(collision_prims) + [b["prim"] for b, _f in (extra or ())]
-    return _CollisionFilter.read(stage, [link.prim for link in ordered], singles, stage.GetPrimAtPath(scope))
+    return _CollisionFilter.read(ordered[0].prim.GetStage(), [link.prim for link in ordered], singles,
+                                 list(joints.values()))
 
 
 def _add_link_geoms(spec, body, link_prim, link_world_inv, friction, contact_tc,
