@@ -37,7 +37,7 @@ from usd_chunks import chunk_core as core
 from usd_chunks import chunk_utils
 from usd_chunks import chunk_naming, chunk_registry
 from usd_chunks.chunk_flags import ChunkFlags
-from usd_chunks.graph import backdrops
+from usd_chunks.graph import backdrops, branches
 from usd_chunks.graph import layout as chunk_graph_layout
 from usd_chunks import chunk_stage
 
@@ -1879,7 +1879,100 @@ def layout_graph(prims: dict, size_of, current_pos, seeds=None, is_locked=None, 
     return chunk_graph_layout.layout_positions(
         node_ids, size_of, is_locked or (lambda path: False), current_pos,
         scoped_up, scoped_down, origin=origin,
+        input_order=layout_input_order(prims, scoped_up, current_pos),
+        anchor_of=layout_anchor(prims, size_of),
     )
+
+
+def layout_input_order(prims: dict, up_of: dict, current_pos):
+    """What a layout reads a node's inputs in: the order its ports run, top to bottom.
+
+    Exec slots first, in the order they are drawn: a Merge's weakest (highest) slot at the
+    top and slot 0 at the bottom, any other node's slot 0 first. Then the nodes wired to its
+    params, top to bottom as they are now.
+
+    Args:
+        prims: Maps prim path to prim.
+        up_of: Upstream neighbours of each node, as the layout scopes them.
+        current_pos: Takes a prim path and returns the node's current (x, y).
+
+    Returns:
+        A function from a prim path to its upstream neighbours in order.
+    """
+    def order(path: str) -> list[str]:
+        ups = up_of.get(path, set())
+        prim = prims.get(path)
+        slots = chunk_naming.iter_exec_inputs(prim) if prim is not None else []
+        if prim is not None and chunk_stage.is_merge_prim(prim):
+            slots = list(reversed(slots))
+        found = [str(conn.GetPrimPath()) for attr in slots for conn in attr.GetConnections()]
+        found = [p for p in dict.fromkeys(found) if p in ups]
+        rest = sorted(ups.difference(found), key=lambda p: (current_pos(p)[1], p))
+        return found + rest
+    return order
+
+
+def layout_anchor(prims: dict, size_of):
+    """How far below a node's top its wires attach: the middle of a round node (a Merge, a
+    Dot), else the middle of the header.
+
+    Args:
+        prims: Maps prim path to prim.
+        size_of: Takes a prim path and returns the node's (width, height).
+
+    Returns:
+        A function from a prim path to that height.
+    """
+    def anchor(path: str) -> float:
+        height = size_of(path)[1]
+        prim = prims.get(path)
+        if prim is not None and prim.IsValid():
+            kind = prim.GetAttribute(chunk_naming.CHUNK_TYPE_ATTR)
+            if kind and kind.Get() in (MERGE_MODULE, "dot"):
+                return height / 2
+        return min(chunk_graph_layout.ANCHOR, height / 2)
+    return anchor
+
+
+def split_long_chains(stage: Usd.Stage, scene, prims: dict, chunks: dict, seeds=None, is_locked=None,
+                      group_of=None, nest=None) -> set[str]:
+    """Rewire the long exec chains a layout pass reaches as short branches into a Merge.
+
+    What L does before it lays out (branches.split_chains): the scene cooks the same, the
+    chains are shorter. The caller recooks the context afterwards, as after any rewire.
+
+    Args:
+        stage: The stage to author on.
+        scene: The scene the chunks live in.
+        prims: Maps prim path to prim, every node of the graph.
+        chunks: Maps prim path to live chunk.
+        seeds: As for layout_graph: only the chains of these nodes and what they connect to.
+        is_locked: Takes a prim path and returns whether its node must not change.
+        group_of: Takes a prim path and returns the backdrop it sits in; a chain is not
+            split across backdrops.
+        nest: The context a new Merge goes into, from `nest_target`.
+
+    Returns:
+        Prim paths of every chunk whose wiring changed, the Merges' included.
+    """
+    if scene is None or not prims:
+        return set()
+    node_ids, _, _ = _layout_scope(prims, seeds)
+    return branches.split_chains(stage, scene, prims, chunks, scope=node_ids, is_locked=is_locked,
+                                 group_of=group_of, nest=nest)
+
+
+def layout_reach(prims: dict, seeds=None) -> list[str]:
+    """The nodes a layout pass moves: seeds and everything wired to them, or all with none.
+
+    Args:
+        prims: Maps prim path to prim.
+        seeds: As for layout_graph.
+
+    Returns:
+        Their prim paths.
+    """
+    return _layout_scope(prims, seeds)[0]
 
 
 def _layout_scope(prims: dict, seeds=None, keep_together: Iterable[Iterable[str]] = ()):
@@ -1960,6 +2053,8 @@ def layout_graph_with_boxes(prims: dict, size_of, current_pos, boxes: LayoutBoxe
     return chunk_graph_layout.layout_nested(
         node_ids, size_of, is_locked or (lambda path: False), current_pos, scoped_up, scoped_down,
         boxes.boxes, boxes.inner_origin, boxes.pad, inside=inside, obstacles=obstacles,
+        input_order=layout_input_order(prims, scoped_up, current_pos),
+        anchor_of=layout_anchor(prims, size_of),
     )
 
 

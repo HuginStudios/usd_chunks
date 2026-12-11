@@ -11,6 +11,13 @@ This file starts with the first release; development before that is in the commi
 
 ### Added
 
+- Auto-layout (`L`) shortens long chains: chunks that don't build on each other go onto
+  short branches joined by a Merge, and a chunk moves up beside the branch it reads from.
+  The scene cooks the same. Which chunks build on which comes from what each one's last
+  cook read and wrote. Chunks that pass one param value along a chain (a Prim Path) are
+  wired to where it comes from, and fan out from that chunk side by side. A chunk with param
+  wires and no exec wire gets one from the chunk they read. See
+  [Auto-layout](docs/node-graph-basics.md#auto-layout).
 - Scatter Points: Rules Per Row. Turn it on and each Prototypes row gets Fields, a slope band,
   its own Spacing, and Keep Away From / Stay Near the rows above it. A row with a rule is
   placed in a pass of its own, so one Scatter Points can lay out every layer of an island.
@@ -73,6 +80,15 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- **Breaking:** Auto-layout (`L`) collapses the nodes it lays out first, so each takes only its
+  header's height. Press `C` or double-click a header to open one again.
+- Auto-layout (`L`) never draws a wire backwards: each node sits right of everything wired
+  into it. A chain is one straight row, the branches into a Merge stack in slot order and
+  pack as tightly as their columns allow, and a branch nothing feeds starts just left of what
+  it feeds instead of at the far left. A wire keeps its row clear of nodes.
+- A chunk no longer warns that it "reads prims that ... edit, but isn't wired above it" about
+  a branch after its own in a Merge it feeds. A Merge reads like a chain, so that branch is
+  below it, the way a chunk after it in a chain is.
 - Scatter Points: below a drag (a handle, or a slider once sliders drag), each step keeps the
   last layout and drops it onto the ground as it is now, instead of scattering again; the
   release scatters in full. A drag on the scatter's own params still scatters on every step.
@@ -106,6 +122,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A chunk wired to another only by a param wire is below it in a file opened again, as it
+  was before saving: it sees what that chunk made. It used to lose it on reopening, and
+  was blocked ("isn't wired above") if it read a prim that chunk made.
 - Scatter Points places nothing on a surface with no face to place on (a mesh emptied upstream,
   or every face past Max Slope) and says why. Before, it put down the preview grid, or filled
   the emptied mesh's old bounds.
