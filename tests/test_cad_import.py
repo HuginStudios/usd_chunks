@@ -22,7 +22,7 @@ import shutil
 import pytest
 from pxr import Gf, Sdf, Usd, UsdGeom
 
-from usd_chunks import Scene, chunk, sdf_authoring
+from usd_chunks import Scene, chunk, cook_cache, sdf_authoring
 
 try:
     from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder
@@ -679,6 +679,7 @@ def test_origin_moves_the_assembly_onto_the_location(step_file, keep_hierarchy) 
 def test_origin_without_numpy_says_so(step_file, monkeypatch) -> None:
     """numpy works out the bounds. Without it Bottom Middle raised AttributeError on None;
     it now says what is missing, as a missing reader does."""
+    monkeypatch.setenv(cook_cache.ENV, "0")  # a cached result would skip the cook this test changes
     with Scene.new() as scene:
         cad = scene.create.cad_import(file_path=step_file, primpath_location="/W")
         scene.set_output(cad)
@@ -692,6 +693,7 @@ def test_the_readout_counts_points_left_out_of_origin(step_file, monkeypatch) ->
     nan = float("nan")
     proto = ci._Proto(name="tri", points=[Gf.Vec3f(0, 0, 0), Gf.Vec3f(1, 2, 3), Gf.Vec3f(nan, 0, 0)],
                       counts=[3], indices=[0, 1, 2], face_colors=[None])
+    monkeypatch.setenv(cook_cache.ENV, "0")  # a cached result would skip the cook this test changes
     with Scene.new() as scene:
         cad = scene.create.cad_import(primpath_location="/W", origin="Centre")
         monkeypatch.setattr(cad.get_chunk_module().module, "_extract",
