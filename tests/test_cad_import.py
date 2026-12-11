@@ -661,3 +661,15 @@ def test_origin_moves_the_assembly_onto_the_location(step_file, keep_hierarchy) 
 
     low, high, _up = found["Centre"]
     assert (low + high) / 2 == pytest.approx(Gf.Vec3d(0, 0, 0), abs=1e-6)
+
+
+@needs_ocp
+def test_origin_without_numpy_says_so(step_file, monkeypatch) -> None:
+    """numpy works out the bounds. Without it Bottom Middle raised AttributeError on None;
+    it now says what is missing, as a missing reader does."""
+    with Scene.new() as scene:
+        cad = scene.create.cad_import(file_path=step_file, primpath_location="/W")
+        scene.set_output(cad)
+        monkeypatch.setattr(cad.get_chunk_module().module, "np", None)
+        cad.get_param("origin").value = "Bottom Middle"
+        assert "numpy is not installed" in cad.get_param("readout").value

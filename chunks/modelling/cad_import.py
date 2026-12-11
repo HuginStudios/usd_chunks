@@ -1241,8 +1241,12 @@ def execute(node):
         for tree in scene.roots:
             _flatten(tree, Gf.Matrix4d(1.0), tops)
     origin = node.get_param("origin").value
+    moves = origin in _ORIGINS[1:]
+    if moves and np is None:
+        _report(node, "numpy is not installed — pip install numpy")
+        return
     up = 1 if UsdGeom.GetStageUpAxis(stage) == UsdGeom.Tokens.y else 2
-    shift = _origin_shift(_bounds(scene), origin, up) if origin != "As In File" else None
+    shift = _origin_shift(_bounds(scene), origin, up) if moves else None
     if shift is not None:
         tops = [replace(top, matrix=top.matrix * shift) for top in tops]
 
