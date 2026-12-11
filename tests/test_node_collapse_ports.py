@@ -16,7 +16,7 @@ import time
 
 import pytest
 from pxr import Usd
-from PySide6 import QtWidgets
+from PySide6 import QtCore, QtWidgets
 
 from usd_chunks import chunk as chunk_mod
 from usd_chunks.chunk_stage import get_chunk_prim_path, initialize as _chunk_usd_init
@@ -523,6 +523,40 @@ def test_wiring_a_hidden_param_from_elsewhere_gives_it_a_port(graph) -> None:
     chunk_graph.disconnect(stage, hidden_ref, prims, chunks, heal=False)
     pump_until(qapp, lambda: node.get_port(hidden_ref.attr_path) is None)
     assert node.get_port(hidden_ref.attr_path) is None, "cut, it drops its port again"
+
+
+def test_a_pasted_wire_into_a_hidden_param_lands(graph) -> None:
+    """Regression: copy and paste dropped a wire into a param hidden on the pasted node. A pasted node
+    has no wires yet when its ports are placed, so the hidden param had no port to wire to."""
+    qapp, reg, scene, docker = graph
+    src = _mk(reg.get_chunk_module("transform"), scene)
+    chunk = _mk(_hidden_in_group_module(), scene)
+    qapp.processEvents()
+    gv = docker.tab_widget.get_current_graph_view()
+    _pump(qapp, 0.3)
+
+    node_path = get_chunk_prim_path(chunk)
+    src_path = get_chunk_prim_path(src)
+    chunks = {src_path: src, node_path: chunk}
+    hidden_ref = _float_ref(node_path, "inputs:hidden", chunk.get_param("hidden"))
+    assert chunk_graph.connect(gv.scene()._stage, _float_ref(src_path, "outputs:tx"), hidden_ref, chunks)
+    _pump(qapp, 0.3)
+
+    scene.set_selected_chunks([src, chunk])
+    gv._copy_selected_to_clipboard()
+    pasted = gv._paste_clipboard_at(QtCore.QPointF(400, 400))
+    copy = next(c for c in pasted if c.get_param("hidden") is not None)
+    src_copy = next(c for c in pasted if c is not copy)
+    copy_path = get_chunk_prim_path(copy)
+    pump_until(qapp, lambda: gv.scene()._nodes.get(copy_path) is not None)
+    copy_node = gv.scene()._nodes[copy_path]
+    attr_path = f"{copy_path}.inputs:hidden"
+    pump_until(qapp, lambda: _edge_into(gv, copy_node.get_port(attr_path)))
+    conns = copy_node.prim.GetAttribute("inputs:hidden").GetConnections()
+    assert [str(c.GetPrimPath()) for c in conns] == [get_chunk_prim_path(src_copy)], "the pasted wire is authored"
+    assert copy_node.get_port(attr_path) is not None, "the pasted hidden param has its port"
+    assert _edge_into(gv, copy_node.get_port(attr_path)), "and the wire is drawn into it"
+
 
 
 def test_a_port_rebuild_while_zoomed_out_keeps_the_ports(graph) -> None:

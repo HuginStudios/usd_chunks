@@ -5333,11 +5333,11 @@ class ChunkGraphView(QtWidgets.QGraphicsView):
             dst_node = graph_scene._nodes.get(dst_path)
             if src_node is None or dst_node is None:
                 continue
-            src_port = src_node.get_port(f"{src_path}.{edge.src_attr}")
-            dst_port = dst_node.get_port(f"{dst_path}.{edge.dst_attr}")
-            if src_port is None or dst_port is None:
+            src_ref = self._port_ref_on(src_node, f"{src_path}.{edge.src_attr}")
+            dst_ref = self._port_ref_on(dst_node, f"{dst_path}.{edge.dst_attr}")
+            if src_ref is None or dst_ref is None:
                 continue
-            self._author_connection(src_port, dst_port)
+            self._author_port_refs(src_ref, dst_ref)
             changed_chunks.add(dst_node.chunk)
         if changed_chunks:
             graph_scene._build_edges()
@@ -6539,6 +6539,21 @@ class ChunkGraphView(QtWidgets.QGraphicsView):
             is_input=item.is_input,
             param=item.param,
         )
+
+    def _port_ref_on(self, node: ChunkNodeItem, attr_path: str) -> chunk_graph.PortRef | None:
+        """The port attr_path names on node, as the engine describes it, whether it has an item or not.
+
+        A param hidden on its own has a port item only while it is wired, so a wire being
+        recreated into it (a paste) finds no item: the port comes from the param instead.
+        """
+        if (port := node.get_port(attr_path)) is not None:
+            return self._as_port_ref(port)
+        node_path = str(node.prim.GetPath())
+        for param in _iter_connectable_params(node.chunk):
+            for prefix, is_input in (("inputs:", True), ("outputs:", False)):
+                if attr_path == f"{node_path}.{prefix}{param.name}":
+                    return chunk_graph.PortRef(node_path, attr_path, _param_port_type(param), is_input, param=param)
+        return None
 
     def _can_connect(self, a: ChunkPortItem, b: ChunkPortItem) -> bool:
         return chunk_graph.can_connect(self._as_port_ref(a), self._as_port_ref(b))
