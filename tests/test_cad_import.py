@@ -17,6 +17,7 @@ wheel, and it is the half with the composition rules in it, so it is tested unco
 from __future__ import annotations
 
 import importlib
+import math
 import shutil
 from collections import Counter
 
@@ -432,6 +433,22 @@ def pointed(tmp_path_factory):
     return ci._extract(str(path), ci._Settings(0.01, True, 20.0, False))
 
 
+def _authored(proto, scale):
+    """The prototype's mesh as `_author_mesh` writes it at *scale*: its points, its triangles'
+    corners, and its st values and their interpolation (None, None with no UVs)."""
+    stage = Usd.Stage.CreateInMemory()
+    _author(stage, [proto], [_placed("a", 0)], scale=scale, texture_size=1.0)
+    mesh = UsdGeom.Mesh(stage.GetPrimAtPath(f"/Asset/Prototypes/{ci._unique(proto.name, set())}/mesh"))
+    indices = list(mesh.GetFaceVertexIndicesAttr().Get())
+    st = UsdGeom.PrimvarsAPI(mesh).GetPrimvar("st")
+    return (
+        mesh.GetPointsAttr().Get(),
+        [indices[i:i + 3] for i in range(0, len(indices), 3)],
+        st.Get() if st else None,
+        st.GetInterpolation() if st else None,
+    )
+
+
 @needs_ocp
 def test_no_triangle_without_area_and_no_unused_point(pointed) -> None:
     """NVIDIA's asset validator warns on a face with no area and fails a mesh with a point
@@ -444,7 +461,8 @@ def test_no_triangle_without_area_and_no_unused_point(pointed) -> None:
         flat = [abc for abc in corners if Gf.Cross(p[abc[1]] - p[abc[0]], p[abc[2]] - p[abc[0]]).GetLength() == 0.0]
         assert not flat, f"{len(flat)} triangles with no area"
         assert set(proto.indices) == set(range(len(p))), "a point no triangle uses"
-        assert len(proto.uvs) == len(p) and len(proto.face_colors) == len(proto.counts)
+        assert len(proto.uvs) == (len(proto.indices) if proto.uv_face_varying else len(p))
+        assert len(proto.face_colors) == len(proto.counts)
 
         edges = Counter(tuple(sorted(edge)) for a, b, c in corners for edge in ((a, b), (b, c), (c, a)))
         open_ends = Counter(point for edge, faces in edges.items() if faces == 1 for point in edge)
@@ -463,12 +481,12 @@ def test_a_node_no_triangle_uses_is_left_out() -> None:
     triangulation.SetTriangle(1, Poly_Triangle(1, 2, 3))
     triangulation.SetTriangle(2, Poly_Triangle(2, 5, 3))
 
-    nodes, points, triangles = ci._face_mesh(triangulation, gp_Trsf(), False)
-    assert nodes == [1, 2, 3]
+    points, triangles, written = ci._face_mesh(triangulation, gp_Trsf(), False)
     assert [tuple(p) for p in points] == [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
     assert triangles == [(0, 1, 2)]
-    assert ci._face_mesh(triangulation, gp_Trsf(), True)[2] == [(0, 2, 1)], "a reversed face winds the other way"
-    assert len(ci._face_uvs(triangulation, nodes, points, triangles)) == 3
+    assert written == [(1, 2, 3)]
+    assert ci._face_mesh(triangulation, gp_Trsf(), True)[1] == [(0, 2, 1)], "a reversed face winds the other way"
+    assert len(ci._face_uvs(triangulation, points, triangles, written)) == 3
 
 
 @needs_ocp
@@ -484,9 +502,54 @@ def test_a_triangle_with_no_area_is_closed_up_not_left_as_a_slit() -> None:
     triangulation.SetTriangle(2, Poly_Triangle(1, 4, 2))
     triangulation.SetTriangle(3, Poly_Triangle(2, 4, 5))
 
-    nodes, _points, triangles = ci._face_mesh(triangulation, gp_Trsf(), False)
-    assert nodes == [1, 3, 4, 5]
+    points, triangles, written = ci._face_mesh(triangulation, gp_Trsf(), False)
+    assert len(points) == 4
     assert triangles == [(0, 1, 2), (0, 2, 3)]
+    assert written == [(1, 3, 4), (2, 4, 5)]
+
+
+@needs_ocp
+def test_a_closed_up_pole_keeps_each_wedge_its_own_uv() -> None:
+    """OCCT puts a sphere's pole in twice, at u=0 and at u=2*pi, and each wedge uses the
+    nearer. Closed up into one point, the wedge by u=2*pi must keep its pole corner at 2*pi:
+    taking the point's u=0 stretches it across the whole texture."""
+    triangulation = Poly_Triangulation(5, 3, True)
+    nodes = [((0, 0, 1), (0.0, 1.0)), ((0, 0, 1), (2 * math.pi, 1.0)),
+             ((1, 0, 0), (0.5, 0.0)), ((0, 1, 0), (math.pi, 0.0)), ((-1, 0, 0), (2 * math.pi - 0.5, 0.0))]
+    for i, (xyz, uv) in enumerate(nodes, start=1):
+        triangulation.SetNode(i, gp_Pnt(*xyz))
+        triangulation.SetUVNode(i, gp_Pnt2d(*uv))
+    triangulation.SetTriangle(1, Poly_Triangle(1, 3, 4))
+    triangulation.SetTriangle(2, Poly_Triangle(1, 4, 2))
+    triangulation.SetTriangle(3, Poly_Triangle(2, 4, 5))
+
+    points, triangles, written = ci._face_mesh(triangulation, gp_Trsf(), False)
+    uvs = ci._face_uvs(triangulation, points, triangles, written)
+    assert triangles[0][0] == triangles[1][0], "one point at the pole"
+    assert uvs[0][0] == 0.0, "the first wedge's pole corner is at u=0"
+    assert uvs[3][0] > uvs[5][0] > uvs[4][0], "the last wedge's pole corner is past its others, at 2*pi"
+
+
+@needs_ocp
+def test_a_sphere_keeps_its_texture_round_the_pole(pointed) -> None:
+    """The ball, end to end. OCCT splits the pole's wedges between its two pole nodes at
+    half a turn, so no wedge spans more than about half the texture's width; with one UV at
+    the closed-up pole, the wedges by the seam spanned all of it."""
+    ball = next(proto for proto in pointed.protos if min(p[2] for p in proto.points) < 0.0)
+    points, corners, uvs, interpolation = _authored(ball, 1.0)
+
+    def u(face, k):
+        return uvs[face * 3 + k if interpolation == UsdGeom.Tokens.faceVarying else corners[face][k]][0]
+
+    top = max(p[2] for p in points)
+    width = max(uv[0] for uv in uvs) - min(uv[0] for uv in uvs)
+    spans = [
+        max(u(f, k) for k in range(3)) - min(u(f, k) for k in range(3))
+        for f, abc in enumerate(corners) if any(points[i][2] == top for i in abc)
+    ]
+    assert len(spans) > 8
+    assert max(spans) < 0.75 * width, f"a wedge at the pole spans {max(spans) / width:.0%} of the texture"
+    assert interpolation == UsdGeom.Tokens.faceVarying, "the pole point has a UV per wedge"
 
 
 # ---------------------------------------------------------------------------
