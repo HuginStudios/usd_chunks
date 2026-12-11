@@ -208,20 +208,18 @@ def _box_mesh(stage, path, centre, size):
     hx, hy, hz = (s * 0.5 for s in size)
     mesh = UsdGeom.Mesh.Define(stage, path)
     mesh.GetPointsAttr().Set([
-        (cx - hx, cy - hy, cz - hz), (cx + hx, cy - hy, cz - hz), (cx + hx, cy + hy, cz - hz), (cx - hx, cy + hy, cz - hz),
-        (cx - hx, cy - hy, cz + hz), (cx + hx, cy - hy, cz + hz), (cx + hx, cy + hy, cz + hz), (cx - hx, cy + hy, cz + hz),
+        (cx - hx, cy - hy, cz - hz), (cx + hx, cy - hy, cz - hz),
+        (cx + hx, cy + hy, cz - hz), (cx - hx, cy + hy, cz - hz),
+        (cx - hx, cy - hy, cz + hz), (cx + hx, cy - hy, cz + hz),
+        (cx + hx, cy + hy, cz + hz), (cx - hx, cy + hy, cz + hz),
     ])
     mesh.GetFaceVertexCountsAttr().Set([4] * 6)
     mesh.GetFaceVertexIndicesAttr().Set([0, 3, 2, 1, 4, 5, 6, 7, 0, 1, 5, 4, 1, 2, 6, 5, 2, 3, 7, 6, 3, 0, 4, 7])
     return mesh.GetPrim()
 
 
-def _drop_on_table(filter_table=None, frames=30):
-    """A 10 cm box dropped on a slab 0.9 to 1.0 m up; its centre's height at the end.
-
-    The solver adds a catch-all ground at the colliders' lowest point, the slab's underside,
-    so a box that goes through the slab comes to rest on that: 0.95 m against 1.05 on top.
-    """
+def _layered_stage():
+    """A Z-up stage authoring into a sublayer, so a bake layer put on top outranks it; and its root layer."""
     root = Sdf.Layer.CreateAnonymous("root")
     base = Sdf.Layer.CreateAnonymous("base")
     root.subLayerPaths = [base.identifier]
@@ -229,14 +227,34 @@ def _drop_on_table(filter_table=None, frames=30):
     UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
     UsdGeom.SetStageMetersPerUnit(stage, 1.0)
     stage.SetEditTarget(Usd.EditTarget(base))
-    box = _box_mesh(stage, "/box", (0.0, 0.0, 1.3), (0.1, 0.1, 0.1))
-    table = _box_mesh(stage, "/table", (0.0, 0.0, 0.95), (1.0, 1.0, 0.1))
-    if filter_table:
-        filter_table(box, table)
+    return stage, root
+
+
+def _bake_layer(root):
     bake = Sdf.Layer.CreateAnonymous("bake")
     root.subLayerPaths.insert(0, bake.identifier)
+    return bake
+
+
+def _box_and_table(stage):
+    return (_box_mesh(stage, "/box", (0.0, 0.0, 1.3), (0.1, 0.1, 0.1)),
+            _box_mesh(stage, "/table", (0.0, 0.0, 0.95), (1.0, 1.0, 0.1)))
+
+
+def _drop_on_table(filter_table=None, frames=30, build=_box_and_table, collider_mode="Box"):
+    """A 10 cm box dropped on a slab 0.9 to 1.0 m up; its centre's height at the end.
+
+    The solver adds a catch-all ground at the lowest point of the colliders that collide, the
+    slab's underside, so a box that goes through the slab comes to rest on that: 0.95 m
+    against 1.05 on top. Where the slab collides with nothing, the box falls on.
+    """
+    stage, root = _layered_stage()
+    box, table = build(stage)
+    if filter_table:
+        filter_table(box, table)
+    bake = _bake_layer(root)
     rbd.simulate_mujoco(stage, box, bake, frames, 24.0, -9.81, 1.0, 20, [0, 0, 0], [0, 0, 0], 1, Gf.Matrix4d(1.0),
-                        collision_prims=[table], shape_type="Convex Hull", collider_mode="Box")
+                        collision_prims=[table], shape_type="Convex Hull", collider_mode=collider_mode)
     bounds = UsdGeom.BBoxCache(Usd.TimeCode(frames), [UsdGeom.Tokens.default_]).ComputeWorldBound(box)
     return bounds.ComputeAlignedRange().GetMidpoint()[2]
 
@@ -251,7 +269,37 @@ def test_a_free_body_falls_through_a_table_it_filters() -> None:
     assert _drop_on_table(pair) == pytest.approx(0.95, abs=0.02)
 
 
-def test_a_free_body_falls_through_a_table_with_collision_off() -> None:
-    def off(_box, table):
-        UsdPhysics.CollisionAPI.Apply(table).CreateCollisionEnabledAttr(False)
-    assert _drop_on_table(off) == pytest.approx(0.95, abs=0.02)
+def _table_off(_box, table):
+    UsdPhysics.CollisionAPI.Apply(table).CreateCollisionEnabledAttr(False)
+
+
+@pytest.mark.parametrize("collider_mode", ["Box", "Auto"])
+def test_a_free_body_falls_through_a_table_with_collision_off(collider_mode) -> None:
+    """Nothing catches it: the catch-all ground is set by colliders that collide, and the slab doesn't."""
+    assert _drop_on_table(_table_off, collider_mode=collider_mode) < 0.5
+
+
+@pytest.mark.parametrize("collider_mode", ["Box", "Auto"])
+def test_a_free_body_falls_through_a_table_whose_child_collider_is_off(collider_mode) -> None:
+    """The usual layout: the collision list names an Xform, CollisionAPI is on the mesh under it."""
+    def build(stage):
+        UsdGeom.Xform.Define(stage, "/table")
+        geo = _box_mesh(stage, "/table/geo", (0.0, 0.0, 0.95), (1.0, 1.0, 0.1))
+        UsdPhysics.CollisionAPI.Apply(geo).CreateCollisionEnabledAttr(False)
+        return _box_mesh(stage, "/box", (0.0, 0.0, 1.3), (0.1, 0.1, 0.1)), stage.GetPrimAtPath("/table")
+    assert _drop_on_table(build=build, collider_mode=collider_mode) < 0.5
+
+
+def test_an_instancer_falls_through_a_table_with_collision_off() -> None:
+    """The instancer path builds the colliders the same way: the slab is not built as a box of its bounds."""
+    stage, root = _layered_stage()
+    _box_mesh(stage, "/protos/cube/geo", (0.0, 0.0, 0.0), (0.1, 0.1, 0.1))
+    inst = UsdGeom.PointInstancer.Define(stage, "/scatter")
+    inst.GetPrototypesRel().SetTargets([Sdf.Path("/protos/cube")])
+    inst.GetPositionsAttr().Set([Gf.Vec3f(0.0, 0.0, 1.3)])
+    inst.GetProtoIndicesAttr().Set([0])
+    table = _box_mesh(stage, "/table", (0.0, 0.0, 0.95), (1.0, 1.0, 0.1))
+    _table_off(None, table)
+    rbd.simulate_mujoco_instancer(stage, inst.GetPrim(), _bake_layer(root), [table], 30, 24.0, -9.81, 1.0, 20,
+                                  [0, 0, 0], [0, 0, 0], 1, shape_type="Box")
+    assert inst.GetPositionsAttr().Get(30)[0][2] < 0.5

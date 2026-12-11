@@ -418,13 +418,15 @@ class _ColliderRead:
     rock cluster set to Mesh used to build there on the main thread, and usdview hung.
     """
 
-    __slots__ = ("prim", "path", "geometry", "bounds", "is_anim", "rest", "friction")
+    __slots__ = ("prim", "path", "geometry", "bounds", "is_anim", "rest", "friction", "collides")
 
     def __init__(self, prim: Usd.Prim):
         self.prim = prim
         self.path = str(prim.GetPath())
         self.geometry = _collider_triangles(prim)
         self.bounds = _geom_bounds(prim)
+        # False when physics:collisionEnabled is off on all of it: then it is not built at all.
+        self.collides = bool(_enabled_parts(prim))
         self.is_anim = any(op.GetNumTimeSamples() > 1 for op in UsdGeom.Xformable(prim).GetOrderedXformOps())
         self.rest = UsdGeom.XformCache(Usd.TimeCode.Default()).GetLocalToWorldTransform(prim)
         # Its bound physics material's friction, or None for the chunk's Friction.
@@ -510,11 +512,12 @@ def _add_colliders(
     # Catch-all ground plane at the lowest point of the colliders -- the "table"
     # the bowl sits on. An infinite plane is a rock-solid (non-singular) contact,
     # so it reliably catches anything a collider ejects AND any body that
-    # rolls/spills off the rim, instead of letting it fall forever.
+    # rolls/spills off the rim, instead of letting it fall forever. Only colliders that
+    # collide count: under one with its collision off, a body falls on through.
     ground_up = None
     for read in reads:
         cr = read.bounds
-        if cr is not None:
+        if cr is not None and read.collides:
             b = float(cr.GetMin()[up_idx])
             ground_up = b if ground_up is None else min(ground_up, b)
     if ground_up is not None:
@@ -535,6 +538,10 @@ def _add_colliders(
 
     default_friction = friction
     for i, read in enumerate(reads):
+        if not read.collides:
+            # Its collision is off (physics:collisionEnabled): it touches nothing, so it gets no
+            # body. Built, its meshes left out, it fell back to a box of its bounds that collided.
+            continue
         cp, is_anim, bounds = read.prim, read.is_anim, read.bounds
         # The collider's own material wins; the catch plane above keeps the chunk's.
         friction = default_friction if read.friction is None else read.friction
@@ -764,8 +771,9 @@ def _collider_spec(
     #    place would otherwise hit the static entry it built the first time;
     #  * its bounds, which position the catch-all ground plane and size the box fallback.
     #    A collider with no Mesh under it at all -- a UsdGeom.Cube, say -- contributes no
-    #    triangles whatsoever, so its bounds are the only thing that distinguishes it.
-    shape_state = [(r.path, r.is_anim, r.bounds_key) for r in reads]
+    #    triangles whatsoever, so its bounds are the only thing that distinguishes it;
+    #  * whether it collides at all, which on such a collider changes no triangle either.
+    shape_state = [(r.path, r.is_anim, r.bounds_key, r.collides) for r in reads]
     key = _collider_cache_key(
         geometry, up_idx, dyn_radius, hfield_res, floor_drop, collider_mode,
         collider_thickness, tri_budget, shape_state,
@@ -2793,6 +2801,18 @@ def _collision_enabled(prim: Usd.Prim) -> bool:
     return UsdPhysics.CollisionAPI(prim).GetCollisionEnabledAttr().Get() is not False
 
 
+def _enabled_parts(prim: Usd.Prim) -> list[Usd.Prim]:
+    """The colliders a collision prim of the solve stands for that collide.
+
+    Those are the prims with CollisionAPI at or below it, or the prim itself where none has
+    it (a mesh picked as a collider). None while its own collision is off.
+    """
+    if not _collision_enabled(prim):
+        return []
+    parts = [p for p in Usd.PrimRange(prim) if p.HasAPI(UsdPhysics.CollisionAPI)] or [prim]
+    return [p for p in parts if _collision_enabled(p)]
+
+
 def _group_masks(stage: Usd.Stage):
     """A lookup from a collider's path to its (contype, conaffinity) under the stage's collision groups.
 
@@ -2948,7 +2968,9 @@ class _CollisionFilter:
             mask = self.masks.get(path)
             if mask:
                 geom.contype, geom.conaffinity = mask
-        excluded = self._body_pairs(self.pairs, owners)
+        # A body may not be there: a collider with its collision off is not built.
+        excluded = {pair for pair in self._body_pairs(self.pairs, owners)
+                    if spec.body(pair[0]) is not None and spec.body(pair[1]) is not None}
         for first, second in sorted(excluded):
             exclude = spec.add_exclude()
             exclude.bodyname1 = first
