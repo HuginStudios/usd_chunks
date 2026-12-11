@@ -14,7 +14,7 @@ from usd_chunks import chunk, chunk_registry
 from usd_chunks.chunk_scene import SceneSender
 from usd_chunks.chunk_stage import initialize as _chunk_usd_init
 from usd_chunks.frontends.qt.widgets import ChunkLabelWidget
-from PySide6 import QtWidgets
+from PySide6 import QtCore, QtWidgets
 
 
 class _Scene(SceneSender):
@@ -97,3 +97,41 @@ def test_a_wrapped_label_shrinks_when_wider_or_shorter(qapp):
     readout.value = "short"
     qapp.processEvents()
     assert widget.minimumHeight() <= widget.fontMetrics().height() + 2, "one line of text, one line high"
+
+
+class _LayoutRequests(QtCore.QObject):
+    """Counts the layout requests a widget gets."""
+
+    def __init__(self, watched):
+        super().__init__(watched)
+        self.count = 0
+        watched.installEventFilter(self)
+
+    def eventFilter(self, obj, event):  # noqa: N802 - Qt's name
+        if event.type() == QtCore.QEvent.Type.LayoutRequest:
+            self.count += 1
+        return False
+
+
+def test_a_wrapped_label_asks_for_no_layout_when_nothing_changed(qapp):
+    """A node in the graph rebuilds its ports on every layout request inside it. Fitting the
+    height cleared the minimum and set it back, a layout request each time, even when only
+    the row's height changed or the same text was set again."""
+    body = QtWidgets.QWidget()
+    body.setAttribute(QtCore.Qt.WidgetAttribute.WA_DontShowOnScreen)
+    layout = QtWidgets.QVBoxLayout(body)
+    widget, _ = _label(qapp, "a long readout " * 20)
+    layout.addWidget(widget)
+    try:
+        body.resize(150, 400)
+        body.show()
+        qapp.processEvents()
+        requests = _LayoutRequests(body)
+
+        widget.resize(widget.width(), widget.height() + 10)
+        widget.setText(widget.get_value())
+        qapp.processEvents()
+        assert requests.count == 0
+    finally:
+        body.close()
+        body.deleteLater()

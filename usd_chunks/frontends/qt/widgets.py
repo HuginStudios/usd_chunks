@@ -841,6 +841,8 @@ class ChunkLabelWidget(ChunkParamWidgetBase[chunk.Label], QtWidgets.QLabel):
     def __init__(self, param: chunk.Label):
         super().__init__(param)
         self._shown = ""
+        # The width, text and font the minimum height was last fitted to (see _fit_height).
+        self._fitted: tuple | None = None
         # A readout can be long -- a solver's summary, or an error naming a file -- and a row
         # is as wide as the panel, so an unwrapped label was cut off at its edge. Wrapped, and
         # never read as rich text.
@@ -885,11 +887,22 @@ class ChunkLabelWidget(ChunkParamWidgetBase[chunk.Label], QtWidgets.QLabel):
 
         Measured with the minimum cleared: QLabel.heightForWidth never answers less than the
         minimum height, so a readout first laid out narrow kept that height when it got wider
-        or shorter -- a tall empty block round a few lines of text.
+        or shorter -- a tall empty block round a few lines of text. So the label owns its
+        minimum height: one set from outside (setMinimumHeight, a min-height in a style
+        sheet) is replaced at the next fit.
+
+        Only when the width, text or font changed since the last fit. Clearing the minimum
+        asks for a new layout, and a node in the graph rebuilds its ports on each one: a
+        resize that only changed the height, or the same text set again, did that for nothing.
         """
-        if self.wordWrap() and self.width() > 0:
-            self.setMinimumHeight(0)
-            self.setMinimumHeight(self.heightForWidth(self.width()))
+        if not (self.wordWrap() and self.width() > 0):
+            return
+        fit = (self.width(), self.text(), self.font().key())
+        if fit == self._fitted:
+            return
+        self._fitted = fit
+        self.setMinimumHeight(0)
+        self.setMinimumHeight(self.heightForWidth(self.width()))
 
     def resizeEvent(self, event):  # noqa: N802 - Qt's name
         super().resizeEvent(event)
