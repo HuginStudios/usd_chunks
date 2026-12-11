@@ -13,8 +13,9 @@ from pxr import Usd
 from usd_chunks import chunk, chunk_registry
 from usd_chunks.chunk_scene import SceneSender
 from usd_chunks.chunk_stage import initialize as _chunk_usd_init
-from usd_chunks.frontends.qt.widgets import ChunkLabelWidget
+from usd_chunks.frontends.qt.widgets import ChunkLabelWidget, ChunkWidget, LabeledWidget
 from PySide6 import QtCore, QtWidgets
+from qt_wait import pump_until
 
 
 class _Scene(SceneSender):
@@ -85,18 +86,25 @@ def test_a_wrapped_label_shrinks_when_wider_or_shorter(qapp):
     Qt's heightForWidth never answers less than the minimum height, so a minimum height taken from it
     could only grow."""
     widget, readout = _label(qapp, "a long readout " * 20)
-    widget.show()
-    widget.resize(100, 40)
-    qapp.processEvents()
-    narrow = widget.minimumHeight()
+    widget.setAttribute(QtCore.Qt.WidgetAttribute.WA_DontShowOnScreen)
+    try:
+        widget.show()
+        widget.resize(100, 40)
+        qapp.processEvents()
+        narrow = widget.minimumHeight()
 
-    widget.resize(400, 40)
-    qapp.processEvents()
-    assert widget.minimumHeight() < narrow, "wider, the wrapped text needs fewer lines"
+        widget.resize(400, 40)
+        qapp.processEvents()
+        assert widget.minimumHeight() < narrow, "wider, the wrapped text needs fewer lines"
+        assert widget.minimumHeight() == widget.heightForWidth(widget.width()), "as tall as the text needs"
 
-    readout.value = "short"
-    qapp.processEvents()
-    assert widget.minimumHeight() <= widget.fontMetrics().height() + 2, "one line of text, one line high"
+        readout.value = "short"
+        qapp.processEvents()
+        line = widget.fontMetrics().height()
+        assert line <= widget.minimumHeight() <= line + 2, "one line of text, one line high"
+    finally:
+        widget.close()
+        widget.deleteLater()
 
 
 class _LayoutRequests(QtCore.QObject):
@@ -132,6 +140,33 @@ def test_a_wrapped_label_asks_for_no_layout_when_nothing_changed(qapp):
         widget.setText(widget.get_value())
         qapp.processEvents()
         assert requests.count == 0
+    finally:
+        body.close()
+        body.deleteLater()
+
+
+def test_a_readout_row_in_a_node_body_fits_its_text(qapp):
+    """The row the readout sits in on a node, not just the label: as tall as the text at the
+    body's width, after the body gets wider and after the text gets shorter."""
+    _, readout = _label(qapp, "a long readout " * 20)
+    body = ChunkWidget(readout.get_chunk(), for_proxy=True)
+    body.setAttribute(QtCore.Qt.WidgetAttribute.WA_DontShowOnScreen)
+    try:
+        body.setFixedWidth(160)
+        body.show()
+        pump_until(qapp, lambda: False, seconds=0.2)
+        widget = body.findChild(ChunkLabelWidget)
+        row = next(r for r in body.findChildren(LabeledWidget) if r.widget is widget)
+        narrow = row.height()
+
+        body.setFixedWidth(500)
+        pump_until(qapp, lambda: False, seconds=0.2)
+        assert row.height() < narrow, "wider, the row needs fewer lines"
+        assert row.height() == widget.heightForWidth(widget.width())
+
+        readout.value = "short"
+        pump_until(qapp, lambda: False, seconds=0.2)
+        assert row.height() <= widget.fontMetrics().height() + 2, "one line of text, one line high"
     finally:
         body.close()
         body.deleteLater()
