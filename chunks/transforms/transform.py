@@ -10,8 +10,9 @@ from usd_chunks.gizmo import runtime as chunk_gizmo
 _PIVOT_PARAMS = ("px", "py", "pz")
 _TRANSLATE_PARAMS = ("tx", "ty", "tz")
 
-#: Where the last pivot the chunk composed with is remembered, so a pivot move can be
-#: absorbed into translate rather than swinging the object.
+#: Where the pivot translate was last set with is remembered, so a pivot move can be absorbed
+#: into translate rather than swinging the object. First set when the chunk joins the scene
+#: (_pivot_given).
 _PIVOT_APPLIED = "_pivot_applied"
 
 #: Set while a pivot move is being applied. The move writes all three pivot params, and each
@@ -180,12 +181,6 @@ def execute(node):
     # chunk exists, not only once a target prim is set.
     _rescale_translate_range(node, stage)
 
-    # Seeded on the first cook, which is also the first thing to happen after a scene loads
-    # and restores param values. Without it the first pivot edit of a reloaded scene would
-    # compensate against a remembered zero and shunt the object by the whole pivot.
-    if not hasattr(node, _PIVOT_APPLIED):
-        setattr(node, _PIVOT_APPLIED, pivot(node) or (0.0, 0.0, 0.0))
-
     primpath_param = node.get_param("primpath_location")
     # get_param returns None while the chunk's params are being torn down (remove re-runs
     # execute via the DISABLED-unset). Bail rather than crash on None.value.
@@ -346,11 +341,16 @@ def _set_pivot(node, new):
     The correction is exact: the composition's translation row is ``-p*A + p + t`` for the
     linear part A, so holding it constant across a pivot move gives
     ``t' = t + (A*p' - p') - (A*p - p)``.
+
+    Always a move, even before the chunk has joined the scene and remembered a pivot: Center
+    Pivot and the handle call this before the pivot params change, so they still hold the
+    pivot translate was set with. Only the pivot sliders give a pivot without moving one
+    (_pivot_changed).
     """
     if getattr(node, _PIVOT_BUSY, False):
         return
 
-    old = getattr(node, _PIVOT_APPLIED, None) or (0.0, 0.0, 0.0)
+    old = getattr(node, _PIVOT_APPLIED, None) or pivot(node) or (0.0, 0.0, 0.0)
     new = tuple(float(component) for component in new)
     setattr(node, _PIVOT_APPLIED, new)
     if new == tuple(old):
@@ -372,11 +372,31 @@ def _set_pivot(node, new):
 
 
 def _pivot_changed(owner, notice, sender):
-    """Compensate translate after the user edits one of the pivot sliders."""
+    """Compensate translate after the user edits one of the pivot sliders.
+
+    Not before the chunk has joined the scene: until then its params are being given, not
+    moved -- a script making the chunk with its pivot, rotation and translate, or a paste.
+    Compensating would shift translate by the rotation about a pivot that was never anywhere
+    else (in a change block, after every param is set, so nothing overwrites the shift).
+    _pivot_given remembers the pivot once the chunk is in.
+    """
     node = owner.get_chunk()
-    if node is None:
+    if node is None or not hasattr(node, _PIVOT_APPLIED):
         return
     _set_pivot(node, pivot(node) or (0.0, 0.0, 0.0))
+
+
+def _pivot_given(owner, notice, sender):
+    """Remember the pivot the chunk joins the scene with, so the next pivot edit moves from it.
+
+    On CHUNK_LOADED, which comes once the chunk is in the scene: after a script's creation
+    values or a paste's, and after a load has put the saved values back. Not on the first
+    cook: a lazy Scene has not cooked when the script moves the pivot, and with the open
+    cache on a reopened chunk reads its result back without cooking at all. Either way the
+    first pivot edit would have been taken as the pivot being given, and moved the prim.
+    """
+    if not hasattr(owner, _PIVOT_APPLIED):
+        setattr(owner, _PIVOT_APPLIED, pivot(owner) or (0.0, 0.0, 0.0))
 
 
 def _center_pivot(owner, notice, sender):
@@ -484,6 +504,7 @@ def main():
     center_btn.add_callback(_center_pivot)
     pivot_grp.add_param(center_btn)
     chunk_api.add_param(pivot_grp)
+    chunk_api.add_callback(_pivot_given, notice_alias=chunk.ChunkNoticeAlias.CHUNK_LOADED)
 
     aim_grp = chunk.Group(
         "aim_grp", "Aim", icon="camera",
