@@ -176,7 +176,8 @@ def test_a_filtered_pair_named_from_the_other_side_or_by_its_collider_works_too(
 # --- a collider switched off -------------------------------------------------------------
 
 
-def test_a_collider_with_collision_off_touches_nothing_and_still_weighs() -> None:
+def test_a_collider_with_collision_off_touches_nothing_and_adds_no_mass() -> None:
+    """MassAPI: a collider with its collision off is not simulated. The lid keeps its authored mass all the same."""
     stage = _hinge_scene(lid=True)
     UsdPhysics.CollisionAPI(stage.GetPrimAtPath("/root/Lid/geo")).CreateCollisionEnabledAttr(False)
     assert _swing(stage) > THROUGH
@@ -189,7 +190,25 @@ def test_a_collider_with_collision_off_touches_nothing_and_still_weighs() -> Non
     lid = model.body("Lid").id
     assert model.body_mass[lid] == pytest.approx(1.0)
     geoms = [g for g in range(model.ngeom) if model.geom_bodyid[g] == lid]
-    assert geoms and all(model.geom_contype[g] == 0 and model.geom_conaffinity[g] == 0 for g in geoms)
+    assert all(model.geom_contype[g] == 0 and model.geom_conaffinity[g] == 0 for g in geoms)
+
+
+def test_a_collider_with_collision_off_leaves_the_centre_of_mass_alone() -> None:
+    """A base with a second collider, switched off, a metre to the side: the centre of mass stays on the first."""
+    stage = _hinge_scene()
+    off = UsdGeom.Cube.Define(stage, "/root/Base/off")
+    off.CreateSizeAttr(2.0)
+    off.AddTranslateOp().Set(Gf.Vec3d(1.0, 0.0, 0.2))
+    off.AddScaleOp().Set(Gf.Vec3f(0.2, 0.2, 0.2))
+    UsdPhysics.CollisionAPI.Apply(off.GetPrim()).CreateCollisionEnabledAttr(False)
+    roots = rbd.read_articulations(stage.GetPrimAtPath("/root"))
+    model, _data, _ordered = rbd.build_articulated_spec(
+        roots, gravity=-9.81, friction=0.5, restitution=0.0, mass=1.0, substeps=10, dt=1 / 24.0,
+        up_idx=2, solver_iters=30, collision_prims=[], free_root=False,
+    )
+    base = model.body("Base").id
+    assert model.body_mass[base] == pytest.approx(1.0)
+    assert model.body_ipos[base][0] == pytest.approx(0.0, abs=1e-6)
 
 
 # --- collision groups --------------------------------------------------------------------

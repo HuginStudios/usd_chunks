@@ -2922,8 +2922,8 @@ class _CollisionFilter:
 
     Four things in USD do it:
 
-    * ``physics:collisionEnabled = false`` on a collider: it touches nothing, and its mass
-      still counts;
+    * ``physics:collisionEnabled = false`` on a collider: it touches nothing, and a link's
+      has no geom, so it adds no mass, as MassAPI says;
     * ``physics:collisionEnabled`` on a joint between two links, false unless authored: the
       joint's two bodies don't touch. MuJoCo already skips a body against its parent, but not
       a parent welded to the world (a pinned base), nor a joint kept out of the tree. Authored
@@ -3114,7 +3114,8 @@ def _add_link_geoms(spec, body, link_prim, link_world_inv, friction, contact_tc,
     xform_cache = UsdGeom.XformCache(Usd.TimeCode.Default())
     count = 0
     for prim in Usd.PrimRange(link_prim):
-        if not prim.HasAPI(UsdPhysics.CollisionAPI):
+        if not prim.HasAPI(UsdPhysics.CollisionAPI) or not _collision_enabled(prim):
+            # With its collision off a collider is not simulated, its mass not counted (MassAPI).
             continue
         to_link = xform_cache.GetLocalToWorldTransform(prim) * link_world_inv
         shape = _collider_shape(prim, to_link)
