@@ -1071,16 +1071,18 @@ def _bounds(scene: _Scene) -> Gf.Range3d:
     flat: list = []
     for tree in scene.roots:
         _flatten(tree, Gf.Matrix4d(1.0), flat)
-    lowest, highest = np.full(3, np.inf), np.full(3, -np.inf)
-    by_proto: dict = {}
+    # One part's points at a time: every part of a big assembly in float64 at once is a lot.
+    placements: dict = {}
     for leaf in flat:
-        points = by_proto.get(leaf.proto)
-        if points is None:
-            proto = scene.protos[leaf.proto]
-            points = np.asarray(Vt.Vec3fArray(proto.points + proto.curve_points), dtype=np.float64).reshape(-1, 3)
-            by_proto[leaf.proto] = points
-        if len(points):
-            matrix = np.asarray(leaf.matrix)
+        placements.setdefault(leaf.proto, []).append(leaf.matrix)
+    lowest, highest = np.full(3, np.inf), np.full(3, -np.inf)
+    for index, matrices in placements.items():
+        proto = scene.protos[index]
+        points = np.asarray(Vt.Vec3fArray(proto.points + proto.curve_points), dtype=np.float64).reshape(-1, 3)
+        if not len(points):
+            continue
+        for matrix in matrices:
+            matrix = np.asarray(matrix)
             placed = points @ matrix[:3, :3] + matrix[3, :3]
             lowest = np.minimum(lowest, placed.min(axis=0))
             highest = np.maximum(highest, placed.max(axis=0))
