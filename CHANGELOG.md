@@ -108,7 +108,11 @@ This file starts with the first release; development before that is in the commi
 
 - A param hidden on its own inside an open group (a box a menu shows only for some choices)
   has no port on its graph node unless it is wired. It had one parked at the middle of the
-  group: a stray dot beside whichever row sat there.
+  group: a stray dot beside whichever row sat there. A wired one gets its port however it was
+  wired (a script, an expression, a paste) and sits on its group's header, or at the top of
+  the body when it is in no group; before, such a wire could go undrawn.
+- A node's ports rebuilt while the graph is zoomed far out (a menu showing a box, a wire made
+  from a script) are no longer lost. Before, they stayed gone after zooming back in.
 - Scatter Points places nothing on a surface with no face to place on (a mesh emptied upstream,
   or every face past Max Slope) and says why. Before, it put down the preview grid, or filled
   the emptied mesh's old bounds.
