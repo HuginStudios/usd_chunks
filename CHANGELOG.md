@@ -107,9 +107,10 @@ This file starts with the first release; development before that is in the commi
 ### Fixed
 
 - CAD Import leaves out the mesh points no triangle uses and closes up the triangles with no area
-  (a sphere's pole, a cone's tip). NVIDIA's asset validator failed a mesh with such points and
-  warned on such triangles. A part with a pole now gets its `st` per face corner
-  (`faceVarying`), so the texture round the pole stays as it was.
+  (a sphere's pole, a cone's tip), also those that would have none once scaled to the stage's
+  units. NVIDIA's asset validator failed a mesh with such points and warned on such triangles.
+  A part with a pole now gets its `st` per face corner (`faceVarying`), so the texture round the
+  pole stays as it was. A flat sliver with no two corners on one spot is dropped, not closed up.
 - Scatter Points places nothing on a surface with no face to place on (a mesh emptied upstream,
   or every face past Max Slope) and says why. Before, it put down the preview grid, or filled
   the emptied mesh's old bounds.

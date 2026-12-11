@@ -21,6 +21,7 @@ import math
 import shutil
 from collections import Counter
 
+import numpy as np
 import pytest
 from pxr import Gf, Sdf, Usd, UsdGeom
 
@@ -449,19 +450,31 @@ def _authored(proto, scale):
     )
 
 
+def _flat(points, corners) -> list:
+    """The triangles a float32 mesh check finds no area in: two corners on one spot, or a
+    cross product that is zero. (Its length is not used: squaring underflows on a tiny one.)"""
+    flat = []
+    for a, b, c in corners:
+        cross = Gf.Cross(points[b] - points[a], points[c] - points[a])
+        if points[a] == points[b] or points[b] == points[c] or points[a] == points[c] or cross == Gf.Vec3f(0.0):
+            flat.append((a, b, c))
+    return flat
+
+
 @needs_ocp
-def test_no_triangle_without_area_and_no_unused_point(pointed) -> None:
+@pytest.mark.parametrize("scale", [1.0, 100.0, 1000.0, 1 / 0.0254, 3.7])
+def test_no_triangle_without_area_and_no_unused_point(pointed, scale) -> None:
     """NVIDIA's asset validator warns on a face with no area and fails a mesh with a point
-    no face uses. Area is measured as it measures it: float32, the corners in written order.
-    Its manifold rule is kept too: no point at the end of more than two open edges."""
+    no face uses. Area is measured as it measures it: float32, the corners in written order,
+    on the mesh as authored, so at the stage's scale (100 in a centimetre stage, 1/0.0254 in an
+    inch one). Its manifold rule is kept too: no point at the end of more than two open edges."""
     assert len(pointed.protos) == 2
     for proto in pointed.protos:
-        p = proto.points
-        corners = [proto.indices[i:i + 3] for i in range(0, len(proto.indices), 3)]
-        flat = [abc for abc in corners if Gf.Cross(p[abc[1]] - p[abc[0]], p[abc[2]] - p[abc[0]]).GetLength() == 0.0]
+        points, corners, st, _interpolation = _authored(proto, scale)
+        flat = _flat(points, corners)
         assert not flat, f"{len(flat)} triangles with no area"
-        assert set(proto.indices) == set(range(len(p))), "a point no triangle uses"
-        assert len(proto.uvs) == (len(proto.indices) if proto.uv_face_varying else len(p))
+        assert {i for abc in corners for i in abc} == set(range(len(points))), "a point no triangle uses"
+        assert len(st) == (len(corners) * 3 if proto.uv_face_varying else len(points))
         assert len(proto.face_colors) == len(proto.counts)
 
         edges = Counter(tuple(sorted(edge)) for a, b, c in corners for edge in ((a, b), (b, c), (c, a)))
@@ -506,6 +519,31 @@ def test_a_triangle_with_no_area_is_closed_up_not_left_as_a_slit() -> None:
     assert len(points) == 4
     assert triangles == [(0, 1, 2), (0, 2, 3)]
     assert written == [(1, 3, 4), (2, 4, 5)]
+
+
+@needs_ocp
+def test_a_triangle_kept_still_has_area_once_scaled_to_the_stage() -> None:
+    """The points are multiplied by the stage's scale after this check and rounded to float32
+    again. Two pole nodes one float32 step apart (x = 0.12 m and the next float up) are apart
+    in metres, so the sliver between them had area there; at 100 (a centimetre stage) both
+    are 12.0 and it had none. They are close enough to count as one spot, so the sliver is
+    closed up like any other."""
+    pole = float(np.float32(0.12))
+    beside = float(np.nextafter(np.float32(pole), np.float32(1.0)))
+    triangulation = Poly_Triangulation(5, 3, True)
+    for i, xyz in enumerate([(pole, 0, 0), (beside, 0, 0), (0, 0.1, 0), (0, 0, 0.1), (0, -0.1, 0)], start=1):
+        triangulation.SetNode(i, gp_Pnt(*xyz))
+        triangulation.SetUVNode(i, gp_Pnt2d(i, 0))
+    triangulation.SetTriangle(1, Poly_Triangle(1, 3, 4))
+    triangulation.SetTriangle(2, Poly_Triangle(1, 4, 2))
+    triangulation.SetTriangle(3, Poly_Triangle(2, 4, 5))
+
+    points, triangles, _written = ci._face_mesh(triangulation, gp_Trsf(), False)
+    proto = ci._Proto(name="part", points=points, counts=[3] * len(triangles),
+                      indices=[i for abc in triangles for i in abc], face_colors=[None] * len(triangles))
+    authored, corners, _st, _interpolation = _authored(proto, 100.0)
+    assert not _flat(authored, corners), "a triangle with no area as authored"
+    assert corners == [[0, 1, 2], [0, 2, 3]], "the wedges either side share an edge"
 
 
 @needs_ocp

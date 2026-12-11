@@ -46,9 +46,10 @@ its own vertices, so a renderer computing normals averages them *within* a face 
 *between* faces. That is exactly the CAD look -- smooth cylinders, sharp edges -- for free,
 with no authored normals to go stale. `subdivisionScheme` is set to `none` for the same
 reason: the default would round every hard edge off. What OCCT's mesher leaves that is not
-surface is dropped, face by face: triangles with no area (a sphere's pole, a cone's tip) and
-nodes no triangle uses. Mesh checks such as NVIDIA's asset validator reject both. A part with
-a pole gets its UVs per face corner, so each triangle round the pole keeps its own.
+surface is dropped, face by face: triangles with no area (a sphere's pole, a cone's tip),
+judged at any scale the points are later authored at, and nodes no triangle uses. Mesh
+checks such as NVIDIA's asset validator reject both. A part with a pole gets its UVs per face
+corner, so each triangle round the pole keeps its own.
 
 Units: the file is read with OCCT's target unit set to metres, so whatever the STEP declares
 is converted for us, and the result is then divided by the stage's `metersPerUnit`. The
@@ -371,6 +372,11 @@ def _open_document(path: str):
     return XCAFDoc_DocumentTool.ShapeTool_s(main), XCAFDoc_DocumentTool.ColorTool_s(main)
 
 
+#: How flat a triangle may be and still count as having area, as a fraction of its largest
+#: coordinate: 32 float32 steps. See `_face_mesh`.
+_FLAT = 2.0**-19
+
+
 def _face_mesh(triangulation, trsf, reversed_face: bool) -> tuple[list, list, list]:
     """One face's points and triangles, without triangles that cover no area or unused nodes.
 
@@ -385,10 +391,18 @@ def _face_mesh(triangulation, trsf, reversed_face: bool) -> tuple[list, list, li
     again. Dropped alone, it leaves a slit whose ends touch four open edges, which the same
     validator counts as non-manifold. Each corner still takes the UV of the node it was
     written with (see `_face_uvs`), so the wedges round a pole keep their own UVs. Nodes on
-    one spot that share no such triangle, like the two sides of a seam, stay apart.
+    one spot that share no such triangle, like the two sides of a seam, stay apart. A flat
+    triangle whose corners are all apart, a sliver along a line, is only dropped, which
+    leaves a crack no wider than the sliver. OCCT's mesher was not seen to make one.
 
-    The area is measured as such a check measures it: on the float32 points, in the order the
-    corners are written, so a triangle kept here does not come out as zero there.
+    "No area" has to hold for the mesh as authored, and that is not these points: Extra
+    Scale and the stage's metersPerUnit multiply them later and round them to float32 again,
+    which can put two corners one float32 step apart onto one spot. So the test leaves room
+    for that. Two corners no farther apart than `_FLAT` times the triangle's largest
+    coordinate are on one spot, and a triangle no higher than that above its longest edge has
+    no area. That is
+    32 float32 steps (about 2 µm on a part 1 m from its origin), more than rounding at any
+    scale and a float32 cross product, as a mesh check takes it, can lose.
 
     Args:
         triangulation: The face's `Poly_Triangulation`.
@@ -404,6 +418,9 @@ def _face_mesh(triangulation, trsf, reversed_face: bool) -> tuple[list, list, li
     for i in range(1, triangulation.NbNodes() + 1):
         node = triangulation.Node(i).Transformed(trsf)
         every_point.append(Gf.Vec3f(node.X(), node.Y(), node.Z()))
+    # The tests in doubles, on the float32 points: exact, so only the authoring rounds.
+    exact = [Gf.Vec3d(point) for point in every_point]
+    size = [max(abs(point[0]), abs(point[1]), abs(point[2])) for point in every_point]
 
     same_as = list(range(len(every_point)))
 
@@ -412,25 +429,36 @@ def _face_mesh(triangulation, trsf, reversed_face: bool) -> tuple[list, list, li
             node = same_as[node]
         return node
 
+    def has_area(a: int, b: int, c: int) -> bool:
+        ab, ac = exact[b] - exact[a], exact[c] - exact[a]
+        longest = max(ab.GetLength(), ac.GetLength(), (ac - ab).GetLength())
+        return Gf.Cross(ab, ac).GetLength() > _FLAT * max(size[a], size[b], size[c]) * longest
+
+    # A triangle with area has no two corners on one spot (each edge is longer than its
+    # height), so only the flat ones are looked at for corners to close up.
     corners = []
     for i in range(1, triangulation.NbTriangles() + 1):
         tri = triangulation.Triangle(i)
         a, b, c = tri.Value(1) - 1, tri.Value(2) - 1, tri.Value(3) - 1
         if reversed_face:
             b, c = c, b
-        corners.append((a, b, c))
+        area = has_area(a, b, c)
+        corners.append(((a, b, c), area))
+        if area:
+            continue
+        near = _FLAT * max(size[a], size[b], size[c])
         for x, y in ((a, b), (b, c), (a, c)):
-            if every_point[x] == every_point[y]:
+            if (exact[x] - exact[y]).GetLength() <= near:
                 x, y = sorted((kept(x), kept(y)))
                 same_as[y] = x
 
     triangles = []
     written = []
-    for abc in corners:
+    for abc, area in corners:
         a, b, c = (kept(node) for node in abc)
-        if a == b or b == c or a == c:
-            continue
-        if Gf.Cross(every_point[b] - every_point[a], every_point[c] - every_point[a]).GetLength() > 0.0:
+        if (a, b, c) != abc:  # a corner was closed up, here or in a neighbour: test again
+            area = a != b and b != c and a != c and has_area(a, b, c)
+        if area:
             triangles.append((a, b, c))
             written.append(abc)
 
