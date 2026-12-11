@@ -274,6 +274,20 @@ def test_only_the_groups_holding_a_collider_of_the_solve_count_to_the_limit() ->
     assert _swing(stage) > THROUGH
 
 
+def test_a_group_holding_only_colliders_switched_off_takes_no_contact_bit() -> None:
+    """Thirty groups holding a collider each, and a thirty-first whose collider is off: still under the limit."""
+    stage = Usd.Stage.CreateInMemory()
+    for i in range(31):
+        cube = UsdGeom.Cube.Define(stage, f"/root/Base/c{i}")
+        UsdPhysics.CollisionAPI.Apply(cube.GetPrim()).CreateCollisionEnabledAttr(i < 30)
+        # Each filters the next, so no two groups are alike and share a bit.
+        _group(stage, f"/g/G{i}", [str(cube.GetPath())], filtered=[f"/g/G{i + 1}"] if i < 30 else [])
+    UsdPhysics.RigidBodyAPI.Apply(stage.GetPrimAtPath("/root/Base"))
+    flt = rbd._CollisionFilter.read(stage, links=[stage.GetPrimAtPath("/root/Base")])
+    assert all(flt.masks[f"/root/Base/c{i}"] != (1, 1) for i in range(30))
+    assert flt.masks["/root/Base/c30"] == (0, 0)
+
+
 def test_groups_the_table_cant_tell_apart_share_a_contact_bit() -> None:
     """Forty merged groups, each holding a collider of the solve, are one group: one bit, not over the limit."""
     stage = Usd.Stage.CreateInMemory()

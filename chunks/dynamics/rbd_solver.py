@@ -2963,7 +2963,9 @@ class _CollisionFilter:
         flt = cls()
         colliders = [p for link in links for p in Usd.PrimRange(link) if p.HasAPI(UsdPhysics.CollisionAPI)]
         parts = {str(prim.GetPath()): _enabled_parts(prim) for prim in singles}
-        group_of = _group_masks(stage, [str(p.GetPath()) for p in colliders + [p for ps in parts.values() for p in ps]])
+        # Only colliders that collide, so a group holding nothing else takes no contact bit.
+        group_of = _group_masks(stage, [str(p.GetPath()) for p in colliders if _collision_enabled(p)]
+                                + [str(p.GetPath()) for ps in parts.values() for p in ps])
         for prim in colliders:
             mask = (0, 0) if not _collision_enabled(prim) else group_of.get(str(prim.GetPath()))
             if mask is not None:
