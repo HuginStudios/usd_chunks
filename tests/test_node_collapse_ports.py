@@ -645,3 +645,24 @@ def test_wired_hidden_params_in_one_group_do_not_share_a_port(graph) -> None:
     _pump(qapp, 0.3)
     _wire_hidden(qapp, gv, src, chunk, [("tx", "wired")])
     assert abs(y("hidden") - y("wired")) >= nodegraph._PORT_RADIUS * 2, "two wired hidden params must not stack"
+
+
+def test_wiring_a_param_in_a_folded_group_from_elsewhere_gives_it_a_port(graph) -> None:
+    """Regression: a param in a folded group of an open node has a port only while it is wired, and a
+    wire made from a script gave it none, so the wire was not drawn."""
+    qapp, reg, scene, docker = graph
+    src = _mk(reg.get_chunk_module("transform"), scene)
+    chunk = _mk(_nested_group_module(), scene)
+    qapp.processEvents()
+    gv = docker.tab_widget.get_current_graph_view()
+    node = gv.scene()._nodes[get_chunk_prim_path(chunk)]
+    _pump(qapp, 0.3)
+    node_path = str(node.prim.GetPath())
+    assert chunk.get_param("Outer").has_state(ChunkFlags.State.COLLAPSED)
+    assert node.get_port(f"{node_path}.inputs:wired") is None, "unwired in a folded group, it has no port"
+
+    _wire_hidden(qapp, gv, src, chunk, [("tx", "wired")])
+
+    assert node.get_port(f"{node_path}.inputs:wired") is not None, "wired, it has a port on the group's header"
+    pump_until(qapp, lambda: _edge_into(gv, node.get_port(f"{node_path}.inputs:wired")))
+    assert _edge_into(gv, node.get_port(f"{node_path}.inputs:wired"))

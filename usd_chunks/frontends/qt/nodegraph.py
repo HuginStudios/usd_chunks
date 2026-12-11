@@ -1172,8 +1172,8 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
         # The (fed, feeding) param names a collapsed node's ports were placed for, or None
         # when open -- see sync_collapsed_ports.
         self._shown_sides: tuple[set[str], set[str]] | None = None
-        # On an open node, each param hidden on its own and whether it was wired when the
-        # ports were placed -- see sync_hidden_ports.
+        # On an open node, each param with no row showing (hidden on its own, or in a folded
+        # group) and whether it was wired when the ports were placed -- see sync_hidden_ports.
         self._hidden_wired: dict = {}
         # A rebuild came while the body was hidden for far zoom -- see _rebuild_typed_ports.
         self._ports_pending = False
@@ -1385,9 +1385,10 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
     def sync_hidden_ports(self) -> bool:
         """Re-place an open node's param ports when one of its hidden params was wired or cut.
 
-        A param hidden on its own (by a menu, say) has a port only while it is wired. A wire
-        made or cut elsewhere (a script, an expression, an undo) rebuilds nothing here --
-        which gave a new wire no port to be drawn into, and left a cut one's port standing.
+        A param hidden on its own (by a menu, say) or in a folded group has a port only while
+        it is wired. A wire made or cut elsewhere (a script, an expression, an undo) rebuilds
+        nothing here -- which gave a new wire no port to be drawn into, and left a cut one's
+        port standing.
 
         Returns:
             bool: True if the ports were rebuilt (the caller's edge items are now stale)
@@ -1827,7 +1828,9 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
             ptype = _param_port_type(param)
 
             if collapsed_group is not None:
-                if not _param_is_wired(param, connected):
+                # Remembered, as for a hidden param below: see sync_hidden_ports.
+                wired = self._hidden_wired[param] = _param_is_wired(param, connected)
+                if not wired:
                     continue
                 anchor = containers_by_group.get(collapsed_group)
                 if anchor is None:
