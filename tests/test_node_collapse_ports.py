@@ -26,6 +26,7 @@ from usd_chunks.chunk_flags import ChunkFlags
 from usd_chunks.frontends.qt.factory import ChunkWidgetDocker
 from usd_chunks.frontends.qt.widgets import ContainerWidget
 from usd_chunks.frontends.qt import nodegraph
+from usd_chunks.graph import engine as chunk_graph
 
 from chunk_stubs import register_stub_module
 from qt_wait import pump_until
@@ -480,3 +481,69 @@ def test_a_hidden_param_in_an_open_group_has_no_port_unless_wired(graph) -> None
     chunk.get_param("wired").set_state(ChunkFlags.State.HIDDEN)
     _pump(qapp, 0.3)
     assert node.get_port(f"{node_path}.inputs:wired") is not None, "a wired hidden param keeps its port"
+
+
+def _float_ref(node_path: str, attr: str, param=None) -> chunk_graph.PortRef:
+    return chunk_graph.PortRef(
+        node_path, f"{node_path}.{attr}", chunk_graph.PORT_FLOAT, attr.startswith("inputs:"), param=param
+    )
+
+
+def _edge_into(gv, port) -> bool:
+    return any(edge.dst_port is port for edge in gv.scene()._edges)
+
+
+def test_wiring_a_hidden_param_from_elsewhere_gives_it_a_port(graph) -> None:
+    """Regression: a param already hidden when it got wired, by a script or an expression rather than a
+    drag in this view, had no port for the wire to be drawn into, so the wire never showed. Cutting it
+    left the port behind, the stray dot again."""
+    qapp, reg, scene, docker = graph
+    src = _mk(reg.get_chunk_module("transform"), scene)
+    chunk = _mk(_hidden_in_group_module(), scene)
+    qapp.processEvents()
+    gv = docker.tab_widget.get_current_graph_view()
+    node = gv.scene()._nodes[get_chunk_prim_path(chunk)]
+    _pump(qapp, 0.3)
+
+    node_path = str(node.prim.GetPath())
+    src_path = get_chunk_prim_path(src)
+    stage = gv.scene()._stage
+    chunks = {src_path: src, node_path: chunk}
+    hidden_ref = _float_ref(node_path, "inputs:hidden", chunk.get_param("hidden"))
+    assert node.get_port(hidden_ref.attr_path) is None
+    assert chunk_graph.connect(stage, _float_ref(src_path, "outputs:tx"), hidden_ref, chunks) is not None
+
+    pump_until(qapp, lambda: node.get_port(hidden_ref.attr_path) is not None)
+    port = node.get_port(hidden_ref.attr_path)
+    assert port is not None, "a hidden param wired from elsewhere gets its port"
+    pump_until(qapp, lambda: _edge_into(gv, node.get_port(hidden_ref.attr_path)))
+    assert _edge_into(gv, node.get_port(hidden_ref.attr_path)), "the wire is drawn into it"
+
+    prims = {path: n.prim for path, n in gv.scene()._nodes.items()}
+    chunk_graph.disconnect(stage, hidden_ref, prims, chunks, heal=False)
+    pump_until(qapp, lambda: node.get_port(hidden_ref.attr_path) is None)
+    assert node.get_port(hidden_ref.attr_path) is None, "cut, it drops its port again"
+
+
+def test_a_port_rebuild_while_zoomed_out_keeps_the_ports(graph) -> None:
+    """Regression: a port rebuild while far zoom hid the body (a param shown or hidden, a wire made
+    from a script) read a body with no layout and dropped every typed port. Zooming back in did not
+    bring them back."""
+    qapp, reg, scene, docker = graph
+    chunk = _mk(reg.get_chunk_module("transform"), scene)
+    qapp.processEvents()
+    gv = docker.tab_widget.get_current_graph_view()
+    node = gv.scene()._nodes[get_chunk_prim_path(chunk)]
+    _pump(qapp, 0.3)
+    pump_until(qapp, node.is_height_settled)
+    names = sorted(port.attr_path for port in node._typed_ports)
+    assert names, "an open Transform has typed ports"
+
+    node.set_body_visible(False)
+    assert node._lod_simple, "the body must be down for far zoom"
+    node._rebuild_typed_ports()
+    assert sorted(port.attr_path for port in node._typed_ports) == names, "zoomed out, the ports stay"
+
+    node.set_body_visible(True)
+    _pump(qapp, 0.5)
+    assert sorted(port.attr_path for port in node._typed_ports) == names, "zoomed in, the ports are all there"

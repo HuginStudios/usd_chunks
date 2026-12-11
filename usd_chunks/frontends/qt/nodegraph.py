@@ -443,6 +443,17 @@ _param_port_type = chunk_graph.param_port_type
 _param_menu_label = chunk_graph.param_menu_label
 
 
+def _param_is_wired(param, connected: set[str]) -> bool:
+    """Whether a wire touches param, given the names ChunkNodeItem._connected_param_names found.
+
+    A wire into a list row is only its expression, recorded by row ("item[1]") rather than by
+    name -- as chunk_graph.collapsed_ports counts it.
+    """
+    if param.name in connected:
+        return True
+    return chunk_graph.is_list_row(param) and chunk_utils.is_expression_text(param.raw_value)
+
+
 # ---------------------------------------------------------------------------
 # Copy / Cut / Paste / Duplicate clipboard
 #
@@ -1161,6 +1172,11 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
         # The (fed, feeding) param names a collapsed node's ports were placed for, or None
         # when open -- see sync_collapsed_ports.
         self._shown_sides: tuple[set[str], set[str]] | None = None
+        # On an open node, each param hidden on its own and whether it was wired when the
+        # ports were placed -- see sync_hidden_ports.
+        self._hidden_wired: dict = {}
+        # A rebuild came while the body was hidden for far zoom -- see _rebuild_typed_ports.
+        self._ports_pending = False
         # Height settling -- see _note_height_sample and is_height_settled.
         self._last_height_sample = None
         self._drag_active = False
@@ -1366,6 +1382,24 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
         self._rebuild_typed_ports()
         return True
 
+    def sync_hidden_ports(self) -> bool:
+        """Re-place an open node's param ports when one of its hidden params was wired or cut.
+
+        A param hidden on its own (by a menu, say) has a port only while it is wired. A wire
+        made or cut elsewhere (a script, an expression, an undo) rebuilds nothing here --
+        which gave a new wire no port to be drawn into, and left a cut one's port standing.
+
+        Returns:
+            bool: True if the ports were rebuilt (the caller's edge items are now stale)
+        """
+        if not self._hidden_wired or not self.prim.IsValid():
+            return False
+        connected = self._connected_param_names()
+        if all(_param_is_wired(param, connected) == wired for param, wired in self._hidden_wired.items()):
+            return False
+        self._rebuild_typed_ports()
+        return True
+
     def sync_merge_ports(self) -> bool:
         """Re-place a dynamic-exec node's (Merge, Switch, ...) exec input slots when the number
         of connected branches changed.
@@ -1528,6 +1562,15 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
             # C++ QGraphicsProxyWidget already destroyed (e.g. node deleted between
             # scheduling this deferred rebuild and it firing) -- nothing to rebuild.
             return
+        collapsed = self.chunk.has_state(ChunkFlags.State.COLLAPSED)
+        if not collapsed and not self._proxy.isVisible():
+            # An open node's ports are placed off its body's widgets, and a body hidden for
+            # far zoom has no layout to read: placed now, every typed port was dropped, and
+            # nothing put them back on zooming in. Keep the ports it has until the body shows
+            # again (set_body_visible).
+            self._ports_pending = True
+            return
+        self._ports_pending = False
         scene = self.scene()
         for port in self._typed_ports:
             port.setParentItem(None)
@@ -1538,7 +1581,7 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
         # reaches this rebuild, unlike a merge) and rebuilding from the primary alone would
         # drop its other slots' ports on the first body relayout.
         self._ports = [p for p in (*self._exec_in_ports, self._exec_out_port) if p is not None]
-        if self.chunk.has_state(ChunkFlags.State.COLLAPSED):
+        if collapsed:
             # Proxy is hidden -- place ports at header centre using param list alone.
             self._place_param_ports_collapsed()
         else:
@@ -1693,6 +1736,7 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
         # Which ports and "+"s show is the engine's call (chunk_graph.collapsed_ports), so
         # every frontend's collapsed node offers the same; this only places them.
         self._shown_sides = self._connected_param_sides()
+        self._hidden_wired = {}
         shown = chunk_graph.collapsed_ports(self.chunk, *self._shown_sides)
         y = _NODE_HEADER_H // 2
         for param, show_in, show_out in shown.rows:
@@ -1731,6 +1775,7 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
         self._plus_y = None  # open, every param has its own port
         self._plus_in = self._plus_out = False
         self._shown_sides = None
+        self._hidden_wired = {}
         self._full_height = _NODE_HEADER_H + chunk_widget.height() + _NODE_BODY_BOTTOM
         self._height = self._full_height
         self.prepareGeometryChange()
@@ -1782,10 +1827,7 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
             ptype = _param_port_type(param)
 
             if collapsed_group is not None:
-                # A wire into a list row is only its expression, recorded by row ("item[1]")
-                # rather than by name -- as chunk_graph.collapsed_ports counts it.
-                wired_row = chunk_graph.is_list_row(param) and chunk_utils.is_expression_text(param.raw_value)
-                if param.name not in connected and not wired_row:
+                if not _param_is_wired(param, connected):
                     continue
                 anchor = containers_by_group.get(collapsed_group)
                 if anchor is None:
@@ -1817,9 +1859,10 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
                 # ancestor instead, same as the collapsed-group case above but for a
                 # param hidden on its own rather than by its group. Unwired, it gets no port at
                 # all, as in a collapsed group: parked at the group's middle, it was a stray dot
-                # beside whichever row sat there.
-                wired_row = chunk_graph.is_list_row(param) and chunk_utils.is_expression_text(param.raw_value)
-                if param.name not in connected and not wired_row:
+                # beside whichever row sat there. Remembered either way, so a wire made or cut
+                # later re-places the ports (sync_hidden_ports).
+                wired = self._hidden_wired[param] = _param_is_wired(param, connected)
+                if not wired:
                     continue
                 effective: QtWidgets.QWidget | None = None
                 parent = widget.parent()
@@ -2656,6 +2699,9 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
             self._lod_simple = not visible
             if proxy is not None:
                 proxy.setVisible(widget_visible)
+                if widget_visible and self._ports_pending:
+                    # Once the body is laid out again: see _rebuild_typed_ports.
+                    self._kick_port_rebuild()
             for port in self._ports:
                 port.setVisible(visible)
             if self._help_badge is not None:
@@ -3308,8 +3354,10 @@ class ChunkGraphScene(QtWidgets.QGraphicsScene):
         # rebuilding a node's ports destroys the port items any surviving edge would hold.
         for node in self._nodes.values():
             node.sync_merge_ports()
-            # Likewise a collapsed node's ports, which follow which of its params are wired.
+            # Likewise a collapsed node's ports, which follow which of its params are wired,
+            # and an open one's ports for its hidden params.
             node.sync_collapsed_ports()
+            node.sync_hidden_ports()
 
         for node in self._nodes.values():
             # A stage change fired by deleting a chunk lands here before that node's
