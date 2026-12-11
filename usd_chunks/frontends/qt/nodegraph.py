@@ -1856,7 +1856,7 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
                 # position is stale/meaningless rather than just off-screen, and using it
                 # anyway is what put a port floating below the node entirely, disconnected
                 # from anything drawn. Anchor at the nearest visible ContainerWidget
-                # ancestor instead, same as the collapsed-group case above but for a
+                # ancestor's header instead, same as the collapsed-group case above but for a
                 # param hidden on its own rather than by its group. Unwired, it gets no port at
                 # all, as in a collapsed group: parked at the group's middle, it was a stray dot
                 # beside whichever row sat there. Remembered either way, so a wire made or cut
@@ -1864,16 +1864,27 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
                 wired = self._hidden_wired[param] = _param_is_wired(param, connected)
                 if not wired:
                     continue
-                effective: QtWidgets.QWidget | None = None
+                anchor: QtWidgets.QWidget = chunk_widget
                 parent = widget.parent()
                 while parent is not None and parent is not chunk_widget:
                     if isinstance(parent, ContainerWidget) and parent.isVisible():
-                        effective = parent
+                        anchor = parent
                         break
                     parent = parent.parent()
-                if effective is None:
-                    continue
-                local = effective.mapTo(chunk_widget, QtCore.QPoint(0, effective.height() // 2))
+                hdr = getattr(anchor, "minimize_button", None)
+                if anchor is chunk_widget:
+                    # In no group: the top of the body, rather than no port for its wire.
+                    local = QtCore.QPoint(0, 0)
+                elif hdr is not None and hdr.isVisible():
+                    # The group's header has no port of its own to land on.
+                    local = hdr.mapTo(chunk_widget, QtCore.QPoint(0, hdr.height() // 2))
+                else:
+                    local = anchor.mapTo(chunk_widget, QtCore.QPoint(0, anchor.height() // 2))
+                # Staggered, as in a collapsed group: two on one pixel and the top one takes
+                # every click.
+                offset = collapsed_anchor_counts.get(id(anchor), 0)
+                collapsed_anchor_counts[id(anchor)] = offset + 1
+                local += QtCore.QPoint(0, offset * _STEP)
 
             y = _NODE_HEADER_H + local.y()
 

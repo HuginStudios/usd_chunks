@@ -439,7 +439,7 @@ def test_collapsing_a_group_built_after_the_proxy_moves_its_ports(graph) -> None
 
 def _hidden_in_group_module():
     """A chunk whose open Material group shows one param and hides another, as a menu that shows only
-    the boxes its choice reads does."""
+    the boxes its choice reads does. Loose is hidden too, in no group."""
     module = register_stub_module()
 
     def main():
@@ -451,6 +451,9 @@ def _hidden_in_group_module():
         hidden.set_state(ChunkFlags.State.HIDDEN)
         group.add_param(hidden)
         c.add_param(group)
+        loose = chunk_mod.Slider("loose", "Loose", default_value=1.0)
+        loose.set_state(ChunkFlags.State.HIDDEN)
+        c.add_param(loose)
         return c
 
     module.module.main = main
@@ -584,3 +587,61 @@ def test_a_port_rebuild_while_zoomed_out_keeps_the_ports(graph) -> None:
     node.set_body_visible(True)
     _pump(qapp, 0.5)
     assert sorted(port.attr_path for port in node._typed_ports) == names, "zoomed in, the ports are all there"
+
+
+def _wire_hidden(qapp, gv, src, chunk, pairs) -> None:
+    """Wire src's outputs into chunk's hidden params from outside the view, as a script does."""
+    src_path, node_path = get_chunk_prim_path(src), get_chunk_prim_path(chunk)
+    chunks = {src_path: src, node_path: chunk}
+    for out_name, in_name in pairs:
+        dst = _float_ref(node_path, f"inputs:{in_name}", chunk.get_param(in_name))
+        assert chunk_graph.connect(gv.scene()._stage, _float_ref(src_path, f"outputs:{out_name}"), dst, chunks)
+    node = gv.scene()._nodes[node_path]
+    pump_until(qapp, lambda: all(node.get_port(f"{node_path}.inputs:{name}") for _, name in pairs))
+
+
+def test_a_wired_hidden_param_in_no_group_keeps_its_port(graph) -> None:
+    """Regression: a wired param hidden in no group had no group to anchor its port at, so it got no
+    port and its wire vanished. It sits at the top of the body instead."""
+    qapp, reg, scene, docker = graph
+    src = _mk(reg.get_chunk_module("transform"), scene)
+    chunk = _mk(_hidden_in_group_module(), scene)
+    qapp.processEvents()
+    gv = docker.tab_widget.get_current_graph_view()
+    node = gv.scene()._nodes[get_chunk_prim_path(chunk)]
+    _pump(qapp, 0.3)
+    node_path = str(node.prim.GetPath())
+    assert node.get_port(f"{node_path}.inputs:loose") is None, "unwired, it has no port"
+
+    _wire_hidden(qapp, gv, src, chunk, [("tx", "loose")])
+
+    port = node.get_port(f"{node_path}.inputs:loose")
+    assert port is not None, "wired, it has a port for the wire to land on"
+    assert nodegraph._NODE_HEADER_H <= port.pos().y() <= node._height, "inside the body"
+    pump_until(qapp, lambda: _edge_into(gv, node.get_port(f"{node_path}.inputs:loose")))
+    assert _edge_into(gv, node.get_port(f"{node_path}.inputs:loose"))
+
+
+def test_wired_hidden_params_in_one_group_do_not_share_a_port(graph) -> None:
+    """Regression: every wired hidden param in a group had its port at the group's middle, maybe on a
+    shown row's port, and two of them stacked on one pixel, where the top one takes every click. The
+    first sits on the group's header, which has no port of its own; the next ones step down from it."""
+    qapp, reg, scene, docker = graph
+    src = _mk(reg.get_chunk_module("transform"), scene)
+    chunk = _mk(_hidden_in_group_module(), scene)
+    qapp.processEvents()
+    gv = docker.tab_widget.get_current_graph_view()
+    node = gv.scene()._nodes[get_chunk_prim_path(chunk)]
+    _pump(qapp, 0.3)
+    node_path = str(node.prim.GetPath())
+
+    def y(name):
+        return node.get_port(f"{node_path}.inputs:{name}").pos().y()
+
+    _wire_hidden(qapp, gv, src, chunk, [("ty", "hidden")])
+    assert abs(y("hidden") - y("shown")) >= nodegraph._PORT_RADIUS * 2, "not on the shown row's port"
+
+    chunk.get_param("wired").set_state(ChunkFlags.State.HIDDEN)
+    _pump(qapp, 0.3)
+    _wire_hidden(qapp, gv, src, chunk, [("tx", "wired")])
+    assert abs(y("hidden") - y("wired")) >= nodegraph._PORT_RADIUS * 2, "two wired hidden params must not stack"
