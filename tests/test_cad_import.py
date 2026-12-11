@@ -271,7 +271,8 @@ def test_bounds_come_from_the_points_not_a_box_per_part() -> None:
     up where the part reaches 0.71, and Bottom Middle would then sit below the part."""
     proto = ci._Proto(name="tri", points=[Gf.Vec3f(0, 0, 0), Gf.Vec3f(1, 0, 0), Gf.Vec3f(0, 1, 0)],
                       counts=[3], indices=[0, 1, 2], face_colors=[None])
-    turned = Gf.Matrix4d().SetRotate(Gf.Rotation(Gf.Vec3d(0, 0, 1), 45.0)) * Gf.Matrix4d().SetTranslate(Gf.Vec3d(5, 0, 0))
+    turned = (Gf.Matrix4d().SetRotate(Gf.Rotation(Gf.Vec3d(0, 0, 1), 45.0))
+              * Gf.Matrix4d().SetTranslate(Gf.Vec3d(5, 0, 0)))
     bounds = ci._bounds(ci._Scene(protos=[proto], roots=[_placed("a", 0, matrix=turned)]))
 
     half = 0.5 ** 0.5
@@ -281,6 +282,15 @@ def test_bounds_come_from_the_points_not_a_box_per_part() -> None:
     shift = ci._origin_shift(bounds, "Bottom Middle", 1)
     assert shift.ExtractTranslation() == pytest.approx(Gf.Vec3d(-5, 0, 0), abs=1e-6)
     assert ci._origin_shift(bounds, "As In File", 1) is None
+
+
+def test_an_origin_that_is_not_a_menu_item_moves_nothing() -> None:
+    """An @Node.param@ expression hands Origin its text as written, not as the menu item:
+    "as in file" fell through to Centre."""
+    bounds = Gf.Range3d(Gf.Vec3d(1, 1, 1), Gf.Vec3d(3, 3, 3))
+    assert ci._origin_shift(bounds, "as in file", 1) is None
+    assert ci._origin_shift(bounds, "", 1) is None
+    assert ci._origin_shift(bounds, "Centre", 1).ExtractTranslation() == pytest.approx(Gf.Vec3d(-2, -2, -2))
 
 
 # ---------------------------------------------------------------------------

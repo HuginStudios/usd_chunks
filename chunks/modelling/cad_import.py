@@ -1098,9 +1098,10 @@ def _origin_shift(bounds: Gf.Range3d, origin: str, up: int) -> Gf.Matrix4d | Non
 
     Returns:
         The translation to put after every top-level placement, in metres, or None when
-        nothing moves.
+        nothing moves. Nothing moves for a value that is no menu item, too: an @Node.param@
+        expression hands its text over as written, and "as in file" fell through to Centre.
     """
-    if origin == "As In File" or bounds.IsEmpty():
+    if origin not in ("Bottom Middle", "Centre") or bounds.IsEmpty():
         return None
     point = Gf.Vec3d(bounds.GetMidpoint())
     if origin == "Bottom Middle":
