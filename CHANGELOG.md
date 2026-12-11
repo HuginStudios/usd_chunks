@@ -106,6 +106,10 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- RBD Solver: a flat collider (a CAD glass pane, a label, a leaf card, one flat piece of a
+  convex decomposition) no longer stops the solve. MuJoCo refused the whole model ("mesh has
+  coplanar vertices"); such a collider now collides as a slab of the same outline, a hundredth
+  of its size thick. This holds for jointed links, single bodies and instances.
 - Scatter Points places nothing on a surface with no face to place on (a mesh emptied upstream,
   or every face past Max Slope) and says why. Before, it put down the preview grid, or filled
   the emptied mesh's old bounds.
