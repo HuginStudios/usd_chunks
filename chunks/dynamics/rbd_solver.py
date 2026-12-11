@@ -301,13 +301,13 @@ def _geom_bounds(prim: Usd.Prim) -> Gf.Range3d | None:
 
 
 def _collider_triangles(cprim: Usd.Prim, world: bool = True) -> tuple[list, list]:
-    """(verts, tris) for every mesh under *cprim*, in world space."""
+    """(verts, tris) for every mesh under *cprim*, in world space, but those with collision off."""
     xc = UsdGeom.XformCache()
     verts: list = []
     tris: list = []
     for p in Usd.PrimRange(cprim):
         mesh = UsdGeom.Mesh(p)
-        if not mesh:
+        if not mesh or not _collision_enabled(p):
             continue
         pts = mesh.GetPointsAttr().Get()
         if not pts:
@@ -1066,6 +1066,10 @@ def _sim_prims_gen_mj(
     dyn_radius = max(max(f["half_extents"]) for f in frames) + max(collision_margin, 0.0)
     colliders = _read_colliders(collision_prims)
     poses = _collider_poses(colliders, start_frame, frame_count)
+    collision_filter = _CollisionFilter.read(
+        bodies[0]["prim"].GetStage(), singles=[r.prim for r in colliders] + [b["prim"] for b in bodies])
+    owners = {r.path: f"col_{i}" for i, r in enumerate(colliders)}
+    owners.update({str(b["prim"].GetPath()): "dynamic" if i == 0 else f"dynamic_{i}" for i, b in enumerate(bodies)})
     # Everything below is MuJoCo and Gf only -- the collider build included, which on a big
     # Mesh collider is minutes: in a UI it runs on a worker (sim_bake).
     yield sim_bake.WORKER
@@ -1110,6 +1114,7 @@ def _sim_prims_gen_mj(
     for i, (b, f) in enumerate(zip(bodies, frames)):
         _add_dynamic_body(spec, _name("dynamic", i), _name("free_joint", i), _name("hull_dyn", i), b, f,
                           contact_tc, collision_margin, lat, hull_max_verts)
+    collision_filter.apply(spec, owners)
 
     # --- compile ---
     try:
@@ -2774,8 +2779,247 @@ def _collider_shape(prim, to_link):
     return None
 
 
+# --- UsdPhysics collision filtering --------------------------------------------------------
+
+#: Collision groups a model can tell apart: group i takes contact bit i + 1, bit 0 is the
+#: ungrouped colliders', and MuJoCo's masks are 32-bit signed ints.
+_MAX_GROUPS = 30
+
+
+def _collision_enabled(prim: Usd.Prim) -> bool:
+    """False for a collider whose physics:collisionEnabled is authored off."""
+    if not prim.HasAPI(UsdPhysics.CollisionAPI):
+        return True
+    return UsdPhysics.CollisionAPI(prim).GetCollisionEnabledAttr().Get() is not False
+
+
+def _group_masks(stage: Usd.Stage):
+    """A lookup from a collider's path to its (contype, conaffinity) under the stage's collision groups.
+
+    UsdPhysics' own group table resolves filteredGroups, invertFilteredGroups and mergeGroup.
+    Group i's colliders get contact bit i + 1, and an affinity of every group it collides
+    with plus bit 0, which ungrouped colliders keep (MuJoCo's default 1, 1), so they meet
+    every group. A pair touches when one's bit is in the other's affinity: exactly the
+    table's answer. A collider in two groups takes the first.
+
+    Returns:
+        A function of a path giving (contype, conaffinity), or None for an ungrouped collider.
+    """
+    table = UsdPhysics.CollisionGroup.ComputeCollisionGroupTable(stage)
+    groups = list(table.GetGroups())
+    if not groups:
+        return lambda path: None
+    if len(groups) > _MAX_GROUPS:
+        logger.warning("RBD Solver: %d collision groups, more than the %d it can tell apart; groups ignored",
+                       len(groups), _MAX_GROUPS)
+        return lambda path: None
+    affinity = []
+    for a in groups:
+        bits = 1
+        for j, b in enumerate(groups):
+            if table.IsCollisionEnabled(a, b):
+                bits |= 1 << (j + 1)
+        affinity.append(bits)
+    queries = [UsdPhysics.CollisionGroup(stage.GetPrimAtPath(g)).GetCollidersCollectionAPI().ComputeMembershipQuery()
+               for g in groups]
+
+    def lookup(path):
+        p = Sdf.Path(path)
+        for i, query in enumerate(queries):
+            if query.IsPathIncluded(p):
+                return 1 << (i + 1), affinity[i]
+        return None
+
+    return lookup
+
+
+def _owner(path: str, owners: dict) -> str | None:
+    """The MuJoCo body holding *path*: the nearest of it and its ancestors in *owners*."""
+    p = Sdf.Path(path)
+    while not p.isEmpty and p != Sdf.Path.absoluteRootPath:
+        name = owners.get(str(p))
+        if name is not None:
+            return name
+        p = p.GetParentPath()
+    return None
+
+
+class _CollisionFilter:
+    """The contacts UsdPhysics switches off, read from the stage as plain paths and bits.
+
+    Four things in USD do it:
+
+    * ``physics:collisionEnabled = false`` on a collider: it touches nothing, and its mass
+      still counts;
+    * ``physics:collisionEnabled`` on a joint, false unless authored: the joint's two bodies
+      don't touch. MuJoCo already skips a body against its parent, but not a parent welded to
+      the world (a pinned base), nor a joint kept out of the tree. Authored true, the two
+      touch, which MuJoCo's parent filter would stop: they get explicit contact pairs;
+    * ``physics:filteredPairs`` (PhysicsFilteredPairsAPI) on a body or collider: never those;
+    * PhysicsCollisionGroup (filteredGroups, invertFilteredGroups, mergeGroup and its
+      colliders collection).
+
+    Disabled colliders and groups become each geom's contact bits, so they work per collider;
+    pairs become MuJoCo excludes between the bodies holding them, so they work per body.
+    Read on the main thread; plain data, so it applies on a worker.
+    """
+
+    def __init__(self):
+        self.masks = {}         # collider path -> (contype, conaffinity), where not MuJoCo's (1, 1)
+        self.singles = set()    # paths built as one collider for their whole body
+        self.pairs = set()      # (path, path) that never touch
+        self.touching = set()   # (path, path) a joint says do touch
+
+    @classmethod
+    def read(cls, stage: Usd.Stage, links=(), singles=(), joint_root: Usd.Prim | None = None) -> _CollisionFilter:
+        """Read what filters the contacts between these bodies.
+
+        Args:
+            stage: The stage they are on.
+            links: Bodies whose colliders are the prims with CollisionAPI below them.
+            singles: Prims built as one collider each: static colliders, free rigid bodies.
+            joint_root: Where to look for joints, for their physics:collisionEnabled; None for nowhere.
+
+        Returns:
+            The filter.
+        """
+        flt = cls()
+        group_of = _group_masks(stage)
+        colliders = [p for link in links for p in Usd.PrimRange(link) if p.HasAPI(UsdPhysics.CollisionAPI)]
+        for prim in colliders:
+            mask = (0, 0) if not _collision_enabled(prim) else group_of(str(prim.GetPath()))
+            if mask is not None:
+                flt.masks[str(prim.GetPath())] = mask
+        inner = []
+        for prim in singles:
+            path = str(prim.GetPath())
+            flt.singles.add(path)
+            own = [p for p in Usd.PrimRange(prim) if p == prim or p.HasAPI(UsdPhysics.CollisionAPI)]
+            inner += own[1:]
+            if not _collision_enabled(prim):
+                flt.masks[path] = (0, 0)
+                continue
+            mask = next((m for m in (group_of(str(p.GetPath())) for p in own) if m is not None), None)
+            if mask is not None:
+                flt.masks[path] = mask
+        for prim in (*links, *colliders, *singles, *inner):
+            if prim.HasAPI(UsdPhysics.FilteredPairsAPI):
+                for target in UsdPhysics.FilteredPairsAPI(prim).GetFilteredPairsRel().GetTargets():
+                    flt.pairs.add(tuple(sorted((str(prim.GetPath()), str(target)))))
+        for prim in Usd.PrimRange(joint_root) if joint_root else ():
+            if not prim.IsA(UsdPhysics.Joint):
+                continue
+            joint = UsdPhysics.Joint(prim)
+            body0, body1 = joint.GetBody0Rel().GetTargets(), joint.GetBody1Rel().GetTargets()
+            if body0 and body1:
+                pair = tuple(sorted((str(body0[0]), str(body1[0]))))
+                (flt.touching if joint.GetCollisionEnabledAttr().Get() else flt.pairs).add(pair)
+        return flt
+
+    def key(self) -> tuple:
+        """Everything the filter compiles into a model, for a kept model's key."""
+        return tuple(sorted(self.masks.items())), tuple(sorted(self.pairs)), tuple(sorted(self.touching))
+
+    def _body_pairs(self, pairs, owners: dict) -> set:
+        out = set()
+        for a, b in pairs:
+            first, second = _owner(a, owners), _owner(b, owners)
+            if first and second and first != second:
+                out.add(tuple(sorted((first, second))))
+        return out
+
+    def apply(self, spec, owners: dict, sources=()) -> int:
+        """Write the contact bits and excludes into *spec*, its bodies all added, before it compiles.
+
+        Args:
+            spec: The MjSpec.
+            owners: Each USD path a MuJoCo body was built from, to that body's name.
+            sources: (geom, collider path) for the geoms of bodies holding several colliders.
+
+        Returns:
+            How many body pairs it excluded.
+        """
+        for path in self.singles:
+            mask, name = self.masks.get(path), owners.get(path)
+            body = spec.body(name) if mask and name else None
+            for geom in body.geoms if body is not None else ():
+                geom.contype, geom.conaffinity = mask
+        for geom, path in sources:
+            mask = self.masks.get(path)
+            if mask:
+                geom.contype, geom.conaffinity = mask
+        excluded = self._body_pairs(self.pairs, owners)
+        for first, second in sorted(excluded):
+            exclude = spec.add_exclude()
+            exclude.bodyname1 = first
+            exclude.bodyname2 = second
+        return len(excluded)
+
+    def add_touching_pairs(self, spec, model, owners: dict) -> int:
+        """Explicit contact pairs for jointed bodies authored to touch that MuJoCo's parent filter would part.
+
+        Explicit pairs skip every filter, so only geoms whose contact bits meet get one, and
+        none where a filtered pair or a second joint keeps the bodies apart.
+
+        Args:
+            spec: The MjSpec *model* was compiled from, to add the pairs to.
+            model: The compiled model, for its weld bodies.
+            owners: Each USD path a MuJoCo body was built from, to that body's name.
+
+        Returns:
+            How many contact pairs it added; the spec needs compiling again when any.
+        """
+        apart = self._body_pairs(self.pairs, owners)
+        added = 0
+        for first, second in sorted(self._body_pairs(self.touching, owners) - apart):
+            weld = [model.body_weldid[model.body(name).id] for name in (first, second)]
+            up = [model.body_weldid[model.body_parentid[w]] for w in weld]
+            if 0 in weld or weld[0] == weld[1] or (weld[0] != up[1] and weld[1] != up[0]):
+                continue  # welded together, on the world, or not parent and child: nothing to undo
+            for i, geom1 in enumerate(spec.body(first).geoms):
+                for j, geom2 in enumerate(spec.body(second).geoms):
+                    if not (geom1.contype & geom2.conaffinity or geom2.contype & geom1.conaffinity):
+                        continue
+                    geom1.name = geom1.name or f"{first}_geom_{i}"
+                    geom2.name = geom2.name or f"{second}_geom_{j}"
+                    pair = spec.add_pair()
+                    pair.geomname1, pair.geomname2 = geom1.name, geom2.name
+                    mu = max(geom1.friction[0], geom2.friction[0])
+                    pair.condim = 3
+                    pair.friction = [mu, mu, 0.005, 0.0001, 0.0001]
+                    pair.solref = geom1.solref
+                    pair.solimp = geom1.solimp
+                    added += 1
+        return added
+
+
+def _collider_prims(collision_prims) -> list[Usd.Prim]:
+    """The prims of a collision list that may hold _ColliderRead entries."""
+    return [c.prim if isinstance(c, _ColliderRead) else c for c in (collision_prims or ())]
+
+
+def _articulated_filter(roots, collision_prims, extra=None) -> _CollisionFilter:
+    """The collision filter of an articulated solve: its links, its colliders, the free bodies it handles.
+
+    Joints are looked for under the prim holding every link, or above it while that is a
+    link itself (a robot's links nested in its base link, its joints beside them).
+    """
+    ordered = [link for root in roots for link in _iter_links(root)]
+    if not ordered:
+        return _CollisionFilter()
+    stage = ordered[0].prim.GetStage()
+    scope = ordered[0].prim.GetPath()
+    for link in ordered[1:]:
+        scope = scope.GetCommonPrefix(link.prim.GetPath())
+    while scope.GetParentPath() != Sdf.Path.absoluteRootPath and \
+            stage.GetPrimAtPath(scope).HasAPI(UsdPhysics.RigidBodyAPI):
+        scope = scope.GetParentPath()
+    singles = _collider_prims(collision_prims) + [b["prim"] for b, _f in (extra or ())]
+    return _CollisionFilter.read(stage, [link.prim for link in ordered], singles, stage.GetPrimAtPath(scope))
+
+
 def _add_link_geoms(spec, body, link_prim, link_world_inv, friction, contact_tc,
-                    restitution, collision_margin=0.0):
+                    restitution, collision_margin=0.0, sources=None):
     """Attach a link's authored collision prims to its MuJoCo body.
 
     Sim-ready assets ship purpose-built collision proxies under a Collisions scope --
@@ -2818,6 +3062,8 @@ def _add_link_geoms(spec, body, link_prim, link_world_inv, friction, contact_tc,
                 geom.solref = [contact_tc, 1.0 - max(0.0, min(1.0, restitution)) * 0.9]
                 geom.solimp = [0.95, 0.99, 0.001, 0.5, 2]
                 geom.condim = 3
+                if sources is not None:
+                    sources.append((geom, str(prim.GetPath())))
                 count += 1
             continue
 
@@ -2830,6 +3076,8 @@ def _add_link_geoms(spec, body, link_prim, link_world_inv, friction, contact_tc,
         geom.size = [v + collision_margin if v > 0.0 else v for v in size]
         geom.pos = pos
         geom.quat = quat
+        if sources is not None:
+            sources.append((geom, str(prim.GetPath())))
         count += 1
     return count
 
@@ -2889,6 +3137,7 @@ def _sim_articulated_gen_mj(
                    for b in (extra or ())]
     if extra_pairs:
         cache = None  # a kept model has no free bodies in it
+    collision_filter = _articulated_filter(roots, collision_prims, extra_pairs)
     # A live settle keeps the compiled model between cooks (`cache`, a dict the caller
     # holds): rebuilding it -- colliders, hulls, compile -- was most of every move.
     key = entry = None
@@ -2896,7 +3145,7 @@ def _sim_articulated_gen_mj(
         key = _live_model_key(roots, collision_prims, (
             gravity, friction, restitution, mass, substeps, dt, up_idx, solver_iters,
             hfield_res, collider_mode, collider_thickness, floor_drop, free_root,
-            collision_margin))
+            collision_margin, collision_filter.key()))
         entry = cache.get("entry")
         if entry is not None and (key is None or entry["key"] != key):
             entry = None
@@ -2922,7 +3171,7 @@ def _sim_articulated_gen_mj(
             roots, gravity, friction, restitution, mass, substeps, dt, up_idx,
             solver_iters, collision_prims, hfield_res, collider_mode, collider_thickness,
             floor_drop, free_root, collision_margin, collider_spec=collider_spec,
-            extra=extra_pairs,
+            extra=extra_pairs, collision_filter=collision_filter,
         )
         if built is None:
             return None
@@ -3178,6 +3427,7 @@ def build_articulated_spec(
     collision_margin: float = 0.0,
     collider_spec=None,
     extra=None,
+    collision_filter=None,
 ):
     """Compile an articulated asset into a MuJoCo model.
 
@@ -3185,7 +3435,8 @@ def build_articulated_spec(
     without running a bake -- which is what makes the joint frames checkable at all.
 
     *collider_spec* is the colliders already built (_articulated_colliders), so the slow
-    part can run off the main thread; without it they are built here.
+    part can run off the main thread; without it they are built here. *collision_filter* is
+    the UsdPhysics collision filtering (_articulated_filter); without it it is read here.
 
     Returns (model, data, ordered_links), or None if the model would not compile.
     """
@@ -3210,6 +3461,9 @@ def build_articulated_spec(
     spec.option.iterations = solver_iters
     spec.option.integrator = _mj.mjtIntegrator.mjINT_IMPLICITFAST
 
+    if collision_filter is None:
+        collision_filter = _articulated_filter(roots, collision_prims, extra)
+    sources = []
     bodies = {}
     link_world = {}
     ordered = [link for root in roots for link in _iter_links(root)]
@@ -3289,7 +3543,7 @@ def build_articulated_spec(
 
         link_mass = _authored(UsdPhysics.MassAPI(link.prim).GetMassAttr()) if link.prim.HasAPI(UsdPhysics.MassAPI) else None
         n = _add_link_geoms(spec, body, link.prim, world.GetInverse(), friction,
-                            contact_tc, restitution, collision_margin)
+                            contact_tc, restitution, collision_margin, sources)
         if n and link_mass:
             for g in body.geoms:
                 g.mass = float(link_mass) / n
@@ -3312,17 +3566,23 @@ def build_articulated_spec(
         _add_dynamic_body(spec, f"free_body_{i}", f"free_body_{i}_joint", f"free_body_{i}_hull",
                           b, f, contact_tc, collision_margin, lat, 0)
 
+    owners = {str(link.prim.GetPath()): link.name for link in ordered}
+    owners.update({str(p.GetPath()): f"col_{i}" for i, p in enumerate(_collider_prims(collision_prims))})
+    owners.update({str(b["prim"].GetPath()): f"free_body_{i}" for i, (b, _f) in enumerate(extra or ())})
+    collision_filter.apply(spec, owners, sources)
+
     try:
         model = spec.compile()
     except Exception as exc:  # noqa: BLE001 - a compile failure must not take the chunk down
         logger.warning("Articulated scene compile failed: %s", exc)
         return None
+    touching = collision_filter.add_touching_pairs(spec, model, owners)
 
     # Only pairs of the mechanism's own links. The colliders sit in bodies of their own, not
     # the world body, so left unfiltered a link that starts inside one -- an animated collider
     # at its rest pose, a link posed into the table -- lost that contact for the whole solve.
     excluded = _exclude_initial_overlaps(spec, model, only={link.name for link in ordered})
-    if excluded:
+    if excluded or touching:
         try:
             model = spec.compile()
         except Exception as exc:  # noqa: BLE001
@@ -4816,8 +5076,9 @@ def config() -> chunk.DefaultConfig:
         for objects to rest on or in (a heightfield is built for concave shapes like
         bowls). A robot carrying a box can be given a set-down goal (setDown:* on its
         prim: goal point, box, hand, joints, frames, gain): while the box is held, the
-        solver shifts the joints' drive targets so it lands on the goal. Requires the
-        'mujoco' package.
+        solver shifts the joints' drive targets so it lands on the goal. It honours
+        UsdPhysics collision filtering: collisionEnabled on colliders and joints, filtered
+        pairs and collision groups. Requires the 'mujoco' package.
         """
         ),
         # Declared, not just described. Saying it in the description tells a person

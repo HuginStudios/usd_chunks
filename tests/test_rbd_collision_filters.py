@@ -1,0 +1,257 @@
+"""RBD Solver honours UsdPhysics collision filtering.
+
+Four things in USD switch a contact off: physics:collisionEnabled on a collider and on a
+joint, PhysicsFilteredPairsAPI and PhysicsCollisionGroup. MuJoCo already skips a body
+against its parent, but not where the parent is welded to the world, so a door hinged on a
+pinned base swung into the base and stopped; nothing else was read at all.
+
+Most tests drop a door hinged on a base's top edge: it falls over onto the base, or onto a
+lid welded on it, and stops near 70 degrees; where the contact is filtered it swings on
+through. The angle tells which.
+"""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+
+import chunks.dynamics.rbd_solver as rbd
+
+if not rbd._HAS_MUJOCO:
+    pytest.skip("mujoco not installed", allow_module_level=True)
+
+import mujoco  # noqa: E402
+
+STOPPED, THROUGH = 85.0, 100.0   # degrees the door swings: stopped by a contact, or not
+
+
+def _body(stage, path, half, centre, translate=(0.0, 0.0, 0.0), lean=0.0):
+    """A rigid body: an Xform holding one box collider of half-size `half` at `centre`."""
+    xf = UsdGeom.Xform.Define(stage, path)
+    xf.AddTranslateOp().Set(Gf.Vec3d(*translate))
+    if lean:
+        xf.AddRotateYOp().Set(lean)
+    UsdPhysics.RigidBodyAPI.Apply(xf.GetPrim())
+    UsdPhysics.MassAPI.Apply(xf.GetPrim()).CreateMassAttr(1.0)
+    cube = UsdGeom.Cube.Define(stage, path + "/geo")
+    cube.CreateSizeAttr(2.0)
+    cube.AddTranslateOp().Set(Gf.Vec3d(*centre))
+    cube.AddScaleOp().Set(Gf.Vec3f(*half))
+    UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
+    return xf.GetPrim()
+
+
+def _joint(stage, path, schema, parent, child, axis=None):
+    joint = schema.Define(stage, path)
+    if parent is not None:
+        joint.CreateBody0Rel().SetTargets([parent.GetPath()])
+    joint.CreateBody1Rel().SetTargets([child.GetPath()])
+    if axis:
+        joint.CreateAxisAttr(axis)
+    return joint
+
+
+def _hinge_scene(lid=False):
+    """A base pinned to the world and a door on its top edge, leaning 20 degrees, about to fall over onto it.
+
+    With `lid`, a plate welded on the base's top where the door lands: it stops the door a
+    little before the base would.
+    """
+    stage = Usd.Stage.CreateInMemory()
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    UsdGeom.Xform.Define(stage, "/root")
+    base = _body(stage, "/root/Base", (0.2, 0.2, 0.2), (0.0, 0.0, 0.2))
+    door = _body(stage, "/root/Door", (0.01, 0.1, 0.15), (0.0, 0.0, 0.15), translate=(0.0, 0.0, 0.42), lean=20.0)
+    _joint(stage, "/root/Base/pin", UsdPhysics.FixedJoint, None, base)
+    _joint(stage, "/root/Door/hinge", UsdPhysics.RevoluteJoint, base, door, axis="Y")
+    if lid:
+        plate = _body(stage, "/root/Lid", (0.08, 0.1, 0.01), (0.12, 0.0, 0.405))
+        _joint(stage, "/root/Lid/weld", UsdPhysics.FixedJoint, base, plate)
+    return stage
+
+
+def _swing(stage, free_root=False, seconds=1.0):
+    """Build the scene's model as the solver does and step it; the door's widest swing in degrees."""
+    roots = rbd.read_articulations(stage.GetPrimAtPath("/root"))
+    model, data, _ordered = rbd.build_articulated_spec(
+        roots, gravity=-9.81, friction=0.5, restitution=0.0, mass=1.0, substeps=10, dt=1 / 24.0,
+        up_idx=2, solver_iters=30, collision_prims=[], free_root=free_root,
+    )
+    adr = model.jnt_qposadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "Door_joint")]
+    widest = 0.0
+    for _ in range(int(seconds / model.opt.timestep)):
+        mujoco.mj_step(model, data)
+        widest = max(widest, abs(float(data.qpos[adr])))
+    return math.degrees(widest)
+
+
+def _group(stage, path, members, filtered=(), invert=False, merge=""):
+    group = UsdPhysics.CollisionGroup.Define(stage, path)
+    for member in members:
+        group.GetCollidersCollectionAPI().CreateIncludesRel().AddTarget(member)
+    for other in filtered:
+        group.CreateFilteredGroupsRel().AddTarget(other)
+    if invert:
+        group.CreateInvertFilteredGroupsAttr(True)
+    if merge:
+        group.CreateMergeGroupNameAttr(merge)
+    return group
+
+
+# --- joints ------------------------------------------------------------------------------
+
+
+def test_a_jointed_pair_never_touches_even_on_a_pinned_base() -> None:
+    """collisionEnabled is false on a joint unless authored: the door swings through its own base."""
+    assert _swing(_hinge_scene()) > THROUGH
+
+
+def test_a_joint_authored_to_collide_touches_where_mujoco_would_part_them() -> None:
+    """A free base is the door's parent, which MuJoCo filters; collisionEnabled true keeps them touching."""
+    stage = _hinge_scene()
+    UsdPhysics.Joint(stage.GetPrimAtPath("/root/Door/hinge")).CreateCollisionEnabledAttr(True)
+    assert _swing(stage, free_root=True) < STOPPED
+
+
+# --- filtered pairs ----------------------------------------------------------------------
+
+
+def test_a_lid_welded_on_the_base_stops_the_door() -> None:
+    assert _swing(_hinge_scene(lid=True)) < STOPPED
+
+
+def test_filtered_pairs_part_two_bodies() -> None:
+    stage = _hinge_scene(lid=True)
+    UsdPhysics.FilteredPairsAPI.Apply(stage.GetPrimAtPath("/root/Door")).CreateFilteredPairsRel().AddTarget("/root/Lid")
+    assert _swing(stage) > THROUGH
+
+
+def test_a_filtered_pair_named_from_the_other_side_or_by_its_collider_works_too() -> None:
+    stage = _hinge_scene(lid=True)
+    lid_collider = stage.GetPrimAtPath("/root/Lid/geo")
+    UsdPhysics.FilteredPairsAPI.Apply(lid_collider).CreateFilteredPairsRel().AddTarget("/root/Door/geo")
+    assert _swing(stage) > THROUGH
+
+
+# --- a collider switched off -------------------------------------------------------------
+
+
+def test_a_collider_with_collision_off_touches_nothing_and_still_weighs() -> None:
+    stage = _hinge_scene(lid=True)
+    UsdPhysics.CollisionAPI(stage.GetPrimAtPath("/root/Lid/geo")).CreateCollisionEnabledAttr(False)
+    assert _swing(stage) > THROUGH
+
+    roots = rbd.read_articulations(stage.GetPrimAtPath("/root"))
+    model, _data, _ordered = rbd.build_articulated_spec(
+        roots, gravity=-9.81, friction=0.5, restitution=0.0, mass=1.0, substeps=10, dt=1 / 24.0,
+        up_idx=2, solver_iters=30, collision_prims=[], free_root=False,
+    )
+    lid = model.body("Lid").id
+    assert model.body_mass[lid] == pytest.approx(1.0)
+    geoms = [g for g in range(model.ngeom) if model.geom_bodyid[g] == lid]
+    assert geoms and all(model.geom_contype[g] == 0 and model.geom_conaffinity[g] == 0 for g in geoms)
+
+
+# --- collision groups --------------------------------------------------------------------
+
+
+def test_collision_groups_part_the_door_from_the_lid() -> None:
+    stage = _hinge_scene(lid=True)
+    _group(stage, "/groups/doors", ["/root/Door"], filtered=["/groups/lids"])
+    _group(stage, "/groups/lids", ["/root/Lid"])
+    assert _swing(stage) > THROUGH
+
+
+def test_groups_that_dont_filter_each_other_still_touch() -> None:
+    stage = _hinge_scene(lid=True)
+    _group(stage, "/groups/doors", ["/root/Door"])
+    _group(stage, "/groups/lids", ["/root/Lid"])
+    assert _swing(stage) < STOPPED
+
+
+def test_the_contact_bits_agree_with_the_usdphysics_group_table() -> None:
+    """Filtered, inverted and merged groups: every pair of groups meets exactly where UsdPhysics says."""
+    stage = Usd.Stage.CreateInMemory()
+    paths = {name: f"/c/{name}" for name in "abcde"}
+    for path in paths.values():
+        UsdPhysics.CollisionAPI.Apply(UsdGeom.Cube.Define(stage, path).GetPrim())
+    _group(stage, "/g/A", [paths["a"]], filtered=["/g/B"])
+    _group(stage, "/g/B", [paths["b"]], merge="m")
+    _group(stage, "/g/C", [paths["c"]], filtered=["/g/A"], invert=True)
+    _group(stage, "/g/D", [paths["d"]], merge="m")
+    _group(stage, "/g/E", [paths["e"]], filtered=["/g/E"])  # its own members never touch
+
+    lookup = rbd._group_masks(stage)
+    table = UsdPhysics.CollisionGroup.ComputeCollisionGroupTable(stage)
+    group_of = {"a": "/g/A", "b": "/g/B", "c": "/g/C", "d": "/g/D", "e": "/g/E"}
+    for first in "abcde":
+        for second in "abcde":
+            ct1, ca1 = lookup(paths[first])
+            ct2, ca2 = lookup(paths[second])
+            meets = bool(ct1 & ca2 or ct2 & ca1)
+            assert meets == table.IsCollisionEnabled(Sdf.Path(group_of[first]), Sdf.Path(group_of[second])), \
+                (first, second)
+        # A collider in no group keeps MuJoCo's (1, 1) and meets every group.
+        ct, ca = lookup(paths[first])
+        assert ct & 1 or ca & 1
+    assert lookup("/c/ungrouped") is None
+
+
+# --- the rigid path ----------------------------------------------------------------------
+
+
+def _box_mesh(stage, path, centre, size):
+    cx, cy, cz = centre
+    hx, hy, hz = (s * 0.5 for s in size)
+    mesh = UsdGeom.Mesh.Define(stage, path)
+    mesh.GetPointsAttr().Set([
+        (cx - hx, cy - hy, cz - hz), (cx + hx, cy - hy, cz - hz), (cx + hx, cy + hy, cz - hz), (cx - hx, cy + hy, cz - hz),
+        (cx - hx, cy - hy, cz + hz), (cx + hx, cy - hy, cz + hz), (cx + hx, cy + hy, cz + hz), (cx - hx, cy + hy, cz + hz),
+    ])
+    mesh.GetFaceVertexCountsAttr().Set([4] * 6)
+    mesh.GetFaceVertexIndicesAttr().Set([0, 3, 2, 1, 4, 5, 6, 7, 0, 1, 5, 4, 1, 2, 6, 5, 2, 3, 7, 6, 3, 0, 4, 7])
+    return mesh.GetPrim()
+
+
+def _drop_on_table(filter_table=None, frames=30):
+    """A 10 cm box dropped on a slab 0.9 to 1.0 m up; its centre's height at the end.
+
+    The solver adds a catch-all ground at the colliders' lowest point, the slab's underside,
+    so a box that goes through the slab comes to rest on that: 0.95 m against 1.05 on top.
+    """
+    root = Sdf.Layer.CreateAnonymous("root")
+    base = Sdf.Layer.CreateAnonymous("base")
+    root.subLayerPaths = [base.identifier]
+    stage = Usd.Stage.Open(root)
+    UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+    UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+    stage.SetEditTarget(Usd.EditTarget(base))
+    box = _box_mesh(stage, "/box", (0.0, 0.0, 1.3), (0.1, 0.1, 0.1))
+    table = _box_mesh(stage, "/table", (0.0, 0.0, 0.95), (1.0, 1.0, 0.1))
+    if filter_table:
+        filter_table(box, table)
+    bake = Sdf.Layer.CreateAnonymous("bake")
+    root.subLayerPaths.insert(0, bake.identifier)
+    rbd.simulate_mujoco(stage, box, bake, frames, 24.0, -9.81, 1.0, 20, [0, 0, 0], [0, 0, 0], 1, Gf.Matrix4d(1.0),
+                        collision_prims=[table], shape_type="Convex Hull", collider_mode="Box")
+    bounds = UsdGeom.BBoxCache(Usd.TimeCode(frames), [UsdGeom.Tokens.default_]).ComputeWorldBound(box)
+    return bounds.ComputeAlignedRange().GetMidpoint()[2]
+
+
+def test_a_free_body_lands_on_the_table() -> None:
+    assert _drop_on_table() == pytest.approx(1.05, abs=0.02)
+
+
+def test_a_free_body_falls_through_a_table_it_filters() -> None:
+    def pair(box, table):
+        UsdPhysics.FilteredPairsAPI.Apply(box).CreateFilteredPairsRel().AddTarget(table.GetPath())
+    assert _drop_on_table(pair) == pytest.approx(0.95, abs=0.02)
+
+
+def test_a_free_body_falls_through_a_table_with_collision_off() -> None:
+    def off(_box, table):
+        UsdPhysics.CollisionAPI.Apply(table).CreateCollisionEnabledAttr(False)
+    assert _drop_on_table(off) == pytest.approx(0.95, abs=0.02)
