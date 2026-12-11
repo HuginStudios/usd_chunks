@@ -1434,7 +1434,7 @@ def main():
                 "As In File: the CAD file's own origin, which can be far from the part.\n"
                 "Bottom Middle: the middle of its base, along the stage's up axis, as a\n"
                 "SimReady asset has it: it stands on the ground where it is put, and a\n"
-                "simulator gets a body whose parts sit round its origin.\n"
+                "rigid body on the location has its parts round its origin.\n"
                 "Centre: the middle of its bounds.",
             ),
         ]
@@ -1481,8 +1481,9 @@ def config():
 
         Keeps the three things a converter usually drops: the assembly hierarchy (as
         nested Xforms), part instancing (a repeated part is tessellated once into a
-        class prim and referenced), and per-face colour (as GeomSubsets in the
-        materialBind family, ready for a material library to bind against).
+        prim under an invisible Prototypes scope, and each placement references it),
+        and per-face colour (as GeomSubsets in the materialBind family, ready for a
+        material library to bind against).
 
         Points are not welded across B-rep face boundaries, so renderer-computed
         normals smooth within a face and crease between them — curved surfaces stay
