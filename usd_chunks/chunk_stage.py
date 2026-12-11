@@ -3759,7 +3759,7 @@ def implied_sources(prim: Usd.Prim) -> list[str]:
 
     Returns:
         Prim paths of the chunks feeding those Outputs; empty for a chunk with an exec
-        input, a terminal chunk, a chunk composed in by an arc itself, or one with nothing
+        input or a param wire, a terminal chunk, a chunk composed in by an arc itself, or one with nothing
         weaker to follow.
     """
     if not (prim and prim.IsValid()) or exec_input_connections(prim):
@@ -3773,6 +3773,8 @@ def implied_sources(prim: Usd.Prim) -> list[str]:
     arc_outputs = _arc_network_outputs(stage)
     if len(siblings) < 2 and not arc_outputs:
         return []
+    if _connected_source_paths(prim):
+        return []  # param-wired to a chunk, it starts below that chunk, not a department's end
     own = chunk_utils.chunk_pass(prim)
     if own is None:
         return []
@@ -8481,6 +8483,13 @@ def _load_chunks(
                             # No wire in: the layer stack may still say what comes before it.
                             sources = ([str(conn.GetPrimPath()) for conn in exec_conns]
                                        or implied_sources(prim))
+                            # Then the param wires, as reconcile_dag_dependencies has them live
+                            # (_wired_dependencies): a chunk joined to another only by a param
+                            # wire is below it as surely as by an exec wire. Without them it was
+                            # below it live and beside it once reopened -- blind to what it
+                            # wrote, and blocked for reading it.
+                            params = sorted(_connected_source_paths(prim) - set(sources))
+                            sources += params
                             if not sources:
                                 continue
                             existing_deps = {id(d) for _, d in chunk.get_dependencies()}
@@ -8494,6 +8503,9 @@ def _load_chunks(
                                 # Or a chunk already in the scene: an undo brings back a
                                 # deleted chunk whose source never went away.
                                 dep = chunk_by_path.get(source) or next(iter(_chunks_at([source])), None)
+                                # A loop of param wires settles and warns (_would_cycle), as live.
+                                if dep is not None and source in params and _would_cycle(chunk, dep):
+                                    continue
                                 if dep is not None and id(dep) not in existing_deps:
                                     chunk.add_dependency(dep)
                                     # Only an upstream loaded here cooks it by cascade; one

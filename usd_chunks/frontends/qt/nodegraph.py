@@ -3636,6 +3636,29 @@ class ChunkGraphScene(QtWidgets.QGraphicsScene):
                 nx, ny, nw, nh = note.rect()
                 backdrops.set_rect(note.prim, (nx + x - old_x, ny + y - old_y, nw, nh))
 
+    def split_long_chains(self, seed_paths: list[str] | None, nest=None) -> set[str]:
+        """Rewire the long exec chains a layout would reach as short branches into a Merge
+        (chunk_graph.split_long_chains). The scene cooks the same.
+
+        Returns:
+            Prim paths of every chunk whose wiring changed; the caller redraws and recooks.
+        """
+        scene = _chunk.get_scene()
+        if not self._nodes or self._stage is None or scene is None:
+            return set()
+        prims = {path: node.prim for path, node in self._nodes.items() if node.prim.IsValid()}
+        chunks = {path: node.chunk for path, node in self._nodes.items()}
+        holder: dict[str, str | None] = {}
+        if any(not b.is_note for b in self._backdrops.values()):
+            for path, node in self._nodes.items():
+                header = self._node_header_rect(node)
+                holder[path] = self._smallest_backdrop_holding(
+                    lambda o, h=header: backdrops.node_inside(o.rect(), h))
+        return chunk_graph.split_long_chains(
+            self._stage, scene, prims, chunks, seeds=seed_paths,
+            is_locked=lambda path: self._nodes[path]._locked,
+            group_of=holder.get, nest=nest)
+
     def _smallest_backdrop_holding(self, test) -> str | None:
         """The prim path of the smallest backdrop for which test(item) is true, or None."""
         holding = [b for b in self._backdrops.values() if not b.is_note and b.prim.IsValid() and test(b)]
@@ -7234,15 +7257,53 @@ class ChunkGraphView(QtWidgets.QGraphicsView):
         if picked:
             # Only backdrops lay out; a note or a locked backdrop has nothing to lay out.
             # Either way the selection is not nodes, so the whole graph is left alone.
-            for item in picked:
-                if not item.is_note:
+            boxes = [item for item in picked if not item.is_note and not item.locked]
+            for item in boxes:
+                self._collapse_for_layout(graph_scene, graph_scene.nodes_in_backdrop(item))
+
+            def lay_out_boxes() -> None:
+                for item in boxes:
                     graph_scene.layout_in_backdrop(item)
+
+            QtCore.QTimer.singleShot(0, self, lay_out_boxes)
             return
         selected_paths = [
             path for path, node in graph_scene._nodes.items()
             if node.chunk.has_state(ChunkFlags.State.SELECTED)
         ]
-        graph_scene.layout_nodes(selected_paths or None)
+        # Collapsed, every node is its header: the layout packs the network, not its params.
+        prims = {path: node.prim for path, node in graph_scene._nodes.items() if node.prim.IsValid()}
+        self._collapse_for_layout(graph_scene, [graph_scene._nodes[p] for p in
+                                                chunk_graph.layout_reach(prims, selected_paths or None)])
+        # Long chains become short branches into a Merge first; the scene cooks the same.
+        touched = graph_scene.split_long_chains(selected_paths or None,
+                                                self._nest_target(self._graph_context()))
+        if touched:
+            graph_scene._build_edges()
+            scene = _chunk.get_scene()
+            changed = {c for c in scene.get_chunks() if chunk_stage.get_chunk_prim_path(c) in touched} if scene else set()
+            self._recook_active_view(changed or None)
+
+        def lay_out() -> None:
+            # Once the nodes have their collapsed size, and a new Merge has a node: it has
+            # none until the rebuild its create queued has run.
+            if getattr(graph_scene, "_rebuild_pending", False):
+                graph_scene._do_rebuild()
+            seeds = [p for p in selected_paths if p in graph_scene._nodes]
+            graph_scene.layout_nodes(seeds or None)
+
+        QtCore.QTimer.singleShot(0, self, lay_out)
+
+    @staticmethod
+    def _collapse_for_layout(graph_scene: ChunkGraphScene, nodes) -> None:
+        """Collapse the nodes a layout is about to place, as C does: not a chunkgroup or a
+        view (see _collapse_selected_or_all), and not a locked node, which stays as its file
+        has it."""
+        for node in nodes:
+            if (node._is_chunkgroup or node._locked or chunk_stage.is_view_chunk(node.chunk)
+                    or node.chunk.has_state(ChunkFlags.State.COLLAPSED)):
+                continue
+            node.chunk.set_state(ChunkFlags.State.COLLAPSED)
 
     # ------------------------------------------------------------------
     # Backdrops and sticky notes

@@ -102,7 +102,7 @@ can't blank the graph by accident.
 | `Ctrl+F` | Find a node by name or chunk type (untick Name or Type to search only the other). `Enter` frames the best match; `Ctrl+Enter` frames the next one each press. |
 | `1` | Cook to the Output. |
 | `2` / `3` | Switch to that view, if it exists. |
-| `L` | Auto-layout the selection, or the whole graph if nothing is selected. With a backdrop selected, only the nodes inside it. |
+| `L` | Auto-layout the selection, or the whole graph if nothing is selected. With a backdrop selected, only the nodes inside it. It collapses the nodes first, and splits a long chain into short branches joined by a Merge (see [Auto-layout](#auto-layout)). |
 | `B` | Put a backdrop around the selection (or at the cursor, if nothing is selected). |
 | `N` | Add a sticky note at the cursor. |
 | `C` | Collapse the selection, or the whole graph if nothing is selected. |
@@ -116,6 +116,46 @@ can't blank the graph by accident.
 
 Some keys do one thing on their own and another with `Ctrl` (`D`/`Ctrl+D`, `C`/`Ctrl+C`).
 The plain key is the graph action, and the `Ctrl` version is the usual clipboard action.
+
+## Auto-layout
+
+`L` lays the graph out left to right: every wire runs forward, a chain is one straight row,
+and the branches into a Merge stack top to bottom in the order of its slots.
+
+It collapses every node it lays out first, as `C` does, so each is only its header and the
+network packs tightly. ChunkGroups, views and locked nodes stay as they are. Double-click a
+header, or press `C`, to open a node again.
+
+Before it lays out, `L` shortens long chains. Chunks that don't build on each other move
+onto branches of their own, joined by a Merge where the chain ended. A chunk stays on the
+branch of the chunks it reads from, so a Transform stays behind the Mesh it moves. A
+chunk that builds on an earlier branch, and on nothing after it, moves up into that branch:
+a Set Display Color on the box joins the box's branch even if a sphere was made in
+between. It doesn't move if a chunk it would pass reads what it writes.
+
+Param wires make it shorter still. When chunks in a chain pass the same value along, each
+reading it from the chunk before it (a Transform's Prim Path wired to the Mesh's, a Set
+Display Color's wired to the Transform's), `L` wires each of them to where the value comes
+from, the Mesh. Each such chunk then starts its own branch from that chunk, so the Mesh
+fans out to the Transform and the Set Display Color side by side instead of leading a chain
+of them. A param that does more than pass a value on (`@Box.prim_path@/lid`) keeps its wire.
+
+Each of them keeps an exec wire, from the chunk its params read. A chunk left with param
+wires and no exec wire gets one back the same way when you press `L`.
+
+The scene cooks the same as before. A Merge reads like a chain: its top branch cooks
+first, each branch below sees the ones above it, and the bottom branch wins. So branches
+that keep the chain's order give the same result. If the chain fed one slot of a Merge,
+its branches take that slot's place instead of adding a second Merge.
+
+Which chunks build on which comes from their last cook. A chunk that hasn't cooked, is
+disabled, reads the whole stage or writes into a file layer stays where it is, and no
+chunk moves past it. Merges, Switches, Dots, views, Outputs, ChunkGroups, Edit Targets
+and locked nodes are never rewired, and a chain is not split across backdrops. A chain
+shorter than three chunks, or one whose branches would not be shorter, is left alone.
+Pressing `L` again changes nothing more.
+
+The rewired chunks cook again once, as after any rewire.
 
 ## Backdrops and sticky notes
 

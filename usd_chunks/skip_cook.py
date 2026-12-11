@@ -1671,8 +1671,7 @@ def run(chunk, main: Usd.Stage, layer: Sdf.Layer, execute, layer_of: Callable | 
                 first = False
                 inputs = input_paths(chunk)
                 if hidden and (read := read_hidden(watches[0], inputs, hidden)):
-                    below = _related(chunk)[1]
-                    unwired = [c for c in read if id(c) not in below]
+                    unwired = _missing_wires(chunk, read, place)
             elif first and watches:
                 first = False
                 inputs = input_paths(chunk)
@@ -1689,8 +1688,7 @@ def run(chunk, main: Usd.Stage, layer: Sdf.Layer, execute, layer_of: Callable | 
         if hidden and watches and (read := read_hidden(watches[0], inputs, hidden)):
             # Reading what a chunk below edits is how networks are built (a Mesh and the
             # Transform after it); reading another branch is a missing wire.
-            below = _related(chunk)[1]
-            unwired = [c for c in read if id(c) not in below]
+            unwired = _missing_wires(chunk, read, place)
         looked_up = watches[0].outside if watches else set()
         # Written outside the mask -- raised, or caught by a module that handles its own
         # errors. Run again where it can see what it wrote.
@@ -1744,6 +1742,20 @@ def run(chunk, main: Usd.Stage, layer: Sdf.Layer, execute, layer_of: Callable | 
         raise CookBlocked(_blocked_message(chunk, made))
     if unwired:
         _warn_unwired(chunk, unwired)
+
+
+def _missing_wires(chunk, read: list, place: Callable | None) -> list:
+    """The chunks of read a cook of chunk would only see with a wire it does not have.
+
+    Not the chunks below it: reading what a chunk below edits is how networks are built (a
+    Mesh and the Transform after it). Nor a branch after its own in a Merge it feeds: a
+    Merge reads like a chain (hidden_layers), so that branch is below it the same way.
+    """
+    below = _related(chunk)[1]
+    beside = _beside(chunk) if place is not None else set()
+    mine = place(chunk) if beside else 0
+    return [c for c in read
+            if id(c) not in below and not (id(c) in beside and place(c) > mine)]
 
 
 def _warn_unwired(chunk, siblings: list) -> None:
