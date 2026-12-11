@@ -293,6 +293,18 @@ def test_an_origin_that_is_not_a_menu_item_moves_nothing() -> None:
     assert ci._origin_shift(bounds, "Centre", 1).ExtractTranslation() == pytest.approx(Gf.Vec3d(-2, -2, -2))
 
 
+def test_a_point_that_is_not_a_number_is_left_out_of_the_bounds() -> None:
+    """One NaN point made the bounds NaN, and Origin then moved nothing, without a word."""
+    nan = float("nan")
+    proto = ci._Proto(name="tri", points=[Gf.Vec3f(0, 0, 0), Gf.Vec3f(1, 2, 3), Gf.Vec3f(nan, 0, 0)],
+                      counts=[3], indices=[0, 1, 2], face_colors=[None])
+    scene = ci._Scene(protos=[proto], roots=[_placed("a", 0), _placed("b", 0)])
+    bounds = ci._bounds(scene)
+    assert bounds.GetMin() == pytest.approx(Gf.Vec3d(0, 0, 0))
+    assert bounds.GetMax() == pytest.approx(Gf.Vec3d(1, 2, 3))
+    assert scene.non_finite == 2, "one bad point, placed twice"
+
+
 # ---------------------------------------------------------------------------
 # reading -- needs the OCCT wheel
 # ---------------------------------------------------------------------------
@@ -673,3 +685,19 @@ def test_origin_without_numpy_says_so(step_file, monkeypatch) -> None:
         monkeypatch.setattr(cad.get_chunk_module().module, "np", None)
         cad.get_param("origin").value = "Bottom Middle"
         assert "numpy is not installed" in cad.get_param("readout").value
+
+
+@needs_ocp
+def test_the_readout_counts_points_left_out_of_origin(step_file, monkeypatch) -> None:
+    nan = float("nan")
+    proto = ci._Proto(name="tri", points=[Gf.Vec3f(0, 0, 0), Gf.Vec3f(1, 2, 3), Gf.Vec3f(nan, 0, 0)],
+                      counts=[3], indices=[0, 1, 2], face_colors=[None])
+    with Scene.new() as scene:
+        cad = scene.create.cad_import(primpath_location="/W", origin="Centre")
+        monkeypatch.setattr(cad.get_chunk_module().module, "_extract",
+                            lambda *_: ci._Scene(protos=[proto], roots=[_placed("a", 0)]))
+        cad.get_param("file_path").value = step_file
+        scene.set_output(cad)
+        assert "Origin left out 1 NaN/inf point" in cad.get_param("readout").value
+        cad.get_param("origin").value = "As In File"
+        assert "NaN" not in cad.get_param("readout").value, "only when Origin moves the parts"

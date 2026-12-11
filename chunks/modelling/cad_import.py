@@ -222,6 +222,8 @@ class _Scene:
     skipped: str = ""
     #: Every placed point's bounds, in metres: see `_bounds`. Worked out once, when needed.
     bounds: Gf.Range3d | None = None
+    #: Placed points left out of `bounds` for being NaN or infinite -- shown in the readout.
+    non_finite: int = 0
 
 
 @dataclass
@@ -1076,6 +1078,7 @@ def _bounds(scene: _Scene) -> Gf.Range3d:
     for leaf in flat:
         placements.setdefault(leaf.proto, []).append(leaf.matrix)
     lowest, highest = np.full(3, np.inf), np.full(3, -np.inf)
+    scene.non_finite = 0
     for index, matrices in placements.items():
         proto = scene.protos[index]
         points = np.asarray(Vt.Vec3fArray(proto.points + proto.curve_points), dtype=np.float64).reshape(-1, 3)
@@ -1084,8 +1087,14 @@ def _bounds(scene: _Scene) -> Gf.Range3d:
         for matrix in matrices:
             matrix = np.asarray(matrix)
             placed = points @ matrix[:3, :3] + matrix[3, :3]
-            lowest = np.minimum(lowest, placed.min(axis=0))
-            highest = np.maximum(highest, placed.max(axis=0))
+            # One NaN point would make the bounds NaN, and Origin then move nothing.
+            finite = np.isfinite(placed).all(axis=1)
+            if not finite.all():
+                scene.non_finite += int(len(finite) - finite.sum())
+                placed = placed[finite]
+            if len(placed):
+                lowest = np.minimum(lowest, placed.min(axis=0))
+                highest = np.maximum(highest, placed.max(axis=0))
     scene.bounds = Gf.Range3d(Gf.Vec3d(*lowest), Gf.Vec3d(*highest)) if np.all(np.isfinite(lowest)) else Gf.Range3d()
     return scene.bounds
 
@@ -1284,6 +1293,8 @@ def execute(node):
     extra = f" · {curves:,} curves" if curves else ""
     if scene.skipped:
         extra += f" · skipped {scene.skipped}"
+    if moves and scene.non_finite:
+        extra += f" · Origin left out {scene.non_finite:,} NaN/inf point{'s' if scene.non_finite != 1 else ''}"
     _report(
         node,
         f"{counters['parts']:,} parts · {len(scene.protos):,} distinct · {triangles:,} tris{shared}{extra}",
