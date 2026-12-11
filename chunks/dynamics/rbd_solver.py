@@ -3768,7 +3768,11 @@ def _live_model_key(roots, collision_prims, settings) -> tuple | None:
                 tuple(_material_friction(p) for p in Usd.PrimRange(link.prim)
                       if p.HasAPI(UsdPhysics.CollisionAPI)),
             ))
-    colliders = tuple((str(p.GetPath()), _bounds_key(p), _material_friction(p)) for p in (collision_prims or ()))
+    # And each collider's parts switched on or off: one off is left out of the build, and a
+    # mesh under a collider changes nothing else here when it is.
+    colliders = tuple((str(p.GetPath()), _bounds_key(p), _material_friction(p),
+                       tuple(_collision_enabled(q) for q in Usd.PrimRange(p) if q.HasAPI(UsdPhysics.CollisionAPI)))
+                      for p in (collision_prims or ()))
     return tuple(links), tuple(bases), colliders, tuple(settings)
 
 

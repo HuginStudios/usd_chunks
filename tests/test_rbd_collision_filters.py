@@ -418,6 +418,22 @@ def test_a_filtered_pair_naming_the_only_collider_under_a_prim_parts_the_whole_p
     assert _drop_on_table(pair, build=build) == pytest.approx(0.95, abs=0.02)
 
 
+def test_a_kept_live_model_is_built_again_when_a_collider_mesh_is_switched_off() -> None:
+    """A live settle keeps its model while the key holds: switching one mesh of a collider off changes the key."""
+    stage, _root = _layered_stage()
+    UsdGeom.Xform.Define(stage, "/table")
+    for name, x in (("left", -1.0), ("right", 1.0)):
+        UsdPhysics.CollisionAPI.Apply(_box_mesh(stage, f"/table/{name}", (x, 0.0, 0.95), (1.0, 1.0, 0.1)))
+    roots = rbd.read_articulations(_hinge_scene().GetPrimAtPath("/root"))
+    table = [stage.GetPrimAtPath("/table")]
+
+    def key():
+        return rbd._live_model_key(roots, table, (rbd._articulated_filter(roots, table).key(),))
+    before = key()
+    UsdPhysics.CollisionAPI(stage.GetPrimAtPath("/table/left")).CreateCollisionEnabledAttr(False)
+    assert key() != before
+
+
 def test_an_instancer_falls_through_a_table_with_collision_off() -> None:
     """The instancer path builds the colliders the same way: the slab is not built as a box of its bounds."""
     stage, root = _layered_stage()
