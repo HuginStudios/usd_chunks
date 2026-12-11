@@ -381,6 +381,43 @@ def test_a_mesh_with_collision_off_is_left_out_of_the_body_hull() -> None:
     assert _drop_on_table(build=build) == pytest.approx(1.0, abs=0.02)
 
 
+def _room(stage):
+    """One collider, /env, holding a table, a floor under it and a lamp off to the side; the box over the table."""
+    UsdGeom.Xform.Define(stage, "/env")
+    for name, centre, size in (("table", (0.0, 0.0, 0.95), (1.0, 1.0, 0.1)),
+                               ("floor", (0.0, 0.0, -0.05), (4.0, 4.0, 0.1)),
+                               ("lamp", (1.5, 1.5, 0.5), (0.1, 0.1, 1.0))):
+        UsdPhysics.CollisionAPI.Apply(_box_mesh(stage, f"/env/{name}", centre, size))
+    return _box_mesh(stage, "/box", (0.0, 0.0, 1.3), (0.1, 0.1, 0.1)), stage.GetPrimAtPath("/env")
+
+
+def test_a_filtered_pair_naming_one_collider_of_several_parts_the_body_from_none() -> None:
+    """MuJoCo parts whole bodies, and /env is one: the pair is left out, not widened to the table and floor."""
+    def lamp(box, _env):
+        UsdPhysics.FilteredPairsAPI.Apply(box).CreateFilteredPairsRel().AddTarget("/env/lamp")
+    assert _drop_on_table(lamp, build=_room) == pytest.approx(1.05, abs=0.02)
+
+
+def test_a_collision_group_holding_one_collider_of_several_is_not_widened_to_all() -> None:
+    def groups(box, _env):
+        stage = box.GetStage()
+        _group(stage, "/groups/boxes", ["/box"], filtered=["/groups/lamps"])
+        _group(stage, "/groups/lamps", ["/env/lamp"])
+    assert _drop_on_table(groups, build=_room) == pytest.approx(1.05, abs=0.02)
+
+
+def test_a_filtered_pair_naming_the_only_collider_under_a_prim_parts_the_whole_prim() -> None:
+    """/table holds one collider, /table/geo: naming it names all of /table."""
+    def build(stage):
+        UsdGeom.Xform.Define(stage, "/table")
+        UsdPhysics.CollisionAPI.Apply(_box_mesh(stage, "/table/geo", (0.0, 0.0, 0.95), (1.0, 1.0, 0.1)))
+        return _box_mesh(stage, "/box", (0.0, 0.0, 1.3), (0.1, 0.1, 0.1)), stage.GetPrimAtPath("/table")
+
+    def pair(box, _table):
+        UsdPhysics.FilteredPairsAPI.Apply(box).CreateFilteredPairsRel().AddTarget("/table/geo")
+    assert _drop_on_table(pair, build=build) == pytest.approx(0.95, abs=0.02)
+
+
 def test_an_instancer_falls_through_a_table_with_collision_off() -> None:
     """The instancer path builds the colliders the same way: the slab is not built as a box of its bounds."""
     stage, root = _layered_stage()

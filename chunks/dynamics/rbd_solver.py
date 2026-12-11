@@ -2890,6 +2890,33 @@ def _owner(path: str, owners: dict) -> str | None:
     return None
 
 
+def _whole(path: str, parts: dict) -> str | None:
+    """What a filtered pair's end names: itself, or the collision prim all of whose colliders it holds.
+
+    A collision prim of the solve is one MuJoCo body however many colliders it holds, and an
+    exclude parts whole bodies. A path naming some of them only is None, with a warning: the
+    pair would have parted the body from all of them.
+
+    Args:
+        path: A filtered pair's end.
+        parts: Each collision prim's path to its colliders that collide (_enabled_parts).
+    """
+    if path in parts:
+        return path
+    p = Sdf.Path(path)
+    up = p.GetParentPath()
+    while not up.isEmpty and up != Sdf.Path.absoluteRootPath:
+        inside = parts.get(str(up))
+        if inside is not None:
+            if all(q.GetPath().HasPrefix(p) for q in inside):
+                return str(up)
+            logger.warning("RBD Solver: a filtered pair names %s, one of several colliders in %s, which is built as "
+                           "one collider: the pair is ignored", path, up)
+            return None
+        up = up.GetParentPath()
+    return path
+
+
 class _CollisionFilter:
     """The contacts UsdPhysics switches off, read from the stage as plain paths and bits.
 
@@ -2908,7 +2935,9 @@ class _CollisionFilter:
       colliders collection).
 
     Disabled colliders and groups become each geom's contact bits, so they work per collider;
-    pairs become MuJoCo excludes between the bodies holding them, so they work per body.
+    pairs become MuJoCo excludes between the bodies holding them, so they work per body. A
+    collision prim of the solve is one body: a pair or groups naming some of its colliders
+    only are ignored, with a warning, rather than widened to all of them.
     Read on the main thread; plain data, so it applies on a worker.
     """
 
@@ -2933,28 +2962,32 @@ class _CollisionFilter:
         """
         flt = cls()
         colliders = [p for link in links for p in Usd.PrimRange(link) if p.HasAPI(UsdPhysics.CollisionAPI)]
-        owns = [[p for p in Usd.PrimRange(prim) if p == prim or p.HasAPI(UsdPhysics.CollisionAPI)]
-                for prim in singles]
-        group_of = _group_masks(stage, [str(p.GetPath()) for p in colliders + [p for own in owns for p in own]])
+        parts = {str(prim.GetPath()): _enabled_parts(prim) for prim in singles}
+        group_of = _group_masks(stage, [str(p.GetPath()) for p in colliders + [p for ps in parts.values() for p in ps]])
         for prim in colliders:
             mask = (0, 0) if not _collision_enabled(prim) else group_of.get(str(prim.GetPath()))
             if mask is not None:
                 flt.masks[str(prim.GetPath())] = mask
         inner = []
-        for prim, own in zip(singles, owns):
+        for prim in singles:
             path = str(prim.GetPath())
             flt.singles.add(path)
-            inner += own[1:]
-            if not _enabled_parts(prim):
+            inner += [p for p in Usd.PrimRange(prim) if p != prim and p.HasAPI(UsdPhysics.CollisionAPI)]
+            masks = {group_of.get(str(p.GetPath())) for p in parts[path]}
+            if not parts[path]:
                 flt.masks[path] = (0, 0)  # its collision off, or that of every collider in it
-                continue
-            mask = next((m for m in (group_of.get(str(p.GetPath())) for p in own) if m is not None), None)
-            if mask is not None:
-                flt.masks[path] = mask
+            elif len(masks) > 1:
+                # One MuJoCo body, it takes one set of contact bits: any one group's widens it to all.
+                logger.warning("RBD Solver: the colliders in %s are in different collision groups, and it is built "
+                               "as one collider: its groups are ignored", path)
+            elif None not in masks:
+                flt.masks[path] = masks.pop()
         for prim in (*links, *colliders, *singles, *inner):
             if prim.HasAPI(UsdPhysics.FilteredPairsAPI):
                 for target in UsdPhysics.FilteredPairsAPI(prim).GetFilteredPairsRel().GetTargets():
-                    flt.pairs.add(tuple(sorted((str(prim.GetPath()), str(target)))))
+                    pair = [_whole(str(prim.GetPath()), parts), _whole(str(target), parts)]
+                    if None not in pair:
+                        flt.pairs.add(tuple(sorted(pair)))
         bodies = {str(link.GetPath()): True for link in links}
         for prim in joints:
             if not prim.IsA(UsdPhysics.Joint):
