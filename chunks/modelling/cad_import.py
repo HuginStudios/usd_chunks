@@ -425,9 +425,12 @@ def _face_mesh(triangulation, trsf, reversed_face: bool) -> tuple[list, list, li
     same_as = list(range(len(every_point)))
 
     def kept(node: int) -> int:
-        while same_as[node] != node:
-            node = same_as[node]
-        return node
+        root = node
+        while same_as[root] != root:
+            root = same_as[root]
+        while same_as[node] != root:  # point the whole chain at the root, for the next call
+            same_as[node], node = root, same_as[node]
+        return root
 
     def has_area(a: int, b: int, c: int) -> bool:
         ab, ac = exact[b] - exact[a], exact[c] - exact[a]
