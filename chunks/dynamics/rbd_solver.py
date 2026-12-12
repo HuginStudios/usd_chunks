@@ -3520,6 +3520,34 @@ def _exclude_initial_overlaps(spec, model, only=None) -> int:
     return len(pairs)
 
 
+def _sim_worlds(roots, results):
+    """{link prim path: its simulated world matrix per frame}, for every link with results."""
+    return {link.prim.GetPath(): results[link.name]
+            for root in roots for link in _iter_links(root) if results.get(link.name)}
+
+
+def _parent_world(prim, sim_worlds, xform_cache, i):
+    """The world matrix of `prim`'s parent on result frame `i`.
+
+    A link nested under another simulated link (a door under the oven body it hinges on)
+    moves with it: its parent's world on frame i is the parent's place relative to that
+    ancestor link, carried along by the ancestor's simulated world on frame i. Reading the
+    parent's world at default time instead leaves the ancestor where it started, so the
+    nested link's local op carries the ancestor's motion and USD applies it a second time.
+    """
+    parent = prim.GetParent()
+    if not parent or not parent.IsValid() or parent.GetPath() == Sdf.Path("/"):
+        return Gf.Matrix4d(1.0)
+    parent_world = xform_cache.GetLocalToWorldTransform(parent)
+    ancestor = parent
+    while ancestor and ancestor.GetPath() != Sdf.Path("/"):
+        if ancestor.GetPath() in sim_worlds:
+            in_ancestor = parent_world * xform_cache.GetLocalToWorldTransform(ancestor).GetInverse()
+            return in_ancestor * sim_worlds[ancestor.GetPath()][i]
+        ancestor = ancestor.GetParent()
+    return parent_world
+
+
 def _write_articulated_results(stage, roots, layer, results, start_frame,
                                settle_only=False, node=None):
     """Author each link's simulated transform back onto its own prim.
@@ -3553,6 +3581,7 @@ def _write_articulated_results(stage, roots, layer, results, start_frame,
 
     op_name = chunk_utils.xform_op_name(node) if node is not None else "xformOp:transform"
     xform_cache = UsdGeom.XformCache(Usd.TimeCode.Default())
+    sim_worlds = _sim_worlds(roots, results)
     written = 0
 
     if settle_only:
@@ -3565,11 +3594,9 @@ def _write_articulated_results(stage, roots, layer, results, start_frame,
             if not mats:
                 continue
             prim = link.prim
-
-            parent = prim.GetParent()
-            parent_world_inv = Gf.Matrix4d(1.0)
-            if parent and parent.IsValid() and parent.GetPath() != Sdf.Path("/"):
-                parent_world_inv = xform_cache.GetLocalToWorldTransform(parent).GetInverse()
+            # Per frame: a parent that is itself a simulated link moves (see _parent_world).
+            parent_world_invs = [_parent_world(prim, sim_worlds, xform_cache, i).GetInverse()
+                                 for i in range(len(mats))]
 
             order = (
                 chunk_gizmo.xform_op_order(node, prim, op_name)
@@ -3587,7 +3614,7 @@ def _write_articulated_results(stage, roots, layer, results, start_frame,
 
             inv_upstream = _upstream_xform(prim, op_name).GetInverse()
             if settle_only:
-                xf_attr.Set(mats[-1] * parent_world_inv * inv_upstream)
+                xf_attr.Set(mats[-1] * parent_world_invs[-1] * inv_upstream)
             else:
                 # An animated upstream -- a bake the motors are following -- is divided
                 # out at each frame's own time. Its default-time value would leave the
@@ -3596,13 +3623,13 @@ def _write_articulated_results(stage, roots, layer, results, start_frame,
                 # block, where reading the prim being written is not to be trusted.
                 animated = UsdGeom.Xformable(prim).TransformMightBeTimeVarying()
                 samples = [
-                    (start_frame + i, mat * parent_world_inv * (
+                    (start_frame + i, mat * parent_world_invs[i] * (
                         _upstream_xform(prim, op_name, Usd.TimeCode(start_frame + i)).GetInverse()
                         if animated else inv_upstream))
                     for i, mat in enumerate(mats)
                 ]
                 sim_bake.write_samples(
-                    xf_attr, samples, default=mats[0] * parent_world_inv * inv_upstream,
+                    xf_attr, samples, default=mats[0] * parent_world_invs[0] * inv_upstream,
                 )
             written += 1
 
@@ -3622,15 +3649,13 @@ def _write_settled(stage, roots, layer, results, op_name, xform_cache, node) -> 
     So everything is read first, then written straight into the layer's specs at once.
     """
     pending = []
+    sim_worlds = _sim_worlds(roots, results)
     for link in (found for root in roots for found in _iter_links(root)):
         mats = results.get(link.name)
         if not mats:
             continue
         prim = link.prim
-        parent = prim.GetParent()
-        parent_world_inv = Gf.Matrix4d(1.0)
-        if parent and parent.IsValid() and parent.GetPath() != Sdf.Path("/"):
-            parent_world_inv = xform_cache.GetLocalToWorldTransform(parent).GetInverse()
+        parent_world_inv = _parent_world(prim, sim_worlds, xform_cache, -1).GetInverse()
         order = chunk_gizmo.xform_op_order(node, prim, op_name) if node is not None else [op_name]
         inv_upstream = _upstream_xform(prim, op_name).GetInverse()
         pending.append((prim.GetPath(), order, mats[-1] * parent_world_inv * inv_upstream))
