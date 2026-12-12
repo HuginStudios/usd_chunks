@@ -471,6 +471,32 @@ class TestWriteBack:
             ops = UsdGeom.Xformable(stage.GetPrimAtPath(path)).GetOrderedXformOps()
             assert ops and len(ops[0].GetTimeSamples()) == 6
 
+    @pytest.mark.parametrize("settle_only", [False, True])
+    def test_a_link_nested_under_a_moving_link_is_baked_where_it_was_simulated(self, settle_only):
+        """A door authored under the body it hinges on, the body free to fall: the door's
+        local op must leave out the body's motion, which USD adds back through the
+        hierarchy. Divided by the body's world at its start instead, the door fell twice."""
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        UsdGeom.Xform.Define(stage, "/root")
+        body = _link(stage, "/root/Body")
+        door = _link(stage, "/root/Body/Door", size=(0.02, 0.2, 0.2))
+        _joint(stage, "/root/Body/Door/hinge", "PhysicsRevoluteJoint", body, door,
+               lower=-90.0, upper=0.0)
+        roots = rbd.read_articulations(stage.GetPrimAtPath("/root"))
+        results = self._sim(stage, roots)
+        assert results["Body"][-1].ExtractTranslation()[2] < -0.05      # the body fell
+
+        rbd._write_articulated_results(stage, roots, stage.GetSessionLayer(), results, 1,
+                                       settle_only=settle_only)
+
+        frames = [len(results["Door"]) - 1] if settle_only else range(len(results["Door"]))
+        for i in frames:
+            time = Usd.TimeCode.Default() if settle_only else Usd.TimeCode(1 + i)
+            for name, prim in (("Body", body), ("Door", door)):
+                world = UsdGeom.XformCache(time).GetLocalToWorldTransform(prim)
+                assert Gf.IsClose(world, results[name][i], 1e-6), (name, i)
+
     def test_settle_writes_a_default_and_no_samples(self):
         """A prim carrying PhysicsRigidBodyAPI *and* animated transforms is contradictory:
         a downstream simulator ends up fighting the keyframes."""
