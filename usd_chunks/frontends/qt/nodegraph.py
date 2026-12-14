@@ -1508,7 +1508,7 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
         # depend on geometryChanged firing at the right time relative to the connection.
         self._proxy.geometryChanged.connect(self._port_rebuild_timer.start)
         # Content changes that should shrink the body never resize the proxy, so
-        # geometryChanged misses them. The rebuild's adjustSize() does the shrinking.
+        # geometryChanged misses them. The rebuild (_place_param_ports) does the shrinking.
         _BodyLayoutWatcher(chunk_widget, self._port_rebuild_timer.start)
         # Belt and suspenders for a NESTED group's own collapse/expand: geometryChanged
         # is supposed to cover this too (a group's content resizing should resize the
@@ -1772,7 +1772,16 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
 
     def _place_param_ports(self, chunk_widget: QtWidgets.QWidget):
 
-        chunk_widget.adjustSize()
+        # As tall as its rows need at the node's width. adjustSize() measures a body that
+        # holds wrapping text (a long readout) at the width it would like, and the rows ask
+        # for next to none, so the text came out one word to a line: the node kept a tall
+        # blank block below its rows.
+        width = chunk_widget.width()
+        height = chunk_widget.heightForWidth(width)
+        if height < 0:  # nothing in it wraps
+            chunk_widget.adjustSize()
+        else:
+            chunk_widget.resize(width, height)
         self._plus_y = None  # open, every param has its own port
         self._plus_in = self._plus_out = False
         self._shown_sides = None
