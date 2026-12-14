@@ -119,6 +119,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A network saved with an older version of a chunk opens when a param of that chunk has since
+  become a list or a group (a text box turned into rows). The saved value is skipped with a
+  warning; before, the open stopped with an AttributeError and every chunk in the file was lost.
 - A script setting one row of a list that sits inside a group (`scene.set(node, **{"rows.1.value":
   2.5})`) no longer hangs. Finding a param by a dotted path looped forever when the path started at
   a group below the chunk's own level.
