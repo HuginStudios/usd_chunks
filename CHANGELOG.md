@@ -153,6 +153,9 @@ This file starts with the first release; development before that is in the commi
   file is opened again, or another chunk is made. The longest branch used to win.
 - A chunk that names a prim nothing has made is no longer blocked by a chunk on another
   branch that only makes the prim's parent (`/World` for `/World/roots`).
+- In the first file a program opens, a chunk that reads a prim from a branch it is not wired
+  to says so right away, as in every file opened after it. It used to say so only at the
+  first edit.
 - Undoing a change that takes a node out of the graph also moves the other nodes back to
   where they were. They stayed put until the graph was opened again.
 - A chunk wired to another only by a param wire is below it in a file opened again, as it

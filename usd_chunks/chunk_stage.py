@@ -1319,6 +1319,7 @@ class ChunkStageSync(metaclass=RegistrySingleton):
             return False
         return stage.GetRootLayer().identifier != scene_stage.GetRootLayer().identifier
 
+    @skip_cook.unwatched()  # heard in the middle of a cook, on what it writes
     def _on_objects_changed(self, notice: Usd.Notice.ObjectsChanged, sender):
         # The listener is global, so it hears every stage in the process -- including ones
         # nothing here owns. Opening a .mtlx builds its material on a private stage of the
@@ -5532,7 +5533,8 @@ def get_upstream_stage(stage: Usd.Stage, scene: chunk_scene.SceneSender, chunk: 
     # Which chunks are downstream is read off the chunk prims, which a cook stage (the
     # stage a module is handed in a masked cook) populates only in part.
     stage = scene.get_stage() or stage
-    excluded = exec_downstream(chunk, stage, scene) | {chunk}
+    with skip_cook.unwatched():
+        excluded = exec_downstream(chunk, stage, scene) | {chunk}
     excluded_ids = {layer.identifier for c in excluded if (layer := lm.get_layer(c)) is not None}
     layer_ids: list = []
     for g_layer in lm.graph_layers.values():

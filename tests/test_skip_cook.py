@@ -8,6 +8,9 @@ touch what it reads -- and must end up exactly as if it had cooked.
 
 from __future__ import annotations
 
+import sys
+import os
+import subprocess
 import pytest
 from chunk_stubs import register_stub_module
 from pxr import Sdf, UsdGeom
@@ -576,3 +579,44 @@ def test_a_chunk_that_stops_writing_under_world_does_not_cook_everything_below()
         assert "Other" not in cooks
         assert _size(scene, "/World/Gen/leaf") == 3.0
         assert _size(scene, "/World/Other") == 1.0
+
+
+_FRESH_PROCESS = """
+import sys
+from usd_chunks import Scene, skip_cook
+with Scene.open(sys.argv[1]) as scene:
+    bind = next(c for c in scene.get_chunks() if c.name == "Bind")
+    print("looked up", sorted(map(str, skip_cook.record(bind).looked_up or ())))
+"""
+
+
+def test_the_cooks_of_the_first_file_opened_are_watched_too(tmp_path) -> None:
+    """Only a masked cook installed the watching, and opening a file runs none: what its
+    chunks looked up went unseen. A process of its own: any masked cook before hides that."""
+    path = str(tmp_path / "bind.usda")
+    with Scene.new() as scene:
+        box = scene.create.cube(name="Box", prim_path="/geo/box")
+        bind = scene.create.bind_material(
+            box, name="Bind", material_path="/looks/red", primpath_location="/geo/box")
+        scene.set_output(bind)
+        scene.save(path)
+    env = {**os.environ, "USD_CHUNKS_COOK_CACHE": "0"}
+    done = subprocess.run(
+        [sys.executable, "-c", _FRESH_PROCESS, path], capture_output=True, text=True, check=True, env=env)
+    assert "looked up ['/looks/red']" in done.stdout
+
+
+def test_finding_what_is_downstream_is_not_a_read_by_the_chunk(tmp_path) -> None:
+    """get_upstream_stage walks the scene for the wires below the chunk, and opening a file
+    cooks on the scene's own stage: the chunk was said to read everything."""
+    path = str(tmp_path / "scatter.usda")
+    with Scene.new() as scene:
+        ground = scene.create.grid(name="Ground", prim_path="/geo/ground")
+        stone = scene.create.cube(ground, name="Stone", prim_path="/geo/stone")
+        scatter = scene.create.scatter_points(
+            stone, name="Scatter", surface_prim="/geo/ground", prototypes=[{"proto_path": "/geo/stone"}], max_count=5)
+        scene.set_output(scatter)
+        scene.save(path)
+    with Scene.open(path) as scene:
+        scatter = next(c for c in scene.get_chunks() if c.name == "Scatter")
+        assert skip_cook.record(scatter).looked_up is not None

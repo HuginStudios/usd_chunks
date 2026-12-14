@@ -89,6 +89,10 @@ class CookRecord:
     outputs: frozenset[Sdf.Path] | None = None
     #: What its last cook looked up beyond its inputs and outputs.
     reads: frozenset[Sdf.Path] = frozenset()
+    #: The same, of a first cook too: that one runs on the whole stage, and reads, which is
+    #: what its next mask is made of, leaves it out. None when it is not known -- also when
+    #: the cook walked the whole stage.
+    looked_up: frozenset[Sdf.Path] | None = None
     #: The paths the chunks above it changed since it last cooked (hand_down).
     pending: set[Sdf.Path] = field(default_factory=set)
     #: scene_state as its last cook left it.
@@ -669,8 +673,27 @@ _watches: list[_Watch] = []
 _watching_installed = False
 
 
+# How many unwatched() scopes are open.
+_unwatched = 0
+
+
+@contextmanager
+def unwatched():
+    """For the framework's own lookups while a chunk cooks: none of them is a read it made.
+
+    A first cook runs on the scene's own stage, where the framework finds its wires and
+    hears its changes. Counted as the chunk's, they said it read the whole scene.
+    """
+    global _unwatched
+    _unwatched += 1
+    try:
+        yield
+    finally:
+        _unwatched -= 1
+
+
 def _watch_for(stage) -> _Watch | None:
-    if not _watches:
+    if not _watches or _unwatched:
         return None
     watch = _watches[-1]
     return watch if any(stage == watched for watched in watch.stages) else None
@@ -1738,12 +1761,17 @@ def run(chunk, main: Usd.Stage, layer: Sdf.Layer, execute, layer_of: Callable | 
     # What it looked up beyond its inputs and outputs, from this cook alone: a read it no
     # longer makes -- its material param pointed elsewhere -- leaves the mask with it.
     rec.reads = frozenset()
-    if not _whole(mask) and watches:
+    rec.looked_up = None
+    if watches:
         # A chunk prim beyond its own and its upstream's is a read like any other, and kept.
         base = inputs | rec.outputs | _chunk_prims(chunk)
         watch = watches[0]
-        rec.reads = frozenset(
+        beyond = frozenset(
             path for path in (watch.points - watch.parents) | watch.children if not _covered(path, base))
+        if not _whole(mask):
+            rec.reads = beyond
+        if Sdf.Path.absoluteRootPath not in beyond | watch.outside:
+            rec.looked_up = beyond
     rec.scene = scene_state(main)
     rec.layer = (swap or layer).identifier
     # What changed is handed down by finish(), once the cook is wholly done.
@@ -2067,6 +2095,7 @@ def _execute(chunk, main: Usd.Stage, layer: Sdf.Layer, mask: set[Sdf.Path] | Non
     if _whole(mask) and swap is None:
         # On main: the cook's unmasked() scope is the innermost. Watched all the same, so
         # run() can tell a first cook that read a sibling it is not wired to.
+        _install_watching()  # opening a file, no masked cook has run yet to install it
         watch = _Watch(main, {Sdf.Path.absoluteRootPath}, scene=True)
         watches.append(watch)
         _watches.append(watch)
@@ -2104,6 +2133,7 @@ def restored(chunk, layer: Sdf.Layer) -> None:
     rec.pending = set()
     rec.outputs = frozenset(output_paths(layer))
     rec.mask = None
+    rec.looked_up = None
     rec.everything = False
 
 
@@ -2124,6 +2154,7 @@ def memo(chunk) -> dict | None:
     return {
         "mask": None if rec.mask is None else sorted(map(str, rec.mask)),
         "reads": sorted(map(str, rec.reads)),
+        "looked_up": None if rec.looked_up is None else sorted(map(str, rec.looked_up)),
         "unmaskable": rec.unmaskable,
     }
 
@@ -2140,6 +2171,8 @@ def adopt(chunk, kept: dict, layer: Sdf.Layer, main: Usd.Stage) -> None:
     rec = record(chunk)
     rec.mask = None if kept["mask"] is None else frozenset(Sdf.Path(p) for p in kept["mask"])
     rec.reads = frozenset(Sdf.Path(p) for p in kept["reads"])
+    looked_up = kept.get("looked_up")  # not there in a result kept by an older version
+    rec.looked_up = None if looked_up is None else frozenset(Sdf.Path(p) for p in looked_up)
     rec.unmaskable = bool(kept["unmaskable"])
     rec.outputs = frozenset(output_paths(layer))
     rec.scene = scene_state(main)
@@ -2154,4 +2187,5 @@ def unaccounted(chunk) -> None:
     rec = record(chunk)
     rec.pending = set()
     rec.mask = None
+    rec.looked_up = None
     hand_down(chunk, EVERYTHING)

@@ -12,6 +12,7 @@ from PySide6 import QtWidgets
 
 from usd_chunks import Scene, chunk_naming, chunk_stage, skip_cook
 from usd_chunks.chunk_flags import ChunkFlags
+from usd_chunks.chunk_registry import ChunkLayerManager
 from usd_chunks.frontends.qt.nodegraph import ChunkGraphScene, ChunkGraphView
 from usd_chunks.graph import branches, engine
 from usd_chunks.graph.branches import (
@@ -447,6 +448,49 @@ def test_l_gives_back_the_exec_wire_a_chunk_with_only_param_wires_lost() -> None
         stage, root, prims, chunks = _graph(scene, box)
         assert lift_path in split_long_chains(stage, scene, prims, chunks)
         assert _sources(prims[lift_path]) == [["Box"]]
+
+
+_LOOKS = """#usda 1.0
+def Scope "looks"
+{
+    def Material "red"
+    {
+    }
+}
+"""
+
+
+@pytest.mark.parametrize("cooks", ["once, opened from a file", "from the cook cache"])
+def test_a_chunk_stays_below_what_it_looks_up_by_an_unmarked_path(tmp_path, monkeypatch, cooks) -> None:
+    """Bind Material's material path is not marked as a prim path, so only the cook knows it was
+    read. A first cook did not say, nor one read back from the cache: Bind moved up beside the
+    box, above the chunk that makes the material, and bound nothing."""
+    path = str(tmp_path / "bind.usda")
+    with Scene.new() as scene:
+        last = box = scene.create.cube(name="Box", prim_path="/geo/box")
+        for i in range(3):
+            last = scene.create.sphere(last, name=f"Ball{i}", prim_path=f"/geo/ball{i}")
+        last = scene.create.inline_usd(last, name="Looks", code=_LOOKS)
+        last = scene.create.bind_material(last, name="Bind", material_path="/looks/red", primpath_location="/geo/box")
+        scene.set_output(last)
+        scene.save(path)
+    with Scene.open(path) as scene:
+        box = next(c for c in scene.get_chunks() if c.name == "Box")
+        stage, root, prims, chunks = _graph(scene, box)
+
+        def bound() -> list:
+            return stage.GetPrimAtPath("/geo/box").GetRelationship("material:binding").GetTargets()
+
+        assert bound() == [Sdf.Path("/looks/red")]
+        if cooks == "from the cook cache":
+            for chunk in chunks.values():
+                if (layer := ChunkLayerManager().get_layer(chunk)) is not None:
+                    skip_cook.restored(chunk, layer)
+        split_long_chains(stage, scene, prims, chunks)
+        engine.recook_active(stage, scene, root, chunks)
+        for chunk in scene.get_chunks():
+            chunk.execute()
+        assert bound() == [Sdf.Path("/looks/red")]
 
 
 def test_a_chain_read_halfway_by_a_chunk_outside_it_keeps_what_that_chunk_gets() -> None:

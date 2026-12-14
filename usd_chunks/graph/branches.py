@@ -206,20 +206,20 @@ def chunk_footprints(chunk) -> Footprints:
     """What chunk's last cook read and wrote, from skip_cook's record of it.
 
     Reads are its prim path params and what the cook looked up beyond them; writes are the
-    prims it wrote outside /chunks. Unknown for a chunk that has not cooked here, cooks on
-    the whole stage, is disabled or writes into a file layer.
+    prims it wrote outside /chunks. Unknown for a chunk that has not cooked here, walks the
+    whole stage, is disabled or writes into a file layer.
     """
     unknown = Footprints(None, None)
     if chunk.has_state(ChunkFlags.State.DISABLED):
         return unknown
     rec = skip_cook.record(chunk)
-    if rec.unmaskable or rec.outputs is None:
+    if rec.unmaskable or rec.outputs is None or rec.looked_up is None:
         return unknown
     layer = chunk_registry.ChunkLayerManager().get_layer(chunk)
     if layer is None or not layer.anonymous:
         return unknown
     try:
-        reads = skip_cook.input_paths(chunk) | set(rec.reads)
+        reads = skip_cook.input_paths(chunk) | rec.looked_up
     except Exception:  # noqa: BLE001 - a param that cannot be read is an unknown read
         logger.debug("branches: could not read the inputs of %s", chunk.name, exc_info=True)
         return unknown
