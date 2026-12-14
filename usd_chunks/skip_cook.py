@@ -49,6 +49,7 @@ import weakref
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 from pxr import Ar, Sdf, Tf, Usd
 
@@ -1570,22 +1571,35 @@ def note_state(chunk, place: Callable | None = None) -> bool:
     return True
 
 
-def _touches(changed: set[Sdf.Path], mask: Iterable[Sdf.Path]) -> bool:
-    """Whether a changed path is at, above or below a masked one."""
-    if not changed:
-        return False
-    if Sdf.Path.absoluteRootPath in changed:
+@lru_cache(maxsize=4096)
+def _with_parents(paths: frozenset[Sdf.Path]) -> frozenset[Sdf.Path]:
+    """paths and every path above them."""
+    found: set[Sdf.Path] = set()
+    for path in paths:
+        if not path.IsAbsolutePath():
+            found.add(path)  # its parents never reach the root (_covered)
+            continue
+        while path not in found:
+            found.add(path)
+            if path == Sdf.Path.absoluteRootPath:
+                break
+            path = path.GetParentPath()
+    return frozenset(found)
+
+
+def _touches(changed: Iterable[Sdf.Path], mask: Iterable[Sdf.Path]) -> bool:
+    """Whether a changed path is at, above or below a masked one.
+
+    Asked of every chunk on a later branch at each edit (later_readers), so it compares
+    sets kept from the last time (_with_parents) and walks no path.
+    """
+    changed, mask = frozenset(changed), frozenset(mask)
+    if not changed or not mask:
+        return Sdf.Path.absoluteRootPath in changed
+    if Sdf.Path.absoluteRootPath in changed or Sdf.Path.absoluteRootPath in mask:
         return True
-    for m in mask:
-        if m == Sdf.Path.absoluteRootPath:
-            return True
-        # At or above: m or one of its ancestors changed.
-        for ancestor in m.GetAncestorsRange():
-            if ancestor in changed:
-                return True
-    # Below: a changed path under a masked one.
-    masked = set(mask)
-    return any(_covered(c, masked) for c in changed)
+    # A masked path, or one above it, changed; or a path at or under a masked one did.
+    return not changed.isdisjoint(_with_parents(mask)) or not mask.isdisjoint(_with_parents(changed))
 
 
 def _scene_state_of(stage: Usd.Stage, states: list | None) -> tuple:
