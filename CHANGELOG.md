@@ -106,6 +106,11 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- CAD Import leaves out the mesh points no triangle uses and closes up the triangles with no area
+  (a sphere's pole, a cone's tip), also those that would have none once scaled to the stage's
+  units. NVIDIA's asset validator failed a mesh with such points and warned on such triangles.
+  A part with a pole now gets its `st` per face corner (`faceVarying`), so the texture round the
+  pole stays as it was. A flat sliver with no two corners on one spot is dropped, not closed up.
 - A Transform made by a script with a pivot and a rotation turns about that pivot. Before, the
   pivot was taken as a move and translate shifted to make up for it: inside `chunk.change_block()`
   always, and outside it whenever a translate axis was left out. A part drawn 7.7 m from its
