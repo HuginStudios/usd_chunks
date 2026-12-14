@@ -503,9 +503,11 @@ def test_a_chain_into_a_chunk_that_is_not_installed_still_feeds_it_once_it_is(tm
         assert _scene_prims(scene.get_stage()) == before
 
 
-def test_nodes_move_back_when_the_same_change_takes_a_node_away(qapp) -> None:
+@pytest.mark.parametrize("whole_prim", [False, True], ids=["position changed", "whole node changed"])
+def test_nodes_move_back_when_the_same_change_takes_a_node_away(qapp, whole_prim) -> None:
     """Undoing L removes the Merge and puts every other node back in one change. The graph
-    rebuilt for the Merge and left the rest where L had put them."""
+    rebuilt for the Merge and left the rest where L had put them. A node that also loses a
+    slot L had added is reported as changed as a whole, its position not named."""
     with Scene() as scene:
         box = _build(scene)
         stage = scene.get_stage()
@@ -517,6 +519,9 @@ def test_nodes_move_back_when_the_same_change_takes_a_node_away(qapp) -> None:
             gone = next(n for n in graph._nodes.values() if n.chunk.name == "Lamp").prim
             with Sdf.ChangeBlock():
                 node.prim.GetAttribute("ui:nodegraph:node:pos").Set((700.0, -300.0))
+                if whole_prim:
+                    schemas = Sdf.TokenListOp.Create(prependedItems=["NodeGraphNodeAPI", "CollectionAPI:test"])
+                    node.prim.SetMetadata("apiSchemas", schemas)
                 gone.SetActive(False)
             assert (node.pos().x(), node.pos().y()) == (700.0, 300.0)
         finally:

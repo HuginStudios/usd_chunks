@@ -3864,11 +3864,14 @@ class ChunkGraphScene(QtWidgets.QGraphicsScene):
         self._retrace_if_selection_resynced(notice)
         # Before the rebuild below, which keeps a node where it is: undoing an auto-layout
         # takes away the Merge it made and moves the other nodes back in one change.
-        for path in notice.GetChangedInfoOnlyPaths():
-            if path.IsPropertyPath() and path.name == "ui:nodegraph:node:pos":
-                node = self._nodes.get(str(path.GetPrimPath()))
-                if node:
-                    node._apply_usd_pos(node.prim)
+        moved = [p.GetPrimPath() for p in notice.GetChangedInfoOnlyPaths()
+                 if p.IsPropertyPath() and p.name == "ui:nodegraph:node:pos"]
+        # A node that lost a slot the layout gave it is reported whole, its position not named.
+        moved += [p for p in notice.GetResyncedPaths() if p.IsPrimPath()]
+        for path in moved:
+            node = self._nodes.get(str(path))
+            if node:
+                node._apply_usd_pos(node.prim)
         # A prim-level resync under our chunks root means a chunk was added/removed/enabled/
         # disabled. Rebuild the whole graph from scratch -- only active chunks survive --
         # instead of editing nodes in place around expired or inactive prims. Property-level
