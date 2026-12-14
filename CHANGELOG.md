@@ -114,6 +114,18 @@ This file starts with the first release; development before that is in the commi
   the prim in place, with the pivot slider, the pivot handle or Center Pivot. Before, with the
   open cache on (the default), the move started from a zero pivot instead of the saved one and
   the prim jumped.
+- A readout in a graph node fits its text. One already set when the node was built (a chunk
+  that cooked while the network opened) kept the height its text needed at the narrow width it
+  was first laid out at: a tall empty block round a few lines. It now shrinks when it gets
+  wider or its text shorter.
+- A param hidden on its own inside an open group (a box a menu shows only for some choices)
+  has no port on its graph node unless it is wired. It had one parked at the middle of the
+  group: a stray dot beside whichever row sat there. A wired one sits on its group's header,
+  or at the top of the body when it is in no group. It, and a param in a folded group, now
+  gets its port however it was wired (a script, an expression, a paste); before, such a wire
+  could go undrawn.
+- A node's ports rebuilt while the graph is zoomed far out (a menu showing a box, a wire made
+  from a script) are no longer lost. Before, they stayed gone after zooming back in.
 - Scatter Points places nothing on a surface with no face to place on (a mesh emptied upstream,
   or every face past Max Slope) and says why. Before, it put down the preview grid, or filled
   the emptied mesh's old bounds.
