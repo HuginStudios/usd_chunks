@@ -45,7 +45,11 @@ So the four things a converter usually throws away all survive here:
 its own vertices, so a renderer computing normals averages them *within* a face and creases
 *between* faces. That is exactly the CAD look -- smooth cylinders, sharp edges -- for free,
 with no authored normals to go stale. `subdivisionScheme` is set to `none` for the same
-reason: the default would round every hard edge off.
+reason: the default would round every hard edge off. What OCCT's mesher leaves that is not
+surface is dropped, face by face: triangles with no area (a sphere's pole, a cone's tip),
+judged at any scale the points are later authored at, and nodes no triangle uses. Mesh
+checks such as NVIDIA's asset validator reject both. A part with a pole gets its UVs per face
+corner, so each triangle round the pole keeps its own.
 
 Units: the file is read with OCCT's target unit set to metres, so whatever the STEP declares
 is converted for us, and the result is then divided by the stage's `metersPerUnit`. The
@@ -170,7 +174,8 @@ class _Proto:
     indices: list
     #: (r, g, b) per face, or None where that face carried no colour.
     face_colors: list
-    #: Surface distance in metres, one per point. See `_face_uvs`.
+    #: Surface distance in metres, one per point (one per face corner if `uv_face_varying`).
+    #: See `_face_uvs`.
     uvs: list = field(default_factory=list)
     uses: int = 0
     #: Linework, authored as one linear BasisCurves beside the mesh. DXF only.
@@ -180,8 +185,10 @@ class _Proto:
     curve_colors: list = field(default_factory=list)
     #: A face with no reliable winding (DXF) has to render from both sides.
     double_sided: bool = False
-    #: `uvs` hold one value per face corner, not per point. DXF only: its meshes share
-    #: points between faces, while each face gets its own planar projection.
+    #: `uvs` hold one value per face corner, not per point. A DXF mesh shares points between
+    #: faces, while each face gets its own planar projection. A STEP or IGES part does where
+    #: `_face_mesh` closed up a pole or tip into one point that the triangles round it see at
+    #: different UVs.
     uv_face_varying: bool = False
 
 
@@ -365,8 +372,110 @@ def _open_document(path: str):
     return XCAFDoc_DocumentTool.ShapeTool_s(main), XCAFDoc_DocumentTool.ColorTool_s(main)
 
 
-def _face_uvs(triangulation, points, indices, base, node_count, first_triangle) -> list:
-    """This face's UVs, rescaled so one UV unit is one metre of surface.
+#: How flat a triangle may be and still count as having area, as a fraction of its largest
+#: coordinate: 32 float32 steps. See `_face_mesh`.
+_FLAT = 2.0**-19
+
+
+def _face_mesh(triangulation, trsf, reversed_face: bool) -> tuple[list, list, list]:
+    """One face's points and triangles, without triangles that cover no area or unused nodes.
+
+    OCCT's mesher leaves two things in a face that a mesh check rejects. NVIDIA's asset
+    validator, for one, fails a mesh with points no face uses and warns on faces with no
+    area. The first: triangles with no area, where several nodes sit on one spot (a sphere's
+    pole, a cone's tip, a degenerate B-spline edge). The second: on some flat faces, nodes on
+    the boundary that no triangle uses. Both go here, before the points are numbered.
+
+    A triangle with two corners on one spot is closed up, not just dropped: the later node
+    becomes the earlier one wherever it is used, so the triangles either side share an edge
+    again. Dropped alone, it leaves a slit whose ends touch four open edges, which the same
+    validator counts as non-manifold. Each corner still takes the UV of the node it was
+    written with (see `_face_uvs`), so the wedges round a pole keep their own UVs. Nodes on
+    one spot that share no such triangle, like the two sides of a seam, stay apart. A flat
+    triangle whose corners are all apart, a sliver along a line, is only dropped, which
+    leaves a crack no wider than the sliver. OCCT's mesher was not seen to make one.
+
+    "No area" has to hold for the mesh as authored, and that is not these points: Extra
+    Scale and the stage's metersPerUnit multiply them later and round them to float32 again,
+    which can put two corners one float32 step apart onto one spot. So the test leaves room
+    for that. Two corners no farther apart than `_FLAT` times the triangle's largest
+    coordinate are on one spot, and a triangle no higher than that above its longest edge has
+    no area. That is
+    32 float32 steps (about 2 µm on a part 1 m from its origin), more than rounding at any
+    scale and a float32 cross product, as a mesh check takes it, can lose.
+
+    Args:
+        triangulation: The face's `Poly_Triangulation`.
+        trsf: The face location's `gp_Trsf`, which puts the nodes in the part's space.
+        reversed_face: Whether the face is reversed, so its triangles are wound the other way.
+
+    Returns:
+        (points, triangles, written): the positions of the nodes kept; the kept triangles as
+        corner triples indexing those; and for each kept triangle, the 1-based triangulation
+        nodes it was written with, before any was closed up.
+    """
+    every_point = []
+    for i in range(1, triangulation.NbNodes() + 1):
+        node = triangulation.Node(i).Transformed(trsf)
+        every_point.append(Gf.Vec3f(node.X(), node.Y(), node.Z()))
+    # The tests in doubles, on the float32 points: exact, so only the authoring rounds.
+    exact = [Gf.Vec3d(point) for point in every_point]
+    size = [max(abs(point[0]), abs(point[1]), abs(point[2])) for point in every_point]
+
+    same_as = list(range(len(every_point)))
+
+    def kept(node: int) -> int:
+        root = node
+        while same_as[root] != root:
+            root = same_as[root]
+        while same_as[node] != root:  # point the whole chain at the root, for the next call
+            same_as[node], node = root, same_as[node]
+        return root
+
+    def has_area(a: int, b: int, c: int) -> bool:
+        ab, ac = exact[b] - exact[a], exact[c] - exact[a]
+        longest = max(ab.GetLength(), ac.GetLength(), (ac - ab).GetLength())
+        return Gf.Cross(ab, ac).GetLength() > _FLAT * max(size[a], size[b], size[c]) * longest
+
+    # A triangle with area has no two corners on one spot (each edge is longer than its
+    # height), so only the flat ones are looked at for corners to close up.
+    corners = []
+    for i in range(1, triangulation.NbTriangles() + 1):
+        tri = triangulation.Triangle(i)
+        a, b, c = tri.Value(1) - 1, tri.Value(2) - 1, tri.Value(3) - 1
+        if reversed_face:
+            b, c = c, b
+        area = has_area(a, b, c)
+        corners.append(((a, b, c), area))
+        if area:
+            continue
+        near = _FLAT * max(size[a], size[b], size[c])
+        for x, y in ((a, b), (b, c), (a, c)):
+            if (exact[x] - exact[y]).GetLength() <= near:
+                x, y = sorted((kept(x), kept(y)))
+                same_as[y] = x
+
+    triangles = []
+    written = []
+    for abc, area in corners:
+        a, b, c = (kept(node) for node in abc)
+        if (a, b, c) != abc:  # a corner was closed up, here or in a neighbour: test again
+            area = a != b and b != c and a != c and has_area(a, b, c)
+        if area:
+            triangles.append((a, b, c))
+            written.append(abc)
+
+    used = sorted({corner for triangle in triangles for corner in triangle})
+    renumbered = {old: new for new, old in enumerate(used)}
+    return (
+        [every_point[i] for i in used],
+        [(renumbered[a], renumbered[b], renumbered[c]) for a, b, c in triangles],
+        [(a + 1, b + 1, c + 1) for a, b, c in written],
+    )
+
+
+def _face_uvs(triangulation, points: list, triangles: list, written: list) -> list:
+    """This face's UVs, one per triangle corner, rescaled so one UV unit is one metre of surface.
 
     OCCT hands back each node's position in the *surface's own* parameter domain, which is
     free but not directly usable: a cylinder's u is an angle in radians while a plane's is a
@@ -386,28 +495,44 @@ def _face_uvs(triangulation, points, indices, base, node_count, first_triangle) 
     directional pattern can step at an edge. For the brushed metals, castings and noise that
     CAD parts are shown in, neither matters.
 
+    Each corner takes the UV of the node its triangle was written with, which is not always
+    the node it stands on now. At a sphere's pole OCCT puts two nodes, one at u=0 and one
+    at u=2*pi, and each wedge uses the nearer; `_face_mesh` closes them up into one point, but
+    the wedges keep their own UVs, or the wedges beside the seam would stretch across the
+    whole texture.
+
     A face whose surface has no parameterisation to offer comes back at (0, 0); nothing
-    downstream has to care, because the array still lines up one-to-one with the points.
+    downstream has to care, because the array still lines up one-to-one with the corners.
+
+    Args:
+        triangulation: The face's `Poly_Triangulation`, which holds the UV of every node.
+        points: The face's points, as `_face_mesh` returns them.
+        triangles: The face's triangles, as corner triples indexing `points`.
+        written: The 1-based nodes each triangle was written with, as `_face_mesh` returns them.
+
+    Returns:
+        One `Gf.Vec2f` per corner, in the order of `triangles`.
     """
     if not triangulation.HasUVNodes():
-        return [Gf.Vec2f(0.0, 0.0)] * node_count
+        return [Gf.Vec2f(0.0, 0.0)] * (3 * len(triangles))
 
-    raw = [triangulation.UVNode(i) for i in range(1, node_count + 1)]
+    raw = {}
+    for node in {node for abc in written for node in abc}:
+        uv = triangulation.UVNode(node)
+        raw[node] = (uv.X(), uv.Y())
     area_3d = 0.0
     area_uv = 0.0
-    for triangle in range(first_triangle, len(indices) // 3):
-        a, b, c = indices[triangle * 3], indices[triangle * 3 + 1], indices[triangle * 3 + 2]
+    for (a, b, c), (n0, n1, n2) in zip(triangles, written):
         p0, p1, p2 = points[a], points[b], points[c]
         area_3d += Gf.Cross(p1 - p0, p2 - p0).GetLength() * 0.5
-        u0, u1, u2 = raw[a - base], raw[b - base], raw[c - base]
-        area_uv += abs(
-            (u1.X() - u0.X()) * (u2.Y() - u0.Y()) - (u2.X() - u0.X()) * (u1.Y() - u0.Y())
-        ) * 0.5
+        (u0, v0), (u1, v1), (u2, v2) = raw[n0], raw[n1], raw[n2]
+        area_uv += abs((u1 - u0) * (v2 - v0) - (u2 - u0) * (v1 - v0)) * 0.5
 
     scale = math.sqrt(area_3d / area_uv) if area_uv > 1e-20 and area_3d > 1e-20 else 1.0
-    min_u = min(node.X() for node in raw)
-    min_v = min(node.Y() for node in raw)
-    return [Gf.Vec2f((node.X() - min_u) * scale, (node.Y() - min_v) * scale) for node in raw]
+    min_u = min(u for u, _v in raw.values())
+    min_v = min(v for _u, v in raw.values())
+    uvs = {node: Gf.Vec2f((u - min_u) * scale, (v - min_v) * scale) for node, (u, v) in raw.items()}
+    return [uvs[node] for abc in written for node in abc]
 
 
 def _tessellate(shape_tool, color_tool, label, settings: _Settings) -> _Proto | None:
@@ -428,7 +553,10 @@ def _tessellate(shape_tool, color_tool, label, settings: _Settings) -> _Proto | 
     counts: list = []
     indices: list = []
     face_colors: list = []
+    # One UV per point, and one per corner for a part where a point needs two.
     uvs: list = []
+    corner_uvs: list = []
+    two_uvs = False
 
     part_colour = _label_color(label) or _shape_color(color_tool, shape)
 
@@ -438,32 +566,35 @@ def _tessellate(shape_tool, color_tool, label, settings: _Settings) -> _Proto | 
         if triangulation is None:
             continue
 
-        trsf = location.Transformation()
-        base = len(points)
-        node_count = triangulation.NbNodes()
-        for i in range(1, node_count + 1):
-            node = triangulation.Node(i).Transformed(trsf)
-            points.append(Gf.Vec3f(node.X(), node.Y(), node.Z()))
-
         reversed_face = face.Orientation() == TopAbs_Orientation.TopAbs_REVERSED
-        first_triangle = len(counts)
-        for i in range(1, triangulation.NbTriangles() + 1):
-            tri = triangulation.Triangle(i)
-            a, b, c = tri.Value(1), tri.Value(2), tri.Value(3)
-            if reversed_face:
-                b, c = c, b
-            indices.extend((base + a - 1, base + b - 1, base + c - 1))
-            counts.append(3)
-            face_colors.append(colour)
+        face_points, triangles, written = _face_mesh(triangulation, location.Transformation(), reversed_face)
+        if not triangles:
+            continue
 
-        uvs.extend(_face_uvs(triangulation, points, indices, base, node_count, first_triangle))
+        base = len(points)
+        points.extend(face_points)
+        for a, b, c in triangles:
+            indices.extend((base + a, base + b, base + c))
+        counts.extend([3] * len(triangles))
+        face_colors.extend([colour] * len(triangles))
+
+        face_uvs = _face_uvs(triangulation, face_points, triangles, written)
+        corner_uvs.extend(face_uvs)
+        point_uvs: list = [None] * len(face_points)
+        for corner, uv in zip((corner for triangle in triangles for corner in triangle), face_uvs):
+            if point_uvs[corner] is None:
+                point_uvs[corner] = uv
+            elif point_uvs[corner] != uv:
+                two_uvs = True  # a closed-up pole: the wedges round it see it at different UVs
+        uvs.extend(point_uvs)
 
     if not counts:
         return None
 
     name = _label_name(label) or "part"
     return _Proto(
-        name=name, points=points, counts=counts, indices=indices, face_colors=face_colors, uvs=uvs
+        name=name, points=points, counts=counts, indices=indices, face_colors=face_colors,
+        uvs=corner_uvs if two_uvs else uvs, uv_face_varying=two_uvs,
     )
 
 
@@ -966,7 +1097,8 @@ def _author_mesh(writer: sdf_authoring.Writer, path: Sdf.Path, proto: _Proto, sc
     # point already belongs to exactly one face and one UV. That is half the data of a
     # faceVarying primvar and needs no index array.
     # A DXF mesh shares points between faces that project differently, so its UVs are
-    # one per face corner instead.
+    # one per face corner instead. So are those of a part whose pole was closed up into one
+    # point (see `_face_uvs`).
     if proto.uv_face_varying:
         interpolation, expected = UsdGeom.Tokens.faceVarying, len(proto.indices)
     else:
