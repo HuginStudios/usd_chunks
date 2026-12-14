@@ -106,6 +106,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A script setting one row of a list that sits inside a group (`scene.set(node, **{"rows.1.value":
+  2.5})`) no longer hangs. Finding a param by a dotted path looped forever when the path started at
+  a group below the chunk's own level.
 - Scatter Points places nothing on a surface with no face to place on (a mesh emptied upstream,
   or every face past Max Slope) and says why. Before, it put down the preview grid, or filled
   the emptied mesh's old bounds.
