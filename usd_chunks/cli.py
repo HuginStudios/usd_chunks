@@ -150,18 +150,59 @@ _OFF = ("0", "false", "no", "off")
 
 
 def _set_active(c, name, raw):
-    """Enable or disable chunk `c` for `CHUNK.active=raw`, or say why not."""
+    """Enable or disable chunk `c` for `CHUNK.active=raw`; why not, or None once done."""
     word = raw.strip().lower()
     if word not in _ON + _OFF:
-        print(f"Cannot set {name!r}: expected true or false, got {raw!r}")
-        return
+        return f"Cannot set {name!r}: expected true or false, got {raw!r}"
     if word in _ON:
         c.unset_state(chunk.ChunkFlags.State.DISABLED)
     else:
         c.set_state(chunk.ChunkFlags.State.DISABLED)
+    return None
+
+
+def _list_of_template(param):
+    """The list whose rows param is the template for; None for a row's own param, or any other.
+
+    A list's own params are templates: each row holds a proxy of them with a value of its
+    own, and nothing reads the template's. Setting one changed no row and said nothing, so
+    `Label.labels.label_values=x` left every label as saved.
+    """
+    if isinstance(param, chunk_core.ProxyParam):
+        return None
+    owner = param.get_owner()
+    while owner is not None and not isinstance(owner, chunk_core.ChunkBase):
+        if isinstance(owner, chunk_core.ChunkListGroupBase):
+            return owner
+        owner = owner.get_owner()
+    return None
+
+
+def _stop_on(problems):
+    """Say which overrides set nothing, and exit 1 before anything is cooked for the view or written.
+
+    A network cooked without an override's value looks exactly like one cooked with it, so
+    going on handed a pipeline the saved values with a zero exit code. On stderr, so
+    --printout's stdout stays a clean layer.
+    """
+    for line in problems:
+        print(line, file=sys.stderr)
+    count = len(problems)
+    print(f"{count} override{'s' if count != 1 else ''} set nothing: stopped before writing anything.",
+          file=sys.stderr)
+    sys.exit(1)
 
 
 def _parse_param_overrides(scene, overrides):
+    """Set each `CHUNK.param=value` or `param=value` on the loaded network.
+
+    A param in one row of a list is `CHUNK.list.<row>.param`, as Scene.set names it; a row
+    past the end grows the list to hold it, as there.
+
+    Returns:
+        list[str]: One line per override that set nothing, naming its chunk and param. The
+        caller stops on any (_stop_on).
+    """
     # Contexts first, in both lookups. get_chunks() omits plain tab contexts because they
     # are not executable, but a tab is exactly where a network's lofted interface lives --
     # so without them `Tab1.length=40` reports "chunk not found", and a bare `length=40`
@@ -171,11 +212,11 @@ def _parse_param_overrides(scene, overrides):
     # the inner param would, and means what the tool's author said it means.
     searchable = list(scene.get_contexts()) + list(_all_chunks(scene.get_chunks()))
     chunk_map = {c.name: c for c in reversed(searchable)}
+    problems = []
     for override in overrides:
-        try:
-            name, value = override.split("=", 1)
-        except ValueError:
-            print(f"Invalid argument format: {override!r} — expected param=value or ChunkName.param=value")
+        name, sep, value = override.partition("=")
+        if not sep:
+            problems.append(f"Invalid argument format: {override!r} — expected param=value or ChunkName.param=value")
             continue
 
         # Bare param name (e.g. variant_selection=A): search all chunks for a matching param.
@@ -195,29 +236,42 @@ def _parse_param_overrides(scene, overrides):
                         param = p
                         break
             if not param:
-                print(f"Param not found: {name!r}")
+                problems.append(f"Param not found: {name!r} on any chunk")
                 continue
+            chunk_name = param.get_chunk().name
         else:
             chunk_name, param_path = name.split(".", 1)
             c = chunk_map.get(chunk_name)
             if not c:
-                print(f"Chunk not found: {chunk_name!r}")
+                problems.append(f"Chunk not found: {chunk_name!r} (for {name!r})")
                 continue
-            param = _find_param(c, param_path)
+            # One row of a list first, as a script names it: list.<row>.param.
+            param = chunk_scene._scripted_param(c, param_path, grow=True)
+            if param is None:
+                param = _find_param(c, param_path)
             if param is not None and not chunk.is_param(param):
                 param = None
             if not param and param_path == _ACTIVE:
-                _set_active(c, name, value)
+                if why := _set_active(c, name, value):
+                    problems.append(why)
                 continue
             if not param:
-                print(f"Param not found: {param_path!r} on chunk {chunk_name!r}")
+                problems.append(f"Param not found: {param_path!r} on chunk {chunk_name!r}")
                 continue
 
+        if (rows := _list_of_template(param)) is not None:
+            span = f"rows 0 to {rows.size - 1}" if rows.size else "it has no rows yet; row 0 adds one"
+            problems.append(
+                f"Cannot set {name!r}: {param.name!r} is in the list {rows.name!r}, one value per row. "
+                f"Name the row: {chunk_name}.{rows.name}.0.{param.name} ({span})"
+            )
+            continue
         coerced, why = _coerce(param, value)
         if why:
-            print(f"Cannot set {name!r}: {why}")
+            problems.append(f"Cannot set {name!r}: {why}")
             continue
         param.value = coerced
+    return problems
 
 
 def cmd_info(args):
@@ -667,7 +721,9 @@ def cmd_run(args):
         # change after a load reading its param's saved value back over the new one
         # (fixed in ChunkStageSync._sync_param_input), and cooked the network twice over.
         with cook_timings.phase("param overrides"):
-            _parse_param_overrides(scene, args.params)
+            problems = _parse_param_overrides(scene, args.params)
+        if problems:
+            _stop_on(problems)
 
     # Establish the active view, exactly as the UI does on focus. load_chunks has already
     # executed every dependency-free chunk by this point -- in the UI the view recook then
@@ -1003,8 +1059,9 @@ def cmd_batch(args):
 def _open_for_sweep(args):
     """The network loaded as `run` loads it, overrides applied, and its active view."""
     scene = Scene.open(args.usda, "cli")
-    if args.params:
-        _parse_param_overrides(scene, args.params)
+    if args.params and (problems := _parse_param_overrides(scene, args.params)):
+        scene.close()
+        _stop_on(problems)
     stage = scene.get_stage()
     view = None if args.all else _active_view(stage, scene)
     return scene, view
@@ -1237,13 +1294,16 @@ def main():
             "  usdchunks run setup.usda -o result.usda\n"
             "  usdchunks run setup.usda -p\n"
             "  usdchunks run setup.usda MyChunk.primpath_location=/geo -o result.usda\n"
+            "  usdchunks run setup.usda Scatter.prototypes.1.proto_path=/bush   (row 1 of a list)\n"
         ),
         formatter_class=RawDescriptionHelpFormatter,
     )
     run_parser.add_argument("usda", help="Path to the .usda chunk network file")
     run_parser.add_argument(
         "params", nargs="*",
-        help="Param overrides: ChunkName.param=value; ChunkName.active=false leaves a chunk out")
+        help="Param overrides: ChunkName.param=value; ChunkName.list.<row>.param=value for one row "
+             "of a list; ChunkName.active=false leaves a chunk out. One that sets nothing stops the "
+             "run (exit 1)")
     run_parser.add_argument(
         "--export",
         "-o",
