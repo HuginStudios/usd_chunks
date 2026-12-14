@@ -144,6 +144,9 @@ This file starts with the first release; development before that is in the commi
   their normals pushed them inward. Ribbons are unchanged.
 - Pose Articulation no longer treats URDF Import's world anchor (Fixed Base) as a joint to
   pose: no drive target or state is written on it.
+- A graph node is only as tall as its rows when a readout in it wraps over several lines.
+  Before, a readout that got long text after the node was built (a cook's report) left a
+  tall blank block under the node's last row.
 
 ## [1.0.0-rc.3] - 2026-12-01
 
