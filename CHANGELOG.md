@@ -106,6 +106,14 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A Transform made by a script with a pivot and a rotation turns about that pivot. Before, the
+  pivot was taken as a move and translate shifted to make up for it: inside `chunk.change_block()`
+  always, and outside it whenever a translate axis was left out. A part drawn 7.7 m from its
+  origin landed 10 m away.
+- Moving a Transform's pivot right after reopening a saved scene, or after Reload Chunks, keeps
+  the prim in place, with the pivot slider, the pivot handle or Center Pivot. Before, with the
+  open cache on (the default), the move started from a zero pivot instead of the saved one and
+  the prim jumped.
 - A readout in a graph node fits its text. One already set when the node was built (a chunk
   that cooked while the network opened) kept the height its text needed at the narrow width it
   was first laid out at: a tall empty block round a few lines. It now shrinks when it gets
