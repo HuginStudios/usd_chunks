@@ -6896,6 +6896,20 @@ def order_layers_like_the_views(stage, scene, lm: ChunkLayerManager) -> None:
             outputs = graph_outputs(stage, scene, context)
             cook_list = _cook_list(stage, scene, outputs[-1] if outputs else None, outputs)
         _rank_layers_by_cook_list(lm, scene, cook_list)
+        if driver is None:
+            _rank_merged_branches(stage, scene, lm, context)
+
+
+def _rank_merged_branches(stage, scene, lm: ChunkLayerManager, context) -> None:
+    """Rank what each Merge at work in a graph with no View and no Output joins.
+
+    Nothing recooks such a graph, so each chain's end is taken as what it shows. A chain
+    with no Merge keeps its place: by wiring depth it is in order already.
+    """
+    for tail in exec_tails(stage, scene, context):
+        cook_list = _cook_list(stage, scene, tail, None, synthetic_tail=True)
+        if any(is_merge_prim(stage.GetPrimAtPath(get_chunk_prim_path(c))) for c in cook_list):
+            _rank_layers_by_cook_list(lm, scene, cook_list)
 
 
 def _reorder_graph_layers_by_rank(graph_layers: Iterable[Sdf.Layer], ident_rank: dict) -> None:

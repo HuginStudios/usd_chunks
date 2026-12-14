@@ -145,6 +145,16 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A Merge's branches cook one after the other, top input first, whatever their lengths. A
+  chunk that reads what an earlier branch makes cooks again when that branch changes, or when
+  a chunk on it is disabled. Before, an edit on one branch left such a chunk with its old
+  result, and a file opened again could cook it before the branch it reads was done.
+- In a graph with no View and no Output, a Merge's bottom input stays the strongest when the
+  file is opened again, or another chunk is made. The longest branch used to win.
+- A chunk that names a prim nothing has made is no longer blocked by a chunk on another
+  branch that only makes the prim's parent (`/World` for `/World/roots`).
+- Undoing a change that takes a node out of the graph also moves the other nodes back to
+  where they were. They stayed put until the graph was opened again.
 - A chunk wired to another only by a param wire is below it in a file opened again, as it
   was before saving: it sees what that chunk made. It used to lose it on reopening, and
   was blocked ("isn't wired above") if it read a prim that chunk made.

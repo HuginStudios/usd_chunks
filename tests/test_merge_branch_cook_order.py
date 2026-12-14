@@ -9,9 +9,11 @@ its first input last, so the first input sees what the others made.
 from __future__ import annotations
 
 import pytest
-from pxr import UsdGeom
+from chunk_stubs import register_stub_module
+from pxr import Sdf, UsdGeom
 
-from usd_chunks import Scene
+from usd_chunks import Scene, chunk, chunk_cook
+from usd_chunks.chunk_flags import ChunkFlags
 
 
 def _box_z(scene) -> float:
@@ -36,3 +38,116 @@ def test_a_merges_first_input_cooks_after_the_others_once_reopened(tmp_path, tra
 
     with Scene.open(path) as scene:
         assert _box_z(scene) == 5.0, "the Transform cooked before the Cube and found no box"
+
+
+# ------------------------------------------------------------------------------------------
+# Branches of different lengths, where one reads what an earlier one makes
+# ------------------------------------------------------------------------------------------
+
+
+def _step(name: str, cooks: list, *, source: str = "", target: str = "", add: float = 1.0):
+    """Writes target.size: the size at source, plus its add param."""
+
+    def main():
+        c = chunk.Chunk(name)
+        c.add_param(chunk.LineEdit("source", default_value=source, flags=chunk.ChunkFlags.ParamFlags.PRIM_PATHS))
+        c.add_param(chunk.Slider("add", default_value=add))
+        return c
+
+    def execute(node):
+        cooks.append(node.name)
+        stage = node.get_stage()
+        path = node.get_param("source").value
+        prim = stage.GetPrimAtPath(path) if path else None
+        size = prim.GetAttribute("size").Get() if prim else 0.0
+        made = stage.DefinePrim(target, "Xform")
+        made.CreateAttribute("size", Sdf.ValueTypeNames.Double).Set((size or 0.0) + node.get_param("add").value)
+
+    return register_stub_module(main=main, execute=execute)
+
+
+def _two_branches(scene, cooks: list) -> dict:
+    """Make -> Grow -> GrowMore on the top branch, Read on the one below it."""
+    made = {}
+    for name, source, target in (("Make", "", "/a"), ("Grow", "/a", "/a"), ("GrowMore", "/a", "/a"),
+                                 ("Read", "/a", "/b")):
+        (c,) = _step(name, cooks, source=source, target=target).load()
+        scene.add_chunk(c)
+        made[name] = c
+    for up, down in (("Make", "Grow"), ("Grow", "GrowMore")):
+        scene.connect(made[up], made[down])
+    scene.set_output(scene.create.merge(made["GrowMore"], made["Read"], name="Merge"))
+    chunk_cook.cook_all(scene.get_chunks())
+    cooks.clear()
+    return made
+
+
+def _b(scene) -> float:
+    return scene.get_stage().GetPrimAtPath("/b").GetAttribute("size").Get()
+
+
+def test_a_branch_cooks_after_all_of_the_branch_before_it() -> None:
+    """By depth alone Read, the first chunk of its branch, cooked before Grow and GrowMore."""
+    cooks: list = []
+    with Scene() as scene:
+        _two_branches(scene, cooks)
+        chunk_cook.cook_all(scene.get_chunks())
+        assert [n for n in cooks if n != "Merge"] == ["Make", "Grow", "GrowMore", "Read"]
+        assert _b(scene) == 4.0
+
+
+def test_an_edit_reaches_a_later_branch_that_reads_it() -> None:
+    cooks: list = []
+    with Scene() as scene:
+        made = _two_branches(scene, cooks)
+        made["Make"].get_param("add").value = 10.0
+        assert _b(scene) == 13.0, "Read kept the size it saw before the edit"
+        assert cooks.count("Read") == 1
+
+
+def test_disabling_a_chunk_reaches_a_later_branch_that_reads_it() -> None:
+    cooks: list = []
+    with Scene() as scene:
+        made = _two_branches(scene, cooks)
+        made["GrowMore"].set_state(ChunkFlags.State.DISABLED)
+        assert _b(scene) == 3.0
+        made["GrowMore"].unset_state(ChunkFlags.State.DISABLED)
+        assert _b(scene) == 4.0
+
+
+def test_an_edit_does_not_cook_a_branch_that_does_not_read_it_or_comes_before() -> None:
+    cooks: list = []
+    with Scene() as scene:
+        made = _two_branches(scene, cooks)
+        made["Read"].get_param("source").value = ""
+        cooks.clear()
+        made["Make"].get_param("add").value = 10.0
+        assert "Read" not in cooks, "it no longer reads /a"
+        cooks.clear()
+        made["Read"].get_param("add").value = 5.0
+        assert not {"Make", "Grow", "GrowMore"} & set(cooks), "the branch above it does not see it"
+
+
+@pytest.mark.parametrize("with_output", [True, False])
+def test_a_longer_branch_does_not_win_over_a_later_one_once_reopened(tmp_path, with_output) -> None:
+    """Both branches write the box's colour. With no Output the layers were ranked by depth,
+    and the longer branch won although the Merge's last input is the strongest."""
+    path = str(tmp_path / "ranked.usda")
+
+    def colour(scene) -> float:
+        return UsdGeom.Gprim(scene.get_stage().GetPrimAtPath("/geo/box")).GetDisplayColorAttr().Get()[0][0]
+
+    with Scene() as scene:
+        box = scene.create.cube(name="Box", prim_path="/geo/box")
+        red = scene.create.set_display_color(box, name="Red", prim_path="/geo/box", color_r=1.0)
+        red = scene.create.transform(red, name="Move", primpath_location="/geo/box", ty=1.0)
+        dark = scene.create.set_display_color(name="Dark", prim_path="/geo/box", color_r=0.0)
+        merge = scene.create.merge(red, dark, name="Merge")
+        if with_output:
+            scene.set_output(merge)
+        chunk_cook.cook_all(scene.get_chunks())  # Dark was made before a wire let it see the box
+        scene.create.cube(name="Extra", prim_path="/geo/extra")
+        assert colour(scene) == 0.0, "a chunk made later ranked the layers by depth again"
+        scene.save(path)
+    with Scene.open(path) as scene:
+        assert colour(scene) == 0.0, "Dark is below Red: its branch is the later one"

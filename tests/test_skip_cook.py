@@ -340,6 +340,21 @@ def test_a_chunk_naming_a_prim_another_branch_makes_is_blocked(caplog):
         assert not reader.has_state(ChunkFlags.State.FAILED)
 
 
+def test_a_prim_that_is_nowhere_is_not_made_by_a_branch_that_defines_its_parent():
+    """Auto-layout put a chunk that defines /World on a branch beside a Terrain Material
+    listing a /World/roots nothing had made: the material was blocked and left the scene."""
+    cooks: list = []
+    with Scene() as scene:
+        gen = _add(scene, _generator(cooks, "Gen"))
+        _add(scene, _generator(cooks, "Sibling"))
+        reader = _add(scene, _reader(cooks, "Reader"))
+        _chain(scene, gen, reader)
+
+        reader.get_param("target").value = "/Sibling/nowhere"
+
+        assert not reader.has_state(ChunkFlags.State.FAILED), chunk_cook.cook_problem(reader)
+
+
 def test_a_sibling_that_starts_writing_what_a_cook_reads_is_seen():
     """What another branch writes is kept between cooks, until its layer changes: a sibling
     that moved its prim onto what a chunk reads, since that chunk last cooked, is a missing

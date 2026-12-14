@@ -114,6 +114,8 @@ class CookRecord:
     related: tuple | None = None
     #: (chunk_scheduler.shape_version(), ids of the chunks feeding what it feeds): _beside.
     beside: tuple | None = None
+    #: (chunk_scheduler.shape_version(), weakrefs to the chunks on later branches): _later_branches.
+    later: tuple | None = None
     #: (chunk_scheduler.shape_version(), weakrefs to it and the chunks wired to it): _chunk_prims.
     wired: tuple | None = None
 
@@ -1466,8 +1468,11 @@ def _is_chunk(prop) -> bool:
     return callable(getattr(prop, "can_cook", None))
 
 
-def hand_down(chunk, changed: Iterable[Sdf.Path]) -> None:
-    """Tell every chunk below chunk that these paths changed since it last looked."""
+def hand_down(chunk, changed: Iterable[Sdf.Path], place: Callable | None = None) -> None:
+    """Tell every chunk below chunk that these paths changed since it last looked.
+
+    Given place (hidden_layers), the chunks on later branches of a Merge it feeds too.
+    """
     changed = frozenset(changed)
     if not changed:
         return
@@ -1476,6 +1481,8 @@ def hand_down(chunk, changed: Iterable[Sdf.Path]) -> None:
         if prop is None or prop is chunk or not _is_chunk(prop):
             continue
         record(prop).pending.update(changed)
+    for later in _later_branches(chunk, place):
+        record(later).pending.update(changed)
 
 
 def passed_through(chunk, reasons: list) -> None:
@@ -1522,17 +1529,22 @@ def inputs_rewired(node) -> None:
     hand_down(prop, EVERYTHING)
 
 
-def note_state(chunk) -> None:
+def note_state(chunk, place: Callable | None = None) -> bool:
     """Hand "everything" down when chunk was disabled or enabled since it was last solved.
 
     A disabled chunk's layer is muted: what it wrote leaves the stage without a cook, and
     comes back the same way.
+
+    Returns:
+        Whether it was.
     """
     rec = record(chunk)
     disabled = chunk.has_state(ChunkFlags.State.DISABLED)
-    if disabled != rec.was_disabled:
-        rec.was_disabled = disabled
-        hand_down(chunk, EVERYTHING)
+    if disabled == rec.was_disabled:
+        return False
+    rec.was_disabled = disabled
+    hand_down(chunk, EVERYTHING, place)
+    return True
 
 
 def _touches(changed: set[Sdf.Path], mask: Iterable[Sdf.Path]) -> bool:
@@ -1549,7 +1561,8 @@ def _touches(changed: set[Sdf.Path], mask: Iterable[Sdf.Path]) -> bool:
             if ancestor in changed:
                 return True
     # Below: a changed path under a masked one.
-    return any(_covered(c, set(mask)) for c in changed)
+    masked = set(mask)
+    return any(_covered(c, masked) for c in changed)
 
 
 def _scene_state_of(stage: Usd.Stage, states: list | None) -> tuple:
@@ -1736,9 +1749,9 @@ def run(chunk, main: Usd.Stage, layer: Sdf.Layer, execute, layer_of: Callable | 
     # What changed is handed down by finish(), once the cook is wholly done.
     rec.everything = rec.scene != state
     if rec.everything:
-        _scene_changed_by(chunk, state, rec.scene)
+        _scene_changed_by(chunk, state, rec.scene, place)
     if (hidden and (swap is not None or not _whole(mask)) and watches
-            and (made := _made_out_of_sight(watches[0].absent, hidden))):
+            and (made := _made_out_of_sight(watches[0].absent, hidden, main))):
         raise CookBlocked(_blocked_message(chunk, made))
     if unwired:
         _warn_unwired(chunk, unwired)
@@ -1751,11 +1764,8 @@ def _missing_wires(chunk, read: list, place: Callable | None) -> list:
     Mesh and the Transform after it). Nor a branch after its own in a Merge it feeds: a
     Merge reads like a chain (hidden_layers), so that branch is below it the same way.
     """
-    below = _related(chunk)[1]
-    beside = _beside(chunk) if place is not None else set()
-    mine = place(chunk) if beside else 0
-    return [c for c in read
-            if id(c) not in below and not (id(c) in beside and place(c) > mine)]
+    below = _related(chunk)[1] | {id(c) for c in _later_branches(chunk, place)}
+    return [c for c in read if id(c) not in below]
 
 
 def _warn_unwired(chunk, siblings: list) -> None:
@@ -1782,7 +1792,7 @@ def _warn_unwired(chunk, siblings: list) -> None:
     )
 
 
-def changed_scene(chunk, before: tuple, after: tuple) -> None:
+def changed_scene(chunk, before: tuple, after: tuple, place: Callable | None = None) -> None:
     """A diff cook of chunk, given up, changed the scene from before to after (chunk_cook).
 
     The cook run again in its place starts on the changed scene and finds nothing changed,
@@ -1792,10 +1802,10 @@ def changed_scene(chunk, before: tuple, after: tuple) -> None:
     if before == after:
         return
     record(chunk).scene_changed = True
-    _scene_changed_by(chunk, before, after)
+    _scene_changed_by(chunk, before, after, place)
 
 
-def _scene_changed_by(chunk, before: tuple, after: tuple) -> None:
+def _scene_changed_by(chunk, before: tuple, after: tuple, place: Callable | None = None) -> None:
     """chunk's cook changed the root or session layer's metadata: no input of the chunks
     not below it.
 
@@ -1812,6 +1822,7 @@ def _scene_changed_by(chunk, before: tuple, after: tuple) -> None:
         return
     # Held while their ids are compared, so no id is a dead propagator's, reused.
     below = [node.propagator for node in chunk_scheduler.downstream_closure(chunk.get_dag_node())]
+    below += _later_branches(chunk, place)
     below_ids = {id(prop) for prop in below}
     for other, rec in list(_records.items()):
         if other is not chunk and id(other) not in below_ids and rec.scene == before:
@@ -1823,11 +1834,14 @@ def _defined(stage: Usd.Stage, path: Sdf.Path) -> bool:
     return bool(prim) and prim.IsDefined()
 
 
-def _made_out_of_sight(absent: Iterable[Sdf.Path], hidden: dict[str, tuple]) -> dict[Sdf.Path, list]:
+def _made_out_of_sight(absent: Iterable[Sdf.Path], hidden: dict[str, tuple],
+                       main: Usd.Stage) -> dict[Sdf.Path, list]:
     """The inputs a cook found no prim at that a hidden layer makes, each with who makes it.
 
-    Made means the layer defines the path or a prim above it: a Cube's def, or a Reference
-    chunk's prim with the asset under it.
+    Made means the layer defines the path, as a Cube does, or a prim above it that brings it
+    in: a Reference chunk's prim with the asset under it. A prim above it makes it only when
+    main, the whole scene, has the path: a chunk that defines /World does not make a
+    /World/rocks that is nowhere.
     """
     made: dict[Sdf.Path, list] = {}
     for path in absent:
@@ -1836,7 +1850,7 @@ def _made_out_of_sight(absent: Iterable[Sdf.Path], hidden: dict[str, tuple]) -> 
         depth_of: dict[int, tuple] = {}
         for other, own in hidden.values():
             depth = _defined_depth([own, *_sublayer_stack(own)], path)
-            if depth:
+            if depth == path.pathElementCount or (depth and _defined(main, path)):
                 depth_of[id(other)] = (depth, other)
         if depth_of:
             deepest = max(depth for depth, _ in depth_of.values())
@@ -1929,6 +1943,66 @@ def _beside(chunk) -> set[int]:
     return beside
 
 
+def _later_branches(chunk, place: Callable | None) -> list:
+    """The chunks on the branches after chunk's own in the Merges it feeds.
+
+    A Merge reads like a chain (hidden_layers): they see what chunk makes, as a chunk below
+    it does, though no wire says so. Cached like _beside.
+
+    Args:
+        chunk: The chunk.
+        place: As hidden_layers takes it. Without it, no branch is after another.
+    """
+    if place is None or not (beside := _beside(chunk)):
+        return []
+    rec = record(chunk)
+    version = chunk_scheduler.shape_version()
+    if rec.later is None or rec.later[0] != version:
+        mine = place(chunk)
+        rec.later = (version, tuple(weakref.ref(c) for c in chunk.get_scene().get_chunks()
+                                    if id(c) in beside and place(c) > mine))
+    return [c for ref in rec.later[1] if (c := ref()) is not None]
+
+
+def later_readers(chunk, place: Callable | None) -> list:
+    """The chunks on later branches whose last cook read what chunk has just changed.
+
+    The solve that cooked chunk reaches the chunks wired below it. These it does not reach:
+    chunk_cook cooks them again.
+
+    Args:
+        chunk: The chunk that has cooked, been disabled or been enabled, and handed down
+            what that changed.
+        place: As hidden_layers takes it.
+    """
+    return [c for c in _later_branches(chunk, place)
+            if (rec := record(c)).mask is None or _touches(rec.pending, rec.mask)]
+
+
+def cook_order(chunks: list, place: Callable | None) -> list:
+    """chunks in the order to cook them: upstream first, and a Merge's branches in turn.
+
+    Depth alone has the first chunks of every branch cook before the last of any, and one
+    that reads what an earlier branch makes found it half made.
+
+    Args:
+        chunks: The chunks to cook, sorted by depth.
+        place: As hidden_layers takes it.
+    """
+    if place is None or not any(_beside(c) for c in chunks):
+        return chunks
+    rank = {id(c): i for i, c in enumerate(chunks)}
+    order: list = []
+    done: set[int] = set()
+    for c in sorted(chunks, key=place):
+        # place knows the wires, not every dependency: what is above c goes first whatever
+        # its own place is.
+        for i in sorted(rank[a] for a in (_related(c)[0] | {id(c)}) & rank.keys() if a not in done):
+            done.add(id(chunks[i]))
+            order.append(chunks[i])
+    return order
+
+
 def chunks_above(chunk) -> set[int]:
     """The ids of chunk and every chunk upstream of it, cached until the graph changes."""
     return _related(chunk)[0]
@@ -1946,7 +2020,7 @@ def baseline(chunk, layer: Sdf.Layer) -> Sdf.Layer:
 
 
 def finish(chunk, layer: Sdf.Layer, before: Sdf.Layer | None,
-           changed: set[Sdf.Path] | None = None) -> None:
+           changed: set[Sdf.Path] | None = None, place: Callable | None = None) -> None:
     """Hand down what chunk's layer changed since the chunks below last saw it.
 
     Called once the cook is wholly done -- its driven attributes re-authored too -- and
@@ -1955,15 +2029,17 @@ def finish(chunk, layer: Sdf.Layer, before: Sdf.Layer | None,
     Given changed -- what a diff cook's reconcile changed, when nothing else wrote to the
     layer since before was taken (chunk_cook._Writes) -- that is handed down, rather than
     found by comparing every spec of the layer with before a second time.
+
+    Given place (hidden_layers), it is handed to the later branches of a Merge too.
     """
     rec = record(chunk)
     everything = before is None or rec.everything or rec.scene_changed
     rec.everything = True
     rec.scene_changed = False
     if everything:
-        hand_down(chunk, EVERYTHING)
+        hand_down(chunk, EVERYTHING, place)
     else:
-        hand_down(chunk, changed if changed is not None else changed_paths(before, layer))
+        hand_down(chunk, changed if changed is not None else changed_paths(before, layer), place)
     rec.seen = snapshot(layer)
 
 
