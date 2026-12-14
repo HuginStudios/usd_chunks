@@ -91,7 +91,8 @@ output_dir.has_flag(chunk.ChunkFlags.ParamFlags.LABELED)     # False
 
 The flags:
 
-- `OUTPUT`: a computed result. It's hidden in the UI, but other chunks can still read it
+- `OUTPUT`: a computed result. The UI shows it read-only, always with its label, and a
+  number as just the number, with no slider. Other chunks wire from its port or read it
   as `@ChunkName.param@`.
 - `LABELED`: show a label next to the widget.
 - `TRANSIENT`: the value only lives in this session. It isn't saved with the scene and
