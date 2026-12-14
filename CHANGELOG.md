@@ -106,6 +106,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A network saved with an older version of a chunk opens when a param of that chunk has since
+  become a list or a group (a text box turned into rows). The saved value is skipped with a
+  warning; before, the open stopped with an AttributeError and every chunk in the file was lost.
 - Scatter Points places nothing on a surface with no face to place on (a mesh emptied upstream,
   or every face past Max Slope) and says why. Before, it put down the preview grid, or filled
   the emptied mesh's old bounds.
