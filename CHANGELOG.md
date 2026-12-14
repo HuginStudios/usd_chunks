@@ -119,6 +119,10 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- RBD Solver: a flat collider (a CAD glass pane, a label, a leaf card, one flat piece of a
+  convex decomposition) no longer stops the solve. MuJoCo refused the whole model ("mesh has
+  coplanar vertices"); such a collider now collides as a slab of the same outline, a hundredth
+  of its size thick. This holds for jointed links, single bodies and instances.
 - CAD Import leaves out the mesh points no triangle uses and closes up the triangles with no area
   (a sphere's pole, a cone's tip), also those that would have none once scaled to the stage's
   units. NVIDIA's asset validator failed a mesh with such points and warned on such triangles.
