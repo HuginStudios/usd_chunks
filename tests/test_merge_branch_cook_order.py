@@ -105,6 +105,29 @@ def test_an_edit_reaches_a_later_branch_that_reads_it() -> None:
         assert cooks.count("Read") == 1
 
 
+def test_what_is_below_the_merge_cooks_after_a_later_branch_the_edit_reaches() -> None:
+    """The edit's own solve reached Below, Read's cook came after it: Below was always one
+    edit behind."""
+    cooks: list = []
+    with Scene() as scene:
+        made = {}
+        for name, source, target in (("Make", "", "/a"), ("Read", "/a", "/b"), ("Below", "/b", "/c"),
+                                     ("Last", "/c", "/d")):
+            (made[name],) = _step(name, cooks, source=source, target=target).load()
+            scene.add_chunk(made[name])
+        scene.connect(scene.create.merge(made["Make"], made["Read"], name="Merge"), made["Below"])
+        scene.connect(made["Below"], made["Last"])
+        scene.set_output(made["Last"])
+        chunk_cook.cook_all(scene.get_chunks())
+        for size in (10.0, 20.0):
+            cooks.clear()
+            made["Make"].get_param("add").value = size
+            stage = scene.get_stage()
+            assert [stage.GetPrimAtPath(p).GetAttribute("size").Get() - size for p in ("/a", "/b", "/c", "/d")] == [
+                0.0, 1.0, 2.0, 3.0]
+            assert cooks == ["Make", "Read", "Below", "Last"], "each once, and in that order"
+
+
 def test_disabling_a_chunk_reaches_a_later_branch_that_reads_it() -> None:
     cooks: list = []
     with Scene() as scene:

@@ -558,6 +558,12 @@ def _flush() -> None:
                 # new dispatch's, so it never cooked at all.
                 if chunk in _pending:
                     changes = changes + _pending.pop(chunk)[0]
+                    # And something above it is still to cook -- a later branch of a Merge it
+                    # is below, reached from an earlier one (_cook_later_readers): it waits
+                    # for that. Cooked now, it read what that branch made the last time.
+                    if _above_is_pending(chunk):
+                        _pending[chunk] = (changes, was_stale)
+                        continue
                 # Decided here, not when the solve reached it: the chunks above it
                 # have cooked by now (upstream first) and handed down what changed.
                 # A chunk that bakes a frame range is not cooked for a frame change: a new
@@ -594,6 +600,12 @@ def _flush() -> None:
             _solve_deferred.clear()
             for fn in pending:
                 fn()
+
+
+def _above_is_pending(chunk) -> bool:
+    """Whether a chunk upstream of chunk is waiting for the flush's next round."""
+    waiting = {id(c) for c in _pending if c is not chunk and _cooks_now(c)}
+    return bool(waiting) and not waiting.isdisjoint(skip_cook.chunks_above(chunk))
 
 
 @contextmanager
