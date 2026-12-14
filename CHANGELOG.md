@@ -84,6 +84,8 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- Scatter Points: Sampling Tiles fills its tile about four times faster, with the same
+  points. Changing the seed, spacing or scales of a Tiles scatter spent most of its time there.
 - **Breaking:** RBD Solver: two links joined by a joint no longer collide with each other
   where the base is fixed to the world (a motorised robot anchored on its mount) or the joint
   is kept out of the tree (`physics:excludeFromArticulation`), as UsdPhysics says unless the
