@@ -1369,17 +1369,16 @@ class NameSyncedContainer(Generic[ChunkT], chunk_notice.ChunkNoticePropagator):
                 if g not in cm:
                     return None
 
-                if g in cm.maps[0]:
-                    # Found g in first layer, so can look for next entry in the query
-                    idx += 1
+                # The group g names, at this level or below it: a bare name finds a param at any
+                # depth, so a path can start at a group inside another ('rows.1.value' for a list
+                # in a group). Taking only this level's own names never moved on from one below.
+                grp = self._params.get(cm[g])
+                if not grp or not isinstance(grp, ChunkContainerBase):
+                    raise NameError(f"Could not find param {name}. {g} is not a container type parameter")
 
-                    # FInd the parameter matching g and update cm to reflected the parameters own children.
-                    grp = self._params.get(cm.maps[0].get(g))
-                    if not grp or not isinstance(grp, ChunkContainerBase):
-                        raise NameError(f"Could not find param {name}. {g} is not a container type parameter")
-
-                    cm = grp.children._names
-
+                # Then look for the next name among the group's own children.
+                cm = grp.children._names
+                idx += 1
                 g = hierarchy[idx]
 
             if key := cm.get(g):
