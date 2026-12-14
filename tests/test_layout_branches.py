@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import time
 
+import pytest
 from pxr import Sdf, UsdGeom
 from PySide6 import QtWidgets
 
@@ -446,6 +447,60 @@ def test_l_gives_back_the_exec_wire_a_chunk_with_only_param_wires_lost() -> None
         stage, root, prims, chunks = _graph(scene, box)
         assert lift_path in split_long_chains(stage, scene, prims, chunks)
         assert _sources(prims[lift_path]) == [["Box"]]
+
+
+def test_a_chain_read_halfway_by_a_chunk_outside_it_keeps_what_that_chunk_gets() -> None:
+    """Only Tint is shown, and it reaches the chain through a param wire to Lift: Ball, above
+    Lift, is in the scene because of that wire. Moved onto a branch of its own it was lost."""
+    with Scene.new() as scene:
+        ball = scene.create.sphere(name="Ball", prim_path="/geo/ball")
+        box = scene.create.cube(ball, name="Box", prim_path="/geo/box")
+        lift = scene.create.transform(box, name="Lift", primpath_location="/geo/box", ty=3.0)
+        cone = scene.create.sphere(lift, name="Unused", prim_path="/geo/unused")
+        for i in range(3):
+            cone = scene.create.sphere(cone, name=f"Unused{i}", prim_path=f"/geo/unused{i}")
+        tint = scene.create.set_display_color(name="Tint", prim_path=lift.get_param("primpath_location"), color_r=1.0)
+        scene.set_output(tint)
+        stage, root, prims, chunks = _graph(scene, box)
+        engine.recook_active(stage, scene, root, chunks)
+        before = _scene_prims(stage)
+        assert "/geo/ball" in before
+
+        touched = split_long_chains(stage, scene, prims, chunks)
+        engine.recook_active(stage, scene, root, chunks)
+        assert _scene_prims(stage) == before
+        # What comes after Lift is seen by nothing outside the chain, and still splits.
+        assert {Sdf.Path(p).name for p in touched} >= {"Unused0", "Unused1", "Unused2"}
+
+
+@pytest.mark.parametrize("drawn", [True, False], ids=["missing node drawn", "missing node not drawn"])
+def test_a_chain_into_a_chunk_that_is_not_installed_still_feeds_it_once_it_is(tmp_path, drawn) -> None:
+    """The node of a missing chunk type is not drawn, and L did not wire the Merge to it. Only
+    the last branch fed it, and the rest was gone once the chunk was installed."""
+    path, missing = tmp_path / "net.usda", tmp_path / "missing.usda"
+    with Scene.new() as scene:
+        ball = scene.create.sphere(name="Ball0", prim_path="/geo/ball0")
+        for i in range(1, 6):
+            ball = scene.create.sphere(ball, name=f"Ball{i}", prim_path=f"/geo/ball{i}")
+        paint = scene.create.set_display_color(ball, name="Paint", prim_path="/geo/ball5", color_r=1.0)
+        scene.set_output(paint)
+        before = _scene_prims(scene.get_stage())
+        scene.save(str(path))
+    text = path.read_text(encoding="utf-8")
+    assert text.count('"set_display_color"') == 1
+    missing.write_text(text.replace('"set_display_color"', '"not_installed"'), encoding="utf-8")
+
+    with Scene.open(str(missing)) as scene:
+        stage, root, prims, chunks = _graph(scene, next(iter(scene.get_chunks())))
+        nodes = prims if drawn else {p: prim for p, prim in prims.items() if p in chunks}
+        assert len(nodes) < len(prims) or drawn
+        split_long_chains(stage, scene, nodes, chunks)
+        scene.save(str(missing))
+    text = missing.read_text(encoding="utf-8")
+    assert text.count('"not_installed"') == 1
+    path.write_text(text.replace('"not_installed"', '"set_display_color"'), encoding="utf-8")
+    with Scene.open(str(path)) as scene:
+        assert _scene_prims(scene.get_stage()) == before
 
 
 def test_nodes_move_back_when_the_same_change_takes_a_node_away(qapp) -> None:

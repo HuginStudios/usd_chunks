@@ -244,9 +244,12 @@ def _exec_sources(prim: Usd.Prim) -> list[list[str]]:
 
 
 def find_chains(prims: dict, movable: Callable[[str], bool], scope: Iterable[str] | None = None,
-                group_of: Callable[[str], object] | None = None) -> list[list[str]]:
+                group_of: Callable[[str], object] | None = None, kept: Iterable[str] = ()) -> list[list[str]]:
     """The exec chains a split could shorten: runs of movable chunks, each wired only to the
     next, first to last.
+
+    A chunk outside the chain may read one halfway down it through a param, and get what is
+    above that one along with it. That part stays a chain (_read_from_outside).
 
     Args:
         prims: Maps prim path to prim, every node of the graph.
@@ -254,6 +257,7 @@ def find_chains(prims: dict, movable: Callable[[str], bool], scope: Iterable[str
         scope: Only chains of these nodes. None: all.
         group_of: Takes a prim path and returns what it is grouped in (its backdrop); a
             chain does not cross from one to another. None: no groups.
+        kept: Prim paths of chunks to leave in a row with everything above them.
 
     Returns:
         The chains of three or more chunks, each first to last.
@@ -277,6 +281,7 @@ def find_chains(prims: dict, movable: Callable[[str], bool], scope: Iterable[str
         return (ok(up) and ok(down) and only_source.get(down) == up and feeds.get(up) == [down]
                 and (group_of is None or group_of(up) == group_of(down)))
 
+    _, down_of = engine.layout_adjacency(prims)
     chains = []
     for path in sorted(wanted):
         if not ok(path):
@@ -288,8 +293,38 @@ def find_chains(prims: dict, movable: Callable[[str], bool], scope: Iterable[str
         while (nxt := feeds.get(chain[-1])) and len(nxt) == 1 and linked(chain[-1], nxt[0]):
             chain.append(nxt[0])
         if len(chain) >= 3:
+            chain = chain[_read_from_outside(chain, feeds, down_of, set(kept)):]
+        if len(chain) >= 3:
             chains.append(chain)
     return chains
+
+
+def _read_from_outside(chain: list[str], feeds: dict[str, list[str]], down_of: dict[str, set[str]],
+                       kept: set[str]) -> int:
+    """How many of a chain's first chunks must stay in a row, for what reads them elsewhere.
+
+    A chunk whose param is wired to one in the chain is fed by that one and everything above
+    it (chunk_stage.view_cook_list). On branches of their own, the ones above it would no
+    longer feed that chunk, and a view of it would lose them. Not so for a chunk below the
+    end of the chain: the Merge there feeds it every branch.
+    """
+    below = _reach(feeds.get(chain[-1], ()), down_of, avoid="") | set(chain)
+    return max((i + 1 for i, node in enumerate(chain) if node in kept or not down_of.get(node, set()) <= below),
+               default=0)
+
+
+def _feeds_missing(stage: Usd.Stage, prims: dict, chunks: dict) -> set[str]:
+    """The nodes wired into one whose chunk type is not installed.
+
+    That node has no chunk, passes nothing on and may not be drawn (so not in prims). What
+    feeds it must feed it still once the chunk is installed.
+    """
+    found: set[str] = set()
+    for context in {Sdf.Path(path).GetParentPath() for path in prims}:
+        for prim in engine.resolve_graph_nodes(stage, str(context)):
+            if str(prim.GetPath()) not in chunks:
+                found.update(str(c.GetPrimPath()) for attr in prim.GetAttributes() for c in attr.GetConnections())
+    return found
 
 
 # ------------------------------------------------------------------------------------------
@@ -614,8 +649,8 @@ def split_chains(stage: Usd.Stage, scene, prims: dict, chunks: dict, scope: Iter
         return chunk_footprints(chunks[path])
 
     touched: set[str] = set()
-    live = dict(prims)
-    for chain in find_chains(live, movable, scope, group_of):
+    live = {path: prim for path, prim in prims.items() if path in chunks}
+    for chain in find_chains(live, movable, scope, group_of, _feeds_missing(stage, prims, chunks)):
         wires = param_wires(live)
         for wire, to in source_wires(chain, wires, chunks):
             _rewire_param(stage, chunks, wire, to)
