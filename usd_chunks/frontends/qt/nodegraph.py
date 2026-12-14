@@ -2748,11 +2748,9 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
 
     def _update_stale_tooltip(self) -> None:
         if self._failed:
-            problem = chunk_cook.cook_problem(self.chunk)
-            self.setToolTip(problem or (
-                "Its last cook failed or was cancelled, so the nodes below it did not cook.\n"
-                "It cooks again on the next change."
-            ))
+            # As rich text, so a long reason wraps; escaped, as it can hold a <path>.
+            problem = chunk_cook.cook_problem(self.chunk) or "Its last cook failed or was cancelled."
+            self.setToolTip("<qt>" + html.escape(problem).replace("\n", "<br>") + "</qt>")
             return
         self.setToolTip(
             "Needs recook — inputs changed since this last ran. Press Run/Recompute to update it."

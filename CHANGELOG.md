@@ -129,6 +129,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A node whose cook failed says why when you hover over it. It only said that the cook had failed
+  or been cancelled, and the reason went to the console. A node blocked by a missing wire could
+  also keep the text of an earlier failure.
 - **Breaking:** `usdchunks run`, `batch` and `sweep` stop with exit code 1, before writing
   anything, when an override sets nothing: a misspelt chunk or param, a value the param can't
   read, or a list's param named without a row. The error names the chunk and the param. Before,
