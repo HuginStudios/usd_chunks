@@ -73,6 +73,8 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- Scatter Points: Sampling Tiles fills its tile about four times faster, with the same
+  points. Changing the seed, spacing or scales of a Tiles scatter spent most of its time there.
 - Scatter Points: below a drag (a handle, or a slider once sliders drag), each step keeps the
   last layout and drops it onto the ground as it is now, instead of scattering again; the
   release scatters in full. A drag on the scatter's own params still scatters on every step.
