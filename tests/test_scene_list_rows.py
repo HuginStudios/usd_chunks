@@ -9,6 +9,7 @@ from __future__ import annotations
 import pytest
 from pxr import Sdf
 
+from chunk_stubs import register_stub_module
 from usd_chunks import Scene, chunk
 
 
@@ -121,3 +122,30 @@ def test_a_misspelt_row_param_raises_and_adds_no_row(scene) -> None:
         scene.set(sub, **{"imports.0.sublayer_pth": "a.usda"})
 
     assert sub.get_param("imports").size == 0
+
+
+def _rows_in_a_group():
+    """A chunk whose list sits inside a group, as Physics Author's Parts list sits in its Mass group."""
+    def main():
+        c = chunk.Chunk("Rows In A Group")
+        settings = chunk.Group("settings", "Settings")
+        rows = chunk.ListGroup("rows", "Rows")
+        rows.add_param(chunk.Slider("value", "Value", default_value=0.0))
+        settings.add_param(rows)
+        c.add_param(settings)
+        return c
+
+    return register_stub_module(main=main)
+
+
+def test_a_row_of_a_list_inside_a_group_is_set_by_name(scene) -> None:
+    """`rows.1.value` hung when the list was inside a group: the dotted lookup never stepped past a
+    name found below the chunk's own level."""
+    (node,) = _rows_in_a_group().load()
+    scene.add_chunk(node)
+
+    scene.set(node, **{"rows.1.value": 2.5})
+
+    rows = node.get_param("rows")
+    assert rows.size == 2
+    assert rows.get_indexed_param("value", 1).value == 2.5
