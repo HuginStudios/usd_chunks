@@ -13,7 +13,7 @@ import os
 import subprocess
 import pytest
 from chunk_stubs import register_stub_module
-from pxr import Sdf, UsdGeom
+from pxr import Sdf, Tf, Usd, UsdGeom
 
 from usd_chunks import Scene, chunk, chunk_cook, chunk_registry, skip_cook
 from usd_chunks.chunk_flags import ChunkFlags
@@ -620,3 +620,38 @@ def test_finding_what_is_downstream_is_not_a_read_by_the_chunk(tmp_path) -> None
     with Scene.open(path) as scene:
         scatter = next(c for c in scene.get_chunks() if c.name == "Scatter")
         assert skip_cook.record(scatter).looked_up is not None
+
+
+_USDVIEW_LISTENER = """
+def on_change(notice, stage):
+    stage.GetPrimAtPath("/")
+    stage.GetPseudoRoot()
+"""
+
+
+def test_what_the_host_looks_up_during_a_cook_is_not_a_read_by_the_chunk(tmp_path) -> None:
+    """usdview looks the root prim up at every change of the stage, and opening a file cooks
+    on that stage: in usdview each chunk was said to read the whole scene."""
+    path = str(tmp_path / "boxes.usda")
+    with Scene.new() as scene:
+        box = scene.create.cube(name="Box", prim_path="/geo/box")
+        ball = scene.create.sphere(box, name="Ball", prim_path="/geo/ball")
+        scene.set_output(ball)
+        scene.save(path)
+    usdview = {"__name__": "pxr.Usdviewq.rootDataModel"}
+    exec(_USDVIEW_LISTENER, usdview)
+    heard = []
+
+    def listen(notice, stage):
+        heard.append(stage)
+        usdview["on_change"](notice, stage)
+
+    key = Tf.Notice.RegisterGlobally(Usd.Notice.ObjectsChanged, listen)
+    try:
+        with Scene.open(path) as scene:
+            assert heard
+            for chunk in scene.get_chunks():
+                if chunk.name in ("Box", "Ball"):
+                    assert skip_cook.record(chunk).looked_up is not None, chunk.name
+    finally:
+        key.Revoke()

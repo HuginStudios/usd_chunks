@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import logging
 import re
+import sys
 import weakref
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
@@ -697,7 +698,28 @@ def _watch_for(stage) -> _Watch | None:
     if not _watches or _unwatched:
         return None
     watch = _watches[-1]
-    return watch if any(stage == watched for watched in watch.stages) else None
+    if not any(stage == watched for watched in watch.stages):
+        return None
+    return None if watch.scene and _a_listener_asks() else watch
+
+
+#: Modules that listen to the scene's stage and look things up on it when it changes.
+_LISTENERS = ("pxr.Usdviewq", "usd_chunks.frontends", "usd_chunks.hosts", "usd_chunks.autosave",
+              "usd_chunks.chunk_undo")
+
+
+def _a_listener_asks() -> bool:
+    """Whether the lookup being made is a listener's, called by a change the cook just made.
+
+    A first cook runs on the scene's own stage, the one the host listens to: usdview looks
+    the root prim up at every change, and each chunk cooked under it read the whole scene.
+    """
+    frame = sys._getframe(2)
+    while frame is not None and frame.f_code is not _execute.__code__:
+        if str(frame.f_globals.get("__name__")).startswith(_LISTENERS):
+            return True
+        frame = frame.f_back
+    return False
 
 
 def open_for_reading(root: Sdf.Layer, context: Ar.ResolverContext | None = None) -> Usd.Stage:
