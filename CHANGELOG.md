@@ -119,6 +119,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A script setting one row of a list that sits inside a group (`scene.set(node, **{"rows.1.value":
+  2.5})`) no longer hangs. Finding a param by a dotted path looped forever when the path started at
+  a group below the chunk's own level.
 - RBD Solver: a flat collider (a CAD glass pane, a label, a leaf card, one flat piece of a
   convex decomposition) no longer stops the solve. MuJoCo refused the whole model ("mesh has
   coplanar vertices"); such a collider now collides as a slab of the same outline, a hundredth
