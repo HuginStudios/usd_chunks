@@ -106,6 +106,10 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A readout in a graph node fits its text. One already set when the node was built (a chunk
+  that cooked while the network opened) kept the height its text needed at the narrow width it
+  was first laid out at: a tall empty block round a few lines. It now shrinks when it gets
+  wider or its text shorter.
 - A param hidden on its own inside an open group (a box a menu shows only for some choices)
   has no port on its graph node unless it is wired. It had one parked at the middle of the
   group: a stray dot beside whichever row sat there. A wired one sits on its group's header,
