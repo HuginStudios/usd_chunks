@@ -1994,7 +1994,11 @@ class LabeledWidget(QtWidgets.QWidget):
         # makes at construction does the full attribute-and-event work to arrive at the
         # state the widget was already in. Every one of these rows starts visible, so on
         # a load that was one wasted call per param.
-        if hidden != self.isHidden():
+        # Only that show is skipped, never a hide. A row built while its container is on
+        # screen -- a folded group builds its rows when it is first opened -- reports
+        # isHidden() until its layout shows it, so comparing alone skipped the hide and the
+        # layout then showed a hidden param. Hiding a row already hidden returns at once.
+        if hidden or self.isHidden():
             self.setHidden(hidden)
         # A field that hides itself when built (a LineEdit applies its state then) may never
         # hear that it was shown again: a list row's own param, hidden after the rows were

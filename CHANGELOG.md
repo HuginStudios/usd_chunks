@@ -109,6 +109,9 @@ This file starts with the first release; development before that is in the commi
 - Scatter Points places nothing on a surface with no face to place on (a mesh emptied upstream,
   or every face past Max Slope) and says why. Before, it put down the preview grid, or filled
   the emptied mesh's old bounds.
+- A hidden param in a folded group stays hidden when the group is first opened. Before,
+  opening it showed every param hidden in it, such as Scatter Points' Proxy Share under
+  Viewport Proxy while Proxy is Off.
 - Noise Field, Proximity Field and Height Field say when their Primvar is not a name USD can
   use (a space, a slash, a leading digit). The cook raised a USD error instead.
 - Scatter Points cooks again when a prototype built in the same network changes, such as a
