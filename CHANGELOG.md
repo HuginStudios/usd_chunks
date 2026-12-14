@@ -11,6 +11,10 @@ This file starts with the first release; development before that is in the commi
 
 ### Added
 
+- CAD Import: Origin. Bottom Middle moves the assembly so the middle of its base sits on the
+  location's origin (along the stage's up axis), as a SimReady asset has it; Centre uses the
+  middle of its bounds. As In File, the default, keeps the CAD file's origin as before. A part
+  drawn metres from its file's origin made a rigid body Newton's MuJoCo Warp could not step.
 - RBD Solver honours UsdPhysics collision filtering: `physics:collisionEnabled` on a collider
   (it touches nothing and adds no mass) and on a joint between two links,
   `PhysicsFilteredPairsAPI`, and `PhysicsCollisionGroup` with its filtered, inverted and
