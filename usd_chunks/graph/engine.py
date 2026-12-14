@@ -37,7 +37,7 @@ from usd_chunks import chunk_core as core
 from usd_chunks import chunk_utils
 from usd_chunks import chunk_naming, chunk_registry
 from usd_chunks.chunk_flags import ChunkFlags
-from usd_chunks.graph import backdrops, branches
+from usd_chunks.graph import backdrops
 from usd_chunks.graph import layout as chunk_graph_layout
 from usd_chunks import chunk_stage
 
@@ -1932,34 +1932,6 @@ def layout_anchor(prims: dict, size_of):
                 return height / 2
         return min(chunk_graph_layout.ANCHOR, height / 2)
     return anchor
-
-
-def split_long_chains(stage: Usd.Stage, scene, prims: dict, chunks: dict, seeds=None, is_locked=None,
-                      group_of=None, nest=None) -> set[str]:
-    """Rewire the long exec chains a layout pass reaches as short branches into a Merge.
-
-    What L does before it lays out (branches.split_chains): the scene cooks the same, the
-    chains are shorter. The caller recooks the context afterwards, as after any rewire.
-
-    Args:
-        stage: The stage to author on.
-        scene: The scene the chunks live in.
-        prims: Maps prim path to prim, every node of the graph.
-        chunks: Maps prim path to live chunk.
-        seeds: As for layout_graph: only the chains of these nodes and what they connect to.
-        is_locked: Takes a prim path and returns whether its node must not change.
-        group_of: Takes a prim path and returns the backdrop it sits in; a chain is not
-            split across backdrops.
-        nest: The context a new Merge goes into, from `nest_target`.
-
-    Returns:
-        Prim paths of every chunk whose wiring changed, the Merges' included.
-    """
-    if scene is None or not prims:
-        return set()
-    node_ids, _, _ = _layout_scope(prims, seeds)
-    return branches.split_chains(stage, scene, prims, chunks, scope=node_ids, is_locked=is_locked,
-                                 group_of=group_of, nest=nest)
 
 
 def layout_reach(prims: dict, seeds=None) -> list[str]:

@@ -6,14 +6,22 @@ from __future__ import annotations
 
 import time
 
-from pxr import Sdf
+from pxr import Sdf, UsdGeom
 from PySide6 import QtWidgets
 
-from usd_chunks import Scene, chunk_naming, chunk_stage
+from usd_chunks import Scene, chunk_naming, chunk_stage, skip_cook
 from usd_chunks.chunk_flags import ChunkFlags
 from usd_chunks.frontends.qt.nodegraph import ChunkGraphScene, ChunkGraphView
-from usd_chunks.graph import engine
-from usd_chunks.graph.branches import Footprints, columns, merged_runs, plan_runs, split_at, worth_splitting
+from usd_chunks.graph import branches, engine
+from usd_chunks.graph.branches import (
+    Footprints,
+    columns,
+    merged_runs,
+    plan_runs,
+    split_at,
+    split_long_chains,
+    worth_splitting,
+)
 from usd_chunks.graph.layout import layout_positions
 
 SIZE = (100.0, 50.0)
@@ -220,7 +228,7 @@ def test_l_splits_a_long_chain_into_branches_that_cook_the_same(tmp_path) -> Non
         stage, root, prims, chunks = _graph(scene, box)
         before = _scene_prims(stage)
 
-        touched = engine.split_long_chains(stage, scene, prims, chunks)
+        touched = split_long_chains(stage, scene, prims, chunks)
         assert touched
         engine.recook_active(stage, scene, root, chunks)
         assert _scene_prims(stage) == before
@@ -237,7 +245,7 @@ def test_l_splits_a_long_chain_into_branches_that_cook_the_same(tmp_path) -> Non
         assert _sources(by_name["Output"]) == [[merges[0].GetName()]]
 
         # Pressing L again changes nothing more.
-        assert engine.split_long_chains(stage, scene, prims, chunks) == set()
+        assert split_long_chains(stage, scene, prims, chunks) == set()
 
         # And it still cooks the same once saved and opened again.
         path = str(tmp_path / "split.usda")
@@ -258,7 +266,7 @@ def test_a_chain_into_a_merge_slot_gives_that_slot_its_branches() -> None:
         stage, root, prims, chunks = _graph(scene, a)
         before = _scene_prims(stage)
 
-        touched = engine.split_long_chains(stage, scene, prims, chunks)
+        touched = split_long_chains(stage, scene, prims, chunks)
         engine.recook_active(stage, scene, root, chunks)
         assert touched
         assert _scene_prims(stage) == before
@@ -277,14 +285,14 @@ def test_a_chain_of_chunks_that_build_on_each_other_is_left_alone() -> None:
         turn = scene.create.transform(up, primpath_location="/geo/box", ry=30.0)
         scene.set_output(scene.create.set_display_color(turn, prim_path="/geo/box", color_g=1.0))
         stage, _root, prims, chunks = _graph(scene, box)
-        assert engine.split_long_chains(stage, scene, prims, chunks) == set()
+        assert split_long_chains(stage, scene, prims, chunks) == set()
 
 
 def test_split_and_layout_leave_no_wire_running_backwards() -> None:
     with Scene.new() as scene:
         box = _build(scene)
         stage, _root, prims, chunks = _graph(scene, box)
-        engine.split_long_chains(stage, scene, prims, chunks)
+        split_long_chains(stage, scene, prims, chunks)
         stage, _root, prims, chunks = _graph(scene, box)
         placed = engine.layout_graph(prims, lambda p: (250.0, 90.0), lambda p: engine.graph_position(prims[p]))
         up_of, _ = engine.layout_adjacency(prims)
@@ -359,7 +367,7 @@ def test_param_wires_and_exec_wires_go_back_to_their_source(tmp_path, caplog) ->
         stage, root, prims, chunks = _graph(scene, box)
         before = _scene_prims(stage)
 
-        assert engine.split_long_chains(stage, scene, prims, chunks)
+        assert split_long_chains(stage, scene, prims, chunks)
         engine.recook_active(stage, scene, root, chunks)
         assert _scene_prims(stage) == before
 
@@ -376,7 +384,7 @@ def test_param_wires_and_exec_wires_go_back_to_their_source(tmp_path, caplog) ->
         merge = next(p for p in prims.values() if chunk_stage.is_merge_prim(p))
         assert _sources(merge) == [["Lamp"], ["Turn"], ["Paint"], ["Lift"]]
 
-        assert engine.split_long_chains(stage, scene, prims, chunks) == set()
+        assert split_long_chains(stage, scene, prims, chunks) == set()
         path = str(tmp_path / "wired.usda")
         scene.save(path)
     with Scene.open(path) as scene:
@@ -393,7 +401,6 @@ def test_a_param_that_does_more_than_pass_a_value_on_is_not_rewired() -> None:
         scene.set(paint, prim_path="@Lift.primpath_location@")
         scene.set(turn, primpath_location="/geo/box")  # typed, not wired
         stage, _root, prims, chunks = _graph(scene, box)
-        from usd_chunks.graph import branches
         chain = branches.find_chains(prims, lambda p: p in chunks and branches.is_movable(chunks[p]))[0]
         wires = branches.param_wires(prims)
         found = {(w.node.rsplit("/", 1)[-1], to.source.rsplit("/", 1)[-1])
@@ -402,7 +409,6 @@ def test_a_param_that_does_more_than_pass_a_value_on_is_not_rewired() -> None:
 
 
 def _ty(stage) -> float:
-    from pxr import UsdGeom
     xf = UsdGeom.Xformable(stage.GetPrimAtPath("/geo/box"))
     return xf.ComputeLocalToWorldTransform(0).ExtractTranslation()[1]
 
@@ -410,7 +416,6 @@ def _ty(stage) -> float:
 def test_a_param_wire_alone_puts_its_source_above_it_after_reopen(tmp_path, caplog) -> None:
     """Live a param wire was a dependency (reconcile_dag_dependencies); reopened it was not,
     and Lift, wired to Box by its prim path alone, was blocked from the box it moves."""
-    from usd_chunks import skip_cook
     with Scene.new() as scene:
         box = scene.create.cube(name="Box", prim_path="/geo/box")
         lift = scene.create.transform(box, name="Lift", primpath_location=box.get_param("prim_path"), ty=3.0)
@@ -435,9 +440,29 @@ def test_l_gives_back_the_exec_wire_a_chunk_with_only_param_wires_lost() -> None
     with Scene.new() as scene:
         box, lift, paint, turn = _wired_chain(scene)
         stage, root, prims, chunks = _graph(scene, box)
-        assert engine.split_long_chains(stage, scene, prims, chunks)
+        assert split_long_chains(stage, scene, prims, chunks)
         lift_path = chunk_stage.get_chunk_prim_path(lift)
         engine._clear_connections(stage, prims[lift_path].GetAttribute(chunk_naming.EXEC_INPUT))
         stage, root, prims, chunks = _graph(scene, box)
-        assert lift_path in engine.split_long_chains(stage, scene, prims, chunks)
+        assert lift_path in split_long_chains(stage, scene, prims, chunks)
         assert _sources(prims[lift_path]) == [["Box"]]
+
+
+def test_nodes_move_back_when_the_same_change_takes_a_node_away(qapp) -> None:
+    """Undoing L removes the Merge and puts every other node back in one change. The graph
+    rebuilt for the Merge and left the rest where L had put them."""
+    with Scene() as scene:
+        box = _build(scene)
+        stage = scene.get_stage()
+        graph = ChunkGraphScene()
+        try:
+            graph.build(stage, scene, box.get_context())
+            QtWidgets.QApplication.processEvents()
+            node = next(n for n in graph._nodes.values() if n.chunk is box)
+            gone = next(n for n in graph._nodes.values() if n.chunk.name == "Lamp").prim
+            with Sdf.ChangeBlock():
+                node.prim.GetAttribute("ui:nodegraph:node:pos").Set((700.0, -300.0))
+                gone.SetActive(False)
+            assert (node.pos().x(), node.pos().y()) == (700.0, 300.0)
+        finally:
+            graph.deleteLater()

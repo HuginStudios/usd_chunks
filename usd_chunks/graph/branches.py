@@ -41,6 +41,7 @@ from pxr import Sdf, Usd
 from usd_chunks import chunk_naming, chunk_registry, chunk_stage, chunk_utils, skip_cook
 from usd_chunks.chunk_flags import ChunkFlags
 from usd_chunks.chunk_naming import CHUNKS_ROOT
+from usd_chunks.graph import engine
 
 logger = logging.getLogger(__name__)
 
@@ -302,7 +303,6 @@ def _set_exec_source(stage: Usd.Stage, scene, node: str, source: str | None) -> 
         return
     attr = stage.GetPrimAtPath(Sdf.Path(node)).GetAttribute(chunk_naming.EXEC_INPUT)
     if attr and attr.IsValid() and attr.GetConnections():
-        from usd_chunks.graph import engine  # engine imports this module
         engine._clear_connections(stage, attr)
 
 
@@ -325,7 +325,6 @@ def _write_slots(stage: Usd.Stage, scene, merge: str, slots: list[list[str]]) ->
                                      input_name=chunk_naming.exec_input_name(index), append=n > 0)
     for attr in chunk_naming.iter_exec_inputs(stage.GetPrimAtPath(Sdf.Path(merge))):
         if chunk_naming.exec_input_index(attr.GetName()) >= len(slots) and attr.GetConnections():
-            from usd_chunks.graph import engine  # engine imports this module
             engine._clear_connections(stage, attr)
 
 
@@ -406,7 +405,6 @@ def split_chain(stage: Usd.Stage, scene, prims: dict, chain: list[str], runs: li
     if into_merge is None and len(tails) == 1:
         merge = tails[0]  # one branch left: it takes the chain's place, no Merge needed
     elif into_merge is None:
-        from usd_chunks.graph import engine  # engine imports this module
         module = chunk_registry.ChunkRegistry().get_chunk_module(engine.MERGE_MODULE)
         if module is None:
             logger.warning("No Merge chunk is registered; the chain is left as it is")
@@ -526,7 +524,6 @@ def source_wires(chain: list[str], wires: dict[str, list[ParamWire]], chunks: di
 
 def _rewire_param(stage: Usd.Stage, chunks: dict, wire: ParamWire, to: ParamWire) -> None:
     """Point a param wire at another source: its connection and its expression."""
-    from usd_chunks.graph import engine  # engine imports this module
     attr = stage.GetPrimAtPath(Sdf.Path(wire.node)).GetAttribute(wire.attr)
     home = chunk_utils.get_attr_home_layer(attr) or chunk_utils.get_bookkeeping_layer(stage, chunks.get(wire.node))
     with Usd.EditContext(stage, home):
@@ -567,8 +564,6 @@ def restore_exec_wires(stage: Usd.Stage, scene, prims: dict, chunks: dict, movab
     Returns:
         Prim paths of the chunks given an exec wire.
     """
-    from usd_chunks.graph import engine  # engine imports this module
-
     group_of = group_of or (lambda path: str(Sdf.Path(path).GetParentPath()))
     up_of, down_of = engine.layout_adjacency(prims)
     wires = param_wires(prims)
@@ -644,3 +639,30 @@ def split_chains(stage: Usd.Stage, scene, prims: dict, chunks: dict, scope: Iter
             live[split.merge] = merge_prim
     touched |= restore_exec_wires(stage, scene, live, chunks, movable, scope, group_of)
     return touched
+
+
+def split_long_chains(stage: Usd.Stage, scene, prims: dict, chunks: dict, seeds=None, is_locked=None,
+                      group_of=None, nest=None) -> set[str]:
+    """Rewire the long exec chains a layout pass reaches as short branches into a Merge.
+
+    What L does before it lays out (split_chains): the scene cooks the same, the
+    chains are shorter. The caller recooks the context afterwards, as after any rewire.
+
+    Args:
+        stage: The stage to author on.
+        scene: The scene the chunks live in.
+        prims: Maps prim path to prim, every node of the graph.
+        chunks: Maps prim path to live chunk.
+        seeds: As for engine.layout_graph: only the chains of these nodes and what they connect to.
+        is_locked: Takes a prim path and returns whether its node must not change.
+        group_of: Takes a prim path and returns the backdrop it sits in; a chain is not
+            split across backdrops.
+        nest: The context a new Merge goes into, from `engine.nest_target`.
+
+    Returns:
+        Prim paths of every chunk whose wiring changed, the Merges' included.
+    """
+    if scene is None or not prims:
+        return set()
+    return split_chains(stage, scene, prims, chunks, scope=engine.layout_reach(prims, seeds), is_locked=is_locked,
+                        group_of=group_of, nest=nest)

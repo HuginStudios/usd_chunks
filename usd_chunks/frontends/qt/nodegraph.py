@@ -27,6 +27,7 @@ from usd_chunks import chunk_widget_api
 from usd_chunks import chunk_registry
 from usd_chunks import chunk_scene
 from usd_chunks.graph import backdrops
+from usd_chunks.graph import branches as chunk_branches
 from usd_chunks.graph import engine as chunk_graph
 from usd_chunks.graph import layout as chunk_graph_layout
 from usd_chunks import chunk_utils
@@ -3712,7 +3713,7 @@ class ChunkGraphScene(QtWidgets.QGraphicsScene):
 
     def split_long_chains(self, seed_paths: list[str] | None, nest=None) -> set[str]:
         """Rewire the long exec chains a layout would reach as short branches into a Merge
-        (chunk_graph.split_long_chains). The scene cooks the same.
+        (chunk_branches.split_long_chains). The scene cooks the same.
 
         Returns:
             Prim paths of every chunk whose wiring changed; the caller redraws and recooks.
@@ -3728,7 +3729,7 @@ class ChunkGraphScene(QtWidgets.QGraphicsScene):
                 header = self._node_header_rect(node)
                 holder[path] = self._smallest_backdrop_holding(
                     lambda o, h=header: backdrops.node_inside(o.rect(), h))
-        return chunk_graph.split_long_chains(
+        return chunk_branches.split_long_chains(
             self._stage, scene, prims, chunks, seeds=seed_paths,
             is_locked=lambda path: self._nodes[path]._locked,
             group_of=holder.get, nest=nest)
@@ -3861,6 +3862,13 @@ class ChunkGraphScene(QtWidgets.QGraphicsScene):
         ):
             self._fed_outputs_index = None
         self._retrace_if_selection_resynced(notice)
+        # Before the rebuild below, which keeps a node where it is: undoing an auto-layout
+        # takes away the Merge it made and moves the other nodes back in one change.
+        for path in notice.GetChangedInfoOnlyPaths():
+            if path.IsPropertyPath() and path.name == "ui:nodegraph:node:pos":
+                node = self._nodes.get(str(path.GetPrimPath()))
+                if node:
+                    node._apply_usd_pos(node.prim)
         # A prim-level resync under our chunks root means a chunk was added/removed/enabled/
         # disabled. Rebuild the whole graph from scratch -- only active chunks survive --
         # instead of editing nodes in place around expired or inactive prims. Property-level
@@ -3899,12 +3907,7 @@ class ChunkGraphScene(QtWidgets.QGraphicsScene):
                 if item.changed_in(notice):
                     item.refresh()
         for path in notice.GetChangedInfoOnlyPaths():
-            if path.IsPropertyPath() and path.name == "ui:nodegraph:node:pos":
-                prim_path = str(path.GetPrimPath())
-                node = self._nodes.get(prim_path)
-                if node:
-                    node._apply_usd_pos(node.prim)
-            elif path.IsPropertyPath() and path.name == "ui:nodegraph:node:size":
+            if path.IsPropertyPath() and path.name == "ui:nodegraph:node:size":
                 node = self._nodes.get(str(path.GetPrimPath()))
                 if node:
                     node._apply_usd_size()
