@@ -11,6 +11,13 @@ This file starts with the first release; development before that is in the commi
 
 ### Added
 
+- RBD Solver honours UsdPhysics collision filtering: `physics:collisionEnabled` on a collider
+  (it touches nothing and adds no mass) and on a joint between two links,
+  `PhysicsFilteredPairsAPI`, and `PhysicsCollisionGroup` with its filtered, inverted and
+  merged groups. The same USD now collides the same way here as in PhysX and Newton. Up to
+  30 collision groups among the colliders of one solve. A collision prim is built as one
+  body, so a filtered pair or a group naming only some of the colliders under it is ignored,
+  with a warning.
 - Scatter Points: Rules Per Row. Turn it on and each Prototypes row gets Fields, a slope band,
   its own Spacing, and Keep Away From / Stay Near the rows above it. A row with a rule is
   placed in a pass of its own, so one Scatter Points can lay out every layer of an island.
@@ -73,6 +80,12 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- **Breaking:** RBD Solver: two links joined by a joint no longer collide with each other
+  where the base is fixed to the world (a motorised robot anchored on its mount) or the joint
+  is kept out of the tree (`physics:excludeFromArticulation`), as UsdPhysics says unless the
+  joint's `physics:collisionEnabled` is true. MuJoCo already parted a body from its parent
+  everywhere else. To keep a pair colliding, set `physics:collisionEnabled = true` on their
+  joint.
 - Scatter Points: below a drag (a handle, or a slider once sliders drag), each step keeps the
   last layout and drops it onto the ground as it is now, instead of scattering again; the
   release scatters in full. A drag on the scatter's own params still scatters on every step.
@@ -109,6 +122,35 @@ This file starts with the first release; development before that is in the commi
 - A script setting one row of a list that sits inside a group (`scene.set(node, **{"rows.1.value":
   2.5})`) no longer hangs. Finding a param by a dotted path looped forever when the path started at
   a group below the chunk's own level.
+- RBD Solver: a flat collider (a CAD glass pane, a label, a leaf card, one flat piece of a
+  convex decomposition) no longer stops the solve. MuJoCo refused the whole model ("mesh has
+  coplanar vertices"); such a collider now collides as a slab of the same outline, a hundredth
+  of its size thick. This holds for jointed links, single bodies and instances.
+- CAD Import leaves out the mesh points no triangle uses and closes up the triangles with no area
+  (a sphere's pole, a cone's tip), also those that would have none once scaled to the stage's
+  units. NVIDIA's asset validator failed a mesh with such points and warned on such triangles.
+  A part with a pole now gets its `st` per face corner (`faceVarying`), so the texture round the
+  pole stays as it was. A flat sliver with no two corners on one spot is dropped, not closed up.
+- A Transform made by a script with a pivot and a rotation turns about that pivot. Before, the
+  pivot was taken as a move and translate shifted to make up for it: inside `chunk.change_block()`
+  always, and outside it whenever a translate axis was left out. A part drawn 7.7 m from its
+  origin landed 10 m away.
+- Moving a Transform's pivot right after reopening a saved scene, or after Reload Chunks, keeps
+  the prim in place, with the pivot slider, the pivot handle or Center Pivot. Before, with the
+  open cache on (the default), the move started from a zero pivot instead of the saved one and
+  the prim jumped.
+- A readout in a graph node fits its text. One already set when the node was built (a chunk
+  that cooked while the network opened) kept the height its text needed at the narrow width it
+  was first laid out at: a tall empty block round a few lines. It now shrinks when it gets
+  wider or its text shorter.
+- A param hidden on its own inside an open group (a box a menu shows only for some choices)
+  has no port on its graph node unless it is wired. It had one parked at the middle of the
+  group: a stray dot beside whichever row sat there. A wired one sits on its group's header,
+  or at the top of the body when it is in no group. It, and a param in a folded group, now
+  gets its port however it was wired (a script, an expression, a paste); before, such a wire
+  could go undrawn.
+- A node's ports rebuilt while the graph is zoomed far out (a menu showing a box, a wire made
+  from a script) are no longer lost. Before, they stayed gone after zooming back in.
 - Scatter Points places nothing on a surface with no face to place on (a mesh emptied upstream,
   or every face past Max Slope) and says why. Before, it put down the preview grid, or filled
   the emptied mesh's old bounds.
