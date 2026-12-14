@@ -77,6 +77,10 @@ This file starts with the first release; development before that is in the commi
 - Pose Articulation's Max Force caps each joint motor it targets
   (`drive:<axis>:physics:maxForce`): how hard a gripper squeezes. 0, the default, keeps what
   is authored upstream.
+- `usdchunks run`, `batch` and `sweep` set one row of a list the way a script does:
+  `Chunk.list.<row>.param=value`, rows counted from 0
+  (`Label.labels.0.label_values=chair`, `Scatter.prototypes.1.proto_path=/bush`). A row past
+  the end grows the list, as `scene.set` does.
 
 ### Changed
 
@@ -119,6 +123,12 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- **Breaking:** `usdchunks run`, `batch` and `sweep` stop with exit code 1, before writing
+  anything, when an override sets nothing: a misspelt chunk or param, a value the param can't
+  read, or a list's param named without a row. The error names the chunk and the param. Before,
+  the run printed `Param not found` and cooked the saved value, and
+  `Label.labels.label_values=x` set no row and printed nothing at all. A job that passed an
+  override its network doesn't have now fails: fix or drop the override the error names.
 - A network saved with an older version of a chunk opens when a param of that chunk has since
   become a list or a group (a text box turned into rows). The saved value is skipped with a
   warning; before, the open stopped with an AttributeError and every chunk in the file was lost.
