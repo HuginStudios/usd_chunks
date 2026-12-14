@@ -771,7 +771,13 @@ class ChunkContainerWidgetBase(Generic[GroupT]):
 
         self.param_widgets[param.get_hash()] = widget
 
-        if param.has_flag(ChunkFlags.ParamFlags.LABELED):
+        # An output is always named: it is a result to read, and a greyed field with no name
+        # reads as a broken control. Most outputs are declared with flags=OUTPUT alone, which
+        # replaces the LABELED a Slider has by default. Not a Label, whose label is already its
+        # placeholder text, nor a part of an output vector, which the vector names.
+        names_output = (is_output and t != ChunkFlags.ParamType.LABEL
+                        and not isinstance(self.group, ChunkVectorBase))
+        if param.has_flag(ChunkFlags.ParamFlags.LABELED) or names_output:
             layout.add_widget(widget, param.get_label())
         else:
             layout.add_widget(widget)

@@ -116,6 +116,10 @@ This file starts with the first release; development before that is in the commi
   prototype: spacing for the wrong size, and a stale triangle count.
 - Scatter Points labels the two numbers it reports, Instances Made and Prototypes Used. Its
   node ended in two bare sliders, and nothing said what they were.
+- Every output param (`ParamFlags.OUTPUT`) shows its label on the Params tab and on its node,
+  and a number output shows as just the number. Most outputs, such as CAD Import's Parts Out
+  and Poly Reduce's Triangles Out, came with no label and showed as a greyed slider stuck
+  near 0, which read like a broken control.
 - A network cooks the same after you save and open it again. A float param is saved at
   32 bits, so 0.47 came back from the file as 0.4699999988, and noise, cliffs and scatters
   moved after a reopen. A value read back is now the shortest decimal that is the same
