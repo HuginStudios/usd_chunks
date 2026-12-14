@@ -462,6 +462,31 @@ def _set_failed(chunk, failed: bool) -> None:
             chunk.unset_state(flag)
 
 
+#: The longest reason kept for a failed cook: USD's own errors can run to pages.
+_MAX_PROBLEM = 600
+
+
+def _fail(chunk, problem: str | None) -> None:
+    """Mark chunk's cook as failed, with why: the node reads it as the mark changes."""
+    if chunk.has_state(ChunkFlags.State.FAILED) and cook_problem(chunk) != problem:
+        # Failed already, for another reason: cleared first, so the node hears of it.
+        _set_failed(chunk, False)
+    chunk._cook_problem = problem
+    _set_failed(chunk, True)
+
+
+def _why(error: Exception) -> str:
+    """What a node says about the error its cook raised."""
+    if isinstance(error, CookCancelled):
+        why = "Its last cook was cancelled."
+    else:
+        text = str(error).strip() or type(error).__name__
+        if len(text) > _MAX_PROBLEM:
+            text = text[:_MAX_PROBLEM].rstrip() + "…"
+        why = f"Its last cook failed: {text}"
+    return f"{why}\n\nThe nodes below it did not cook. It cooks again on the next change."
+
+
 @contextmanager
 def solving():
     """Around one solve: the outermost one, outside a batch, flushes what it left pending.
@@ -750,9 +775,9 @@ def cook(chunk, layer_of: Callable, stamp: Callable) -> bool:
         with key_bake.inputs_sampled(chunk):
             _run(chunk, stage, ctx, execute, layer_of, stamp)
     except Exception as e:
-        _set_failed(chunk, True)
         below = chunk_scheduler.downstream_closure(chunk.get_dag_node())
         if not isinstance(e, CookBlocked):
+            _fail(chunk, _why(e))
             _below_failed.update(below)
             raise
         # The chunks below it wait out the pass; it does not.
@@ -763,10 +788,10 @@ def cook(chunk, layer_of: Callable, stamp: Callable) -> bool:
         # A script's chunk not wired yet (chunk_scene.place) keeps quiet, and is not marked
         # as having said so: if it is still blocked once wired, that cook says it.
         pending = getattr(chunk, "_wiring_pending", False)
-        if not pending and (chunk not in _blocked or getattr(chunk, "_cook_problem", None) != str(e)):
+        if not pending and (chunk not in _blocked or cook_problem(chunk) != str(e)):
             logger.warning("%s is blocked: %s", chunk.name, e)
         _blocked.add(chunk)
-        chunk._cook_problem = None if pending else str(e)
+        _fail(chunk, None if pending else str(e))
         # It shows nothing: what the cook made without the prim it could not see -- a
         # Scatter's fallback ground -- is not its result.
         if ctx is not None and ctx.anonymous:
@@ -819,8 +844,7 @@ def _chunks_below(chunk) -> list:
 
 
 def _mark_not_cooked(chunk, blocker) -> None:
-    _set_failed(chunk, True)
-    chunk._cook_problem = f"Not cooked: {blocker.name} above it is blocked."
+    _fail(chunk, f"Not cooked: {blocker.name} above it is blocked.")
     chunk._blocked_by = weakref.ref(blocker)
 
 
