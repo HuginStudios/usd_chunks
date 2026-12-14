@@ -10183,8 +10183,17 @@ def _load_wire_inputs(prim: Usd.Prim, chunk: core.ChunkBase) -> None:
                 _restore_row_expressions(attr, parent, template_name)
             continue
 
-        if param := chunk.get_param(param_path):
-            param._connect_param_attr(attr)
+        param = chunk.get_param(param_path)
+        if param is None:
+            continue
+        if not hasattr(param, "_connect_param_attr"):
+            # Saved by an older version of the chunk, where this name was a value: a text param
+            # that became a list of rows. There is no value to put it in, and it must not stop
+            # the open (every chunk in the file would be lost, not only this one).
+            logger.warning("%s: skipped the saved value of %s, which is a %s in this version of the chunk",
+                           chunk.name, name, "list" if isinstance(param, core.ChunkListGroupBase) else "group")
+            continue
+        param._connect_param_attr(attr)
 
 
 def _with_their_groups(chunks) -> list[core.ChunkBase]:

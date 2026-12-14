@@ -808,6 +808,46 @@ def _clashes(pts, rad, side, a, b):
     return (diff ** 2).sum(axis=1) < (rad[a] + rad[b]) ** 2
 
 
+class _Taken:
+    """The cells of a tile where no candidate can be kept any more: every point of one is closer
+    to a kept point than the two radii, however small the candidate. A fill looks there first,
+    so most of its candidates cost one lookup and never reach a tree."""
+
+    def __init__(self, side, r_lo):
+        # Cells half the smallest radius across: the part of a disc they miss is thin.
+        self._wide = int(np.clip(math.ceil(2.0 * side / max(r_lo, 1e-9)), 1, 2048))
+        self._cell = side / self._wide
+        self._r_lo = r_lo
+        self._grid = np.zeros(self._wide * self._wide, dtype=bool)
+
+    def cells(self, pts):
+        at = np.minimum((pts / self._cell).astype(np.int64), self._wide - 1)
+        return at[:, 0] * self._wide + at[:, 1]
+
+    def __getitem__(self, cells):
+        return self._grid[cells]
+
+    def add(self, pts, rad):
+        """Mark the cells wholly inside the discs (*rad* + the smallest radius) round *pts*,
+        across the tile's edges too."""
+        if not len(pts):
+            return
+        reach = (rad + self._r_lo) * (1.0 - 1e-9)
+        most = min(int(math.ceil(float(reach.max()) / self._cell)), self._wide // 2)
+        step = np.arange(-most, most + 1)
+        home = np.floor(pts / self._cell).astype(np.int64)
+        run = max(1, (1 << 21) // len(step) ** 2)
+        for start in range(0, len(pts), run):
+            sel = slice(start, start + run)
+            # Per axis, from the point to the far side of each cell round it.
+            near = (home[sel, :, None] + step) * self._cell - pts[sel, :, None]
+            far = np.maximum(np.abs(near), np.abs(near + self._cell)) ** 2
+            p, i, j = np.nonzero(far[:, 0, :, None] + far[:, 1, None, :] < reach[sel, None, None] ** 2)
+            ci = (home[sel][p, 0] + step[i]) % self._wide
+            cj = (home[sel][p, 1] + step[j]) % self._wide
+            self._grid[ci * self._wide + cj] = True
+
+
 def _darts_fill(pts, rad, side, reach, cKDTree):
     """Which candidates a darts fill keeps, taken in draw order: each is kept if it clears
     every one kept before it by both radii. *reach* is the farthest any two can clash.
@@ -819,14 +859,21 @@ def _darts_fill(pts, rad, side, reach, cKDTree):
     settled among themselves (_kept_in_draw_order). The rule and the clash test are the
     same, so the tile is the same.
 
+    A batch is the next candidates that don't already sit where the tile is full (_Taken):
+    the fuller it gets, the more of them one batch gets through.
+
     The trees are periodic (boxsize), so the copies laid side by side meet as cleanly as the
     inside.
     """
-    n = len(pts)
-    kept = np.zeros(n, dtype=bool)
+    kept = np.zeros(len(pts), dtype=bool)
+    if not len(pts):
+        return kept
     kept_idx = np.empty(0, dtype=np.intp)
-    for start in range(0, n, _DARTS_BATCH):
-        batch = np.arange(start, min(start + _DARTS_BATCH, n))
+    taken = _Taken(side, float(rad.min()))
+    cells = taken.cells(pts)
+    left = np.arange(len(pts))
+    while len(left):
+        batch, left = left[:_DARTS_BATCH], left[_DARTS_BATCH:]
         if len(kept_idx):
             near = cKDTree(pts[kept_idx], boxsize=side).sparse_distance_matrix(
                 cKDTree(pts[batch], boxsize=side), reach, output_type="ndarray")
@@ -842,11 +889,11 @@ def _darts_fill(pts, rad, side, reach, cKDTree):
             hit = _clashes(pts, rad, side, i, j)
             # Local indices, so the rounds work on this batch's survivors only.
             local = np.searchsorted(batch, np.stack([i[hit], j[hit]]))
-            keep = _kept_in_draw_order(len(batch), local[0], local[1])
-        else:
-            keep = np.ones(len(batch), dtype=bool)
-        kept[batch[keep]] = True
+            batch = batch[_kept_in_draw_order(len(batch), local[0], local[1])]
+        kept[batch] = True
         kept_idx = np.flatnonzero(kept)
+        taken.add(pts[batch], rad[batch])
+        left = left[~taken[cells[left]]]
     return kept
 
 

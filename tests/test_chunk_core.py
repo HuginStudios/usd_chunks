@@ -71,6 +71,23 @@ def test_group_get_param_supports_nested_dot_path():
     assert root.get_param("nested.leaf") is leaf
 
 
+
+def test_a_dot_path_can_start_at_a_group_below_the_first_level():
+    """A bare name finds a param at any depth, so a path may start with a group that is not at the
+    top: 'inner.leaf' under root > outer > inner. It used to loop forever."""
+    root = chunk.Group("root")
+    outer = chunk.Group("outer")
+    inner = chunk.Group("inner")
+    leaf = chunk.Slider("leaf")
+
+    inner.add_param(leaf)
+    outer.add_param(inner)
+    root.add_param(outer)
+
+    assert root.get_param("inner.leaf") is leaf
+    assert root.get_param("outer.inner.leaf") is leaf
+    assert root.get_param("inner.nothing") is None
+
 def test_clone_does_not_copy_callbacks():
     calls: list[str] = []
 
