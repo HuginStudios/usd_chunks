@@ -145,6 +145,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A group on a Merge's branch no longer cooks again, every chunk inside it, when a chunk on
+  another branch cooks. With two groups on one Merge, every dive out of a group, wire or
+  view switch after an edit cooked the whole network.
 - A Merge's branches cook one after the other, top input first, whatever their lengths. A
   chunk that reads what an earlier branch makes cooks again when that branch changes, or when
   a chunk on it is disabled. Before, an edit on one branch left such a chunk with its old

@@ -2034,13 +2034,18 @@ def later_readers(chunk, place: Callable | None) -> list:
     The solve that cooked chunk reaches the chunks wired below it. These it does not reach:
     chunk_cook cooks them again.
 
+    Not a chunk with no module to cook (a group, an Output): it reads nothing, and as one
+    that never recorded a read it seemed to read everything. A group cooked that way cooks
+    every chunk inside it at the next view recook. Two groups on one Merge marked each other,
+    so every view recook, diving out of a group among them, cooked the whole network.
+
     Args:
         chunk: The chunk that has cooked, been disabled or been enabled, and handed down
             what that changed.
         place: As hidden_layers takes it.
     """
     return [c for c in _later_branches(chunk, place)
-            if (rec := record(c)).mask is None or _touches(rec.pending, rec.mask)]
+            if c.can_cook() and ((rec := record(c)).mask is None or _touches(rec.pending, rec.mask))]
 
 
 def cook_order(chunks: list, place: Callable | None) -> list:

@@ -12,7 +12,7 @@ import pytest
 from chunk_stubs import register_stub_module
 from pxr import Sdf, UsdGeom
 
-from usd_chunks import Scene, chunk, chunk_cook
+from usd_chunks import Scene, chunk, chunk_cook, chunk_stage
 from usd_chunks.chunk_flags import ChunkFlags
 
 
@@ -174,3 +174,34 @@ def test_a_longer_branch_does_not_win_over_a_later_one_once_reopened(tmp_path, w
         scene.save(path)
     with Scene.open(path) as scene:
         assert colour(scene) == 0.0, "Dark is below Red: its branch is the later one"
+
+
+# ------------------------------------------------------------------------------------------
+# Groups on a Merge's branches
+# ------------------------------------------------------------------------------------------
+
+
+def test_an_edit_in_one_group_does_not_cook_the_group_on_the_other_branch(monkeypatch) -> None:
+    """A group has no module, so it read as reading everything: each cook on one branch marked
+    the group on the other stale, and the next view recook (diving out of a group does one)
+    cooked every chunk inside it. With two groups, each marked the other: every view recook
+    cooked the whole network."""
+    with Scene() as scene:
+        ground = scene.create.cube(name="Ground", prim_path="/World/ground")
+        groups = []
+        for side in ("Left", "Right"):
+            group = scene.create.chunkgroup(ground, name=side)
+            with group:
+                box = scene.create.cube(name=f"{side}Box", prim_path=f"/World/{side}")
+                scene.set_output(scene.create.transform(box, name=f"{side}Move", primpath_location=f"/World/{side}"))
+            groups.append(group)
+        scene.set_output(scene.create.merge(*groups, name="Merge"))
+        moves = {c.name: c for c in scene.get_chunks() if c.name.endswith("Move")}
+        cooked: list = []
+        run = chunk_cook._run
+        monkeypatch.setattr(chunk_cook, "_run", lambda c, *a, **k: (cooked.append(c.name), run(c, *a, **k))[1])
+        for edited, other in (("Left", "Right"), ("Right", "Left")):
+            cooked.clear()
+            scene.set(moves[f"{edited}Move"], tx=1.0)
+            chunk_stage.recook_for_view(scene.get_stage(), scene, None, None)
+            assert not [n for n in cooked if n.startswith(other)], f"an edit in {edited} cooked {cooked}"
