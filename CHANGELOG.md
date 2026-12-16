@@ -101,6 +101,12 @@ This file starts with the first release; development before that is in the commi
 - A folded node builds its params panel the first time it is opened, not when the graph is
   drawn. In usdview the first dive into a group of folded nodes takes about 0.3 s instead
   of 1.5-4.7 s; opening a node for the first time takes a moment longer (0.2-0.7 s).
+- **Breaking:** Scatter Points: Prototypes rows that name the same prim (and the same variants)
+  share one prototype prim, so a renderer loads that asset once. Before, each row made its own
+  copy: a forest with the same firs in two rows used 2.7 GB more RAM and 1.5 GB more GPU memory
+  in Storm. The prototype prims are numbered once per prim, so in a scatter with such rows a
+  later row's `Prototypes/proto_N` path changes; a chunk that named one by path should name
+  the first row's.
 - **Breaking:** Auto-layout (`L`) collapses the nodes it lays out first, so each takes only its
   header's height. Press `C` or double-click a header to open one again.
 - Auto-layout (`L`) never draws a wire backwards: each node sits right of everything wired
