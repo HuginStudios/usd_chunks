@@ -145,6 +145,11 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- An edit above a chunkgroup reaches the chunks inside it that read what changed, right
+  away. Before, a Scatter inside a group kept scattering on the ground as it was before the
+  ground grew, until the next dive in or out of a group, wire or view switch, which then
+  cooked every chunk in the group. An edit inside a group no longer has that next view
+  switch cook the whole group again either.
 - A group on a Merge's branch no longer cooks again, every chunk inside it, when a chunk on
   another branch cooks. With two groups on one Merge, every dive out of a group, wire or
   view switch after an edit cooked the whole network.
