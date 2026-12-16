@@ -104,6 +104,10 @@ _blocked: weakref.WeakSet = weakref.WeakSet()
 # Orders the chunks of one flush round that no wire orders. See break_ties_with().
 _tie_break: Callable | None = None
 
+# Gives the params a chunk made in its first cook of a load their saved values. See
+# restore_made_params_with().
+_restore_made: Callable | None = None
+
 # How many holds are open (hold()): while any is, nothing else cooks.
 _held = 0
 
@@ -150,6 +154,22 @@ def break_ties_with(fn: Callable) -> None:
     """
     global _tie_break
     _tie_break = fn
+
+
+def restore_made_params_with(fn: Callable) -> None:
+    """Have fn(chunk) give the params a chunk's first cook of a load made their saved values.
+
+    For what sits above this module and knows where they are saved (chunk_stage). A Light
+    shows its prim's attributes as params it makes in its cook, so a load restored their
+    saved values only after that cook, and cooked it, and what is below it, a second time.
+    Run as the cook ends, before its driven attributes are authored, the first cook's result
+    already holds them.
+
+    Args:
+        fn: Called with the chunk.
+    """
+    global _restore_made
+    _restore_made = fn
 
 
 def _cook_order(chunk) -> tuple:
@@ -1318,6 +1338,8 @@ def _run(chunk, stage, ctx, execute, layer_of, stamp) -> None:
                     # What a param drives is its own state, not the cook's
                     # output -- see ChunkBase.reauthor_driven_attrs.
                     if ctx.anonymous:
+                        if first_cook and loading and _restore_made is not None:
+                            _restore_made(chunk)
                         chunk.reauthor_driven_attrs()
                     if skipping:
                         # What the reconcile changed, when nothing else wrote to the layer since

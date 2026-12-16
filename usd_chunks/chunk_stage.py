@@ -790,6 +790,7 @@ class ChunkStageSync(metaclass=RegistrySingleton):
         # Absolute, ./ or ../, and missing input files: the network's portability.
         chunk_cook.after_cook(asset_paths.check)
         chunk_cook.break_ties_with(branch_place)
+        chunk_cook.restore_made_params_with(_restore_shown_params)
         self._attr_changed_listener = NoticeConnection(
             self._on_attr_changed, ChunkNoticeAlias.ATTRIBUTE_CHANGED, globally=True
         )
@@ -10376,6 +10377,64 @@ def _runtime_group(chunk: core.ChunkBase, names: list[str]) -> core.ChunkGroupBa
     return container
 
 
+def _bind_to_storage(param: core.ChunkParamBase, attr: Usd.Attribute, existing: str | None,
+                     stage: Usd.Stage) -> None:
+    """Bind a param a chunk made at load to its saved storage attr, and drive the attr it showed.
+
+    Args:
+        param: The param.
+        attr: Its storage on the chunk prim, which holds the saved value or expression.
+        existing: The real prim attr it was bound to (show_attribute), or None.
+        stage: The scene's stage.
+    """
+    param._connect_param_attr(attr)
+    if not existing:
+        return
+    # By path: a chunk gated off already has its layer muted, so the real prim is not on the
+    # stage to hand over as an attribute. set_chunks_muted pushes the value once it is.
+    #
+    # Through connect_usd_attr, not a hand-rolled append + _author_driven_connections: only
+    # connect_usd_attr honours _driven_var_selections, so a param bound inside a variant
+    # (show_attribute) keeps its variant scope on this reload path. _connect_param_attr above
+    # leaves param._var_selections alone (its var_selections defaults to None, "don't
+    # touch"), but the driven connection this authors would otherwise be written outside the
+    # variant, leaking into every variant.
+    if real_attr := stage.GetAttributeAtPath(Sdf.Path(existing)):
+        param.connect_usd_attr(real_attr, var_selections=getattr(param, "_var_selections", ()))
+    # As in _sync_param_input: param._var_selections described `existing` (the real attr,
+    # just handed to connect_usd_attr above), not the chunk's own storage attr
+    # _param_attr_path is now bound to. Clear it so this param's own future value writes
+    # resolve through get_attr_home_layer instead of a stale variant scope that silently
+    # swallows them.
+    param._var_selections = ()
+
+
+def _restore_shown_params(chunk: core.ChunkBase) -> None:
+    """chunk_cook.restore_made_params_with's hook: bind what a first cook showed to its saves.
+
+    A param a chunk's cook made bound to a real prim attr (show_attribute: a Light's
+    intensity), with a value saved on the chunk prim, is bound to that storage now, as the
+    cook ends, rather than by _restore_dynamic_params after it: its saved value goes into
+    this cook's result, and the chunk and the chunks below it cook once. Only those params:
+    one a cook reads back (a list's rows, a vector) is still restored after it.
+    """
+    stage = chunk.get_scene_stage()
+    prim = stage.GetPrimAtPath(get_chunk_prim_path(chunk)) if stage is not None else None
+    if not prim:
+        return
+    prim_path = str(prim.GetPath())
+    for attr in prim.GetAttributes():
+        name = attr.GetName()
+        if not name.startswith(_INPUTS_PREFIX) or not attr.HasAuthoredValue():
+            continue
+        param = chunk.get_param(name[len(_INPUTS_PREFIX):].replace(":", "."))
+        if not isinstance(param, core.ChunkParamBase) or isinstance(param, core.ChunkVectorBase):
+            continue
+        existing = getattr(param, "_param_attr_path", None)
+        if existing and not existing.startswith(prim_path):
+            _bind_to_storage(param, attr, existing, stage)
+
+
 def _restore_dynamic_params(prim: Usd.Prim, chunk: core.ChunkBase) -> None:
     """Restore saved values for params created dynamically inside a CHUNK_LOADED callback.
 
@@ -10438,27 +10497,7 @@ def _restore_dynamic_params(prim: Usd.Prim, chunk: core.ChunkBase) -> None:
         # param and replaced a ${VAR} with a number -- so that attr becomes one the storage
         # drives instead.
         if isinstance(param, core.ChunkParamBase):
-            param._connect_param_attr(attr)
-            if existing:
-                # By path: a chunk gated off already has its layer muted, so the real prim
-                # is not on the stage to hand over as an attribute. set_chunks_muted pushes
-                # the value once it is.
-                #
-                # Through connect_usd_attr, not a hand-rolled append + _author_driven_connections:
-                # only connect_usd_attr honours _driven_var_selections, so a param bound inside a
-                # variant (show_attribute) keeps its variant scope on this reload path.
-                # _connect_param_attr above leaves param._var_selections alone (its
-                # var_selections defaults to None, "don't touch"), but the driven connection
-                # this authors would otherwise be written outside the variant, leaking into
-                # every variant.
-                if real_attr := stage.GetAttributeAtPath(Sdf.Path(existing)):
-                    param.connect_usd_attr(real_attr, var_selections=getattr(param, "_var_selections", ()))
-                # As in _sync_param_input: param._var_selections described `existing` (the
-                # real attr, just handed to connect_usd_attr above), not the chunk's own
-                # storage attr _param_attr_path is now bound to. Clear it so this param's
-                # own future value writes resolve through get_attr_home_layer instead of a
-                # stale variant scope that silently swallows them.
-                param._var_selections = ()
+            _bind_to_storage(param, attr, existing, stage)
             continue
 
         # A ${VAR} or @ref@ is restored as its text, not as the value it had at save time.
