@@ -8673,15 +8673,20 @@ def _load_chunks(
                 # Keyed over every chunk (above), the groups included: a batch holds a group's
                 # chunks but not always the groups themselves, and a chain that stops short of
                 # them tied a chunk wired after a nested group with the group's first chunk.
-                for prim, added in sorted(deferred, key=lambda item: cook_keys[id(item[1])]):
-                    if id(added) not in chunks_with_dependencies and not unseen(added):
-                        if id(added) in stale_before and not chunk_cook.is_cook_stale(added):
-                            continue
-                        is_top_level = id(added) in top_level_chunk_ids
-                        if is_top_level or can_execute_sub_chunks:
+                #
+                # What is below a group waits for the roots inside it (groups_held_for): run on
+                # from the chunks above, it cooked before the group's inside, and again as each
+                # one's inside came in -- a turntable below two groups, three times.
+                roots = [added for _, added in sorted(deferred, key=lambda item: cook_keys[id(item[1])])
+                         if id(added) not in chunks_with_dependencies and not unseen(added)
+                         and (id(added) in top_level_chunk_ids or can_execute_sub_chunks)]
+                with chunk_cook.groups_held_for(roots) as done:
+                    for added in roots:
+                        if not (id(added) in stale_before and not chunk_cook.is_cook_stale(added)):
                             if lm.initialized:
                                 lm.get_or_create_layer(added)
                             added.execute()
+                        done(added)
 
                 # Fire CHUNK_LOADED for all loaded chunks (UI notification) and restore
                 # params that were created dynamically inside execute (e.g. show_attribute).

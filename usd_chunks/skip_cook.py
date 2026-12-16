@@ -1133,6 +1133,11 @@ def _groups_of(chunk) -> Iterator:
         owner = owner.get_owner()
 
 
+def groups_of(chunk) -> list:
+    """The context chunks (chunkgroups, then the tab) that hold chunk, innermost first."""
+    return list(_groups_of(chunk))
+
+
 def layers_below(chunk, layer_of: Callable) -> frozenset[str]:
     """The identifiers of the layers of the chunks below chunk: what it never sees.
 
@@ -1536,7 +1541,7 @@ def hand_down(chunk, changed: Iterable[Sdf.Path], place: Callable | None = None)
             if own is None:
                 own = {id(group) for group in _groups_of(chunk)}
             if id(prop) not in own:
-                for inner in _inside(prop):
+                for inner in inside(prop):
                     record(inner).pending.update(changed)
     for later in _later_branches(chunk, place):
         record(later).pending.update(changed)
@@ -2059,7 +2064,7 @@ def later_readers(chunk, place: Callable | None) -> list:
             if c.can_cook() and ((rec := record(c)).mask is None or _touches(rec.pending, rec.mask))]
 
 
-def _inside(group) -> list:
+def inside(group) -> list:
     """The chunks inside group, and inside the groups in it. Cached until the graph changes."""
     rec = record(group)
     version = chunk_scheduler.shape_version()
@@ -2100,7 +2105,7 @@ def readers_inside(group, reasons: list) -> list | None:
             above = True
     if not above:
         return []
-    return [c for c in _inside(group)
+    return [c for c in inside(group)
             if c.can_cook() and ((rec := record(c)).mask is None or _touches(rec.pending, rec.mask))]
 
 
