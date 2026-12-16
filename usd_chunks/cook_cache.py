@@ -399,17 +399,25 @@ def _prune(folder: Path) -> None:
 
     Reading an entry touches it, so "least recently read" is oldest mtime. Both files of an
     entry go together, keyed by the name before the first dot.
+
+    Runs after every store, so it reads the folder in one listing: os.scandir hands back
+    each file's size and mtime with its name on Windows, where a stat per file cost ~0.7 s
+    on a full cache (17,000 files), most of a heavy edit.
     """
     entries: dict[str, list] = {}
-    for path in folder.iterdir():
-        try:
-            st = path.stat()
-        except OSError:
-            continue
-        entry = entries.setdefault(path.name.split(".", 1)[0], [0.0, 0, []])
-        entry[0] = max(entry[0], st.st_mtime)
-        entry[1] += st.st_size
-        entry[2].append(path)
+    try:
+        with os.scandir(folder) as listing:
+            for item in listing:
+                try:
+                    st = item.stat()
+                except OSError:
+                    continue
+                entry = entries.setdefault(item.name.split(".", 1)[0], [0.0, 0, []])
+                entry[0] = max(entry[0], st.st_mtime)
+                entry[1] += st.st_size
+                entry[2].append(item.path)  # a str: a Path per file costs more than the listing
+    except OSError:
+        return
     cutoff = time.time() - _MAX_AGE_S
     total = sum(size for _, size, _ in entries.values())
     cap = max_bytes()
@@ -420,10 +428,10 @@ def _prune(folder: Path) -> None:
         total -= size
 
 
-def _remove(*paths: Path) -> None:
+def _remove(*paths: str | os.PathLike) -> None:
     for path in paths:
         try:
-            path.unlink()
+            os.remove(path)
         except OSError:
             pass
 
