@@ -507,3 +507,48 @@ def test_a_waiting_write_is_dropped_once_the_params_move_on(monkeypatch):
         loop.run()
 
         assert len(_entries()) == 1
+
+
+def _fake_entry(folder, name: str, age_s: float, size: int = 1000) -> None:
+    then = time.time() - age_s
+    for suffix in (".params", ".usdc"):
+        path = folder / f"{name}{suffix}"
+        path.write_bytes(b"x" * size)
+        os.utime(path, (then, then))
+
+
+def test_the_cap_drops_by_last_read_not_by_name(monkeypatch):
+    folder = cook_cache.cache_dir()
+    folder.mkdir(parents=True)
+    # Names in the opposite order to their ages: the folder lists them by name.
+    _fake_entry(folder, "a", age_s=60)
+    _fake_entry(folder, "b", age_s=3600)
+    _fake_entry(folder, "c", age_s=7200)
+    monkeypatch.setenv(cook_cache.ENV_MAX_GB, str(4500 / 1024**3))  # room for two entries
+
+    cook_cache.prune()
+
+    assert sorted(p.name for p in folder.iterdir()) == ["a.params", "a.usdc", "b.params", "b.usdc"]
+
+
+def test_pruning_reads_the_folder_in_one_listing(monkeypatch):
+    # It runs after every store: a stat per file was ~0.7 s on a full cache.
+    folder = cook_cache.cache_dir()
+    folder.mkdir(parents=True)
+    for i in range(20):
+        _fake_entry(folder, f"e{i:02}", age_s=60 + i)
+    stats = []
+    real_stat = type(folder).stat
+
+    def counting_stat(self, *args, **kwargs):
+        stats.append(self)
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(folder), "stat", counting_stat)
+    monkeypatch.setenv(cook_cache.ENV_MAX_GB, str(30_000 / 1024**3))  # room for 15
+
+    cook_cache.prune()
+
+    assert [p for p in stats if p.parent == folder] == []
+    assert len(list(folder.iterdir())) == 30
+    assert not (folder / "e19.usdc").exists()  # the oldest went
