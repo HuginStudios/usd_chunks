@@ -172,6 +172,10 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A list row taken away (Scatter Points' Prototypes, a Wedge range) stays gone after a save:
+  the file kept it and it came back on reopen. Undo of a row added (a click in Edit Instances)
+  takes the row away again, and undo of a row deleted brings it back; before, the list kept
+  the rows it had.
 - Opening a network cooks a chunk below a chunkgroup once, after the group's inside. It
   cooked first without the group's result and again for each group above it: a turntable
   below two groups cooked three times on every open.
