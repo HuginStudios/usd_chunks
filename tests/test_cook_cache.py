@@ -552,3 +552,54 @@ def test_pruning_reads_the_folder_in_one_listing(monkeypatch):
     assert [p for p in stats if p.parent == folder] == []
     assert len(list(folder.iterdir())) == 30
     assert not (folder / "e19.usdc").exists()  # the oldest went
+
+
+def _fake_framework(root):
+    """A usd_chunks-shaped folder: a core module, the UI toolkits, the hosts, a core subpackage."""
+    files = {
+        "chunk_core.py": "x = 1\n",
+        "frontends/qt/nodegraph.py": "x = 1\n",
+        "hosts/usdview/__init__.py": "x = 1\n",
+        "gizmo/schema.py": "x = 1\n",
+    }
+    for rel, text in files.items():
+        path = root / "usd_chunks" / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    module_dir = root / "chunks"
+    module_dir.mkdir()
+    (module_dir / "box.py").write_text("x = 1\n")
+    return root / "usd_chunks", module_dir
+
+
+def _fingerprint(monkeypatch, framework, module_dir) -> str:
+    monkeypatch.setattr(cook_cache, "__file__", str(framework / "cook_cache.py"))
+    return cook_cache._code_fingerprint.__wrapped__(str(module_dir))
+
+
+def _edit(path) -> None:
+    path.write_text(path.read_text() + "y = 2\n")
+    later = time.time() + 10
+    os.utime(path, (later, later))
+
+
+@pytest.mark.parametrize("rel", ["frontends/qt/nodegraph.py", "hosts/usdview/__init__.py"])
+def test_a_ui_edit_keeps_cached_results(tmp_path, monkeypatch, rel):
+    # The node graph, the widgets and the host apps can't change what a cook writes: a change
+    # there mustn't make the next open cook everything again.
+    framework, module_dir = _fake_framework(tmp_path)
+    before = _fingerprint(monkeypatch, framework, module_dir)
+
+    _edit(framework / rel)
+
+    assert _fingerprint(monkeypatch, framework, module_dir) == before
+
+
+@pytest.mark.parametrize("rel", ["chunk_core.py", "gizmo/schema.py", "../chunks/box.py"])
+def test_a_framework_or_module_edit_cooks_again(tmp_path, monkeypatch, rel):
+    framework, module_dir = _fake_framework(tmp_path)
+    before = _fingerprint(monkeypatch, framework, module_dir)
+
+    _edit(framework / rel)
+
+    assert _fingerprint(monkeypatch, framework, module_dir) != before
