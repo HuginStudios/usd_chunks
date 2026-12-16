@@ -163,3 +163,18 @@ def test_the_mode_menu_shows_foliage_only_in_thin_pieces():
         assert not node.get_param("keep_percent").has_state(hidden)
         assert node.get_param("aggressiveness").has_state(hidden), "decimation's knobs do nothing here"
         assert node.get_param("lock_boundary").has_state(hidden)
+
+
+def test_thinning_needs_no_fast_simplification(monkeypatch):
+    """Thin Pieces only drops pieces and grows the rest: it works without fast-simplification,
+    which the other modes need."""
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _tree(stage)
+        node = _thin(scene, 25)
+        monkeypatch.setattr(node.get_chunk_module().module, "_HAS_SIMPLIFY", False)
+        node.get_param("keep_percent").value = 50
+        assert 0.4 * N_NEEDLES < len(_needles(stage)) < 0.6 * N_NEEDLES
+        assert "not installed" not in node.get_param("readout").value
+        node.get_param("reduce_mode").value = pr.MODE_PERCENT
+        assert "not installed" in node.get_param("readout").value

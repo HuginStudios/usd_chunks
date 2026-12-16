@@ -1161,9 +1161,11 @@ def cache_key(node):
     primvar and every subset, not just the point count.
     """
     paths = node.get_param("prim_path").resolve_paths()
-    if not paths or not _HAS_SIMPLIFY:
+    if not paths:
         return ()
     settings = _settings(node)
+    if not _HAS_SIMPLIFY and settings.mode != MODE_THIN:
+        return ()
     _upstream, targets = _targets(node, settings, paths)
     return _fingerprint(targets, settings, {}, {})
 
@@ -1181,11 +1183,11 @@ def execute(node: chunk.Chunk) -> None:
     if not layer:
         return
 
-    if not _HAS_SIMPLIFY:
+    settings = _settings(node)
+    # Thin Pieces only drops pieces and grows the rest: it needs no fast-simplification.
+    if not _HAS_SIMPLIFY and settings.mode != MODE_THIN:
         _report(node, [], "fast-simplification is not installed — pip install fast-simplification")
         return
-
-    settings = _settings(node)
 
     paths = node.get_param("prim_path").resolve_paths()
     if not paths:
