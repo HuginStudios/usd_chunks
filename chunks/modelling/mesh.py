@@ -19,6 +19,32 @@ logger = logging.getLogger(__name__)
 _POLYGONS = UsdGeom.Tokens.none
 
 
+def _face_normals(pts, indices, counts):
+    """Each face's unit normal: Newell's sum of its sides' cross products, right for any planar
+    polygon and following the face's winding (rightHanded: counter-clockwise faces you)."""
+    p = np.asarray(pts, dtype=np.float64)
+    idx = np.asarray(indices, dtype=np.int64)
+    counts = np.asarray(counts, dtype=np.int64)
+    starts = np.concatenate([[0], np.cumsum(counts)[:-1]])
+    face = np.repeat(np.arange(len(counts)), counts)
+    nxt = np.arange(len(idx)) + 1
+    nxt[starts + counts - 1] = starts  # each corner's next corner, wrapping round its face
+    n = np.zeros((len(counts), 3))
+    np.add.at(n, face, np.cross(p[idx], p[idx[nxt]]))
+    length = np.linalg.norm(n, axis=1, keepdims=True)
+    return n / np.where(length > 0.0, length, 1.0)
+
+
+def _author_normals(mesh, normals, interpolation):
+    """Authored normals, so a MaterialX shader that reads the normal compiles in Storm.
+
+    With none authored Storm still shades the mesh with normals of its own, but they never
+    reach a material: anything reading the normal (triplanarprojection, a normal geomprop)
+    fails with "undefined variable HdGet_normals" and the surface falls back to grey."""
+    mesh.CreateNormalsAttr(Vt.Vec3fArray.FromNumpy(np.asarray(normals, dtype=np.float32)))
+    mesh.SetNormalsInterpolation(interpolation)
+
+
 class Topo(IntEnum):
     TRIS = 3
     QUAD = 4
@@ -62,6 +88,8 @@ def build_plane(stage, name="/plane", divx=2, divy=2, width=1.0, height=1.0, pos
     mesh.CreateFaceVertexCountsAttr(Vt.IntArray.FromNumpy(counts))
     # Polygons, not a subdivision cage -- see _POLYGONS.
     mesh.CreateSubdivisionSchemeAttr(_POLYGONS)
+    up = _face_normals(pts, ids[: int(topo)], counts[:1])[0]
+    _author_normals(mesh, np.tile(up, (len(pts), 1)), UsdGeom.Tokens.vertex)
 
     # orient = mesh.CreateOrientationAttr()
     # orient.Set("leftHanded")
@@ -202,6 +230,9 @@ def build_cube(
     mesh.CreateFaceVertexIndicesAttr(indices)
     mesh.CreateFaceVertexCountsAttr(counts)
     mesh.CreateSubdivisionSchemeAttr(_POLYGONS)
+    # A box shades flat: each face corner takes its face's normal, so the edges stay sharp.
+    _author_normals(mesh, np.repeat(_face_normals(pts, indices, counts), counts, axis=0),
+                    UsdGeom.Tokens.faceVarying)
 
     pv = UsdGeom.PrimvarsAPI(mesh.GetPrim())
     rest = pv.CreatePrimvar("rest", Sdf.ValueTypeNames.Vector3fArray, "vertex", len(pts))
@@ -358,6 +389,16 @@ def build_tube(stage, name="/tube", rows=5, columns=5, radius=1.0, height=2.0, c
     mesh.CreateFaceVertexIndicesAttr(indices)
     mesh.CreateFaceVertexCountsAttr(counts)
     mesh.CreateSubdivisionSchemeAttr(_POLYGONS)
+    # Smooth round the side, flat on the caps: the caps share the rim's points, so normals are
+    # per face corner -- a cap corner faces along the axis, a side corner straight out from it.
+    corner = np.asarray(indices, dtype=np.int64)
+    radial = pts[corner] - np.asarray(pos, dtype=np.float64)
+    radial[:, 1] = 0.0
+    radial /= np.maximum(np.linalg.norm(radial, axis=1, keepdims=True), 1e-12)
+    flat = np.repeat(_face_normals(pts, indices, counts), counts, axis=0)
+    ncap = 2 * columns * 3 if caps else 0
+    radial[:ncap] = flat[:ncap]
+    _author_normals(mesh, radial, UsdGeom.Tokens.faceVarying)
 
     pv = UsdGeom.PrimvarsAPI(mesh.GetPrim())
     rest = pv.CreatePrimvar("rest", Sdf.ValueTypeNames.Vector3fArray, "vertex", len(pts))
@@ -424,6 +465,10 @@ def build_sphere(stage, name, dimx, dimy, radius, pos=(0, 0, 0)):
     mesh.CreateSubdivisionSchemeAttr(_POLYGONS)
 
     mesh.CreatePointsAttr(pts)
+    # Smooth: each point's normal runs out from the centre through it.
+    out = pts - np.asarray(pos, dtype=np.float64)
+    _author_normals(mesh, out / np.maximum(np.linalg.norm(out, axis=1, keepdims=True), 1e-12),
+                    UsdGeom.Tokens.vertex)
 
     pv = UsdGeom.PrimvarsAPI(mesh.GetPrim())
     rest = pv.CreatePrimvar("rest", Sdf.ValueTypeNames.Vector3fArray, "vertex", len(pts))
