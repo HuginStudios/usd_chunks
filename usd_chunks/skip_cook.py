@@ -124,6 +124,8 @@ class CookRecord:
     later: tuple | None = None
     #: (chunk_scheduler.shape_version(), weakrefs to it and the chunks wired to it): _chunk_prims.
     wired: tuple | None = None
+    #: (chunk_scheduler.shape_version(), weakrefs to the chunks inside it, a group): _inside.
+    inside: tuple | None = None
 
 
 # Weak, so a record goes with its chunk; chunks hash by an id no copy shares.
@@ -1517,16 +1519,25 @@ def _is_chunk(prop) -> bool:
 def hand_down(chunk, changed: Iterable[Sdf.Path], place: Callable | None = None) -> None:
     """Tell every chunk below chunk that these paths changed since it last looked.
 
-    Given place (hidden_layers), the chunks on later branches of a Merge it feeds too.
+    Given place (hidden_layers), the chunks on later branches of a Merge it feeds too. The
+    chunks inside a group below it too, which read what its input brings in, though no wire
+    says so: not those of a group holding chunk.
     """
     changed = frozenset(changed)
     if not changed:
         return
+    own = None
     for node in chunk_scheduler.downstream_closure(chunk.get_dag_node()):
         prop = node.propagator
         if prop is None or prop is chunk or not _is_chunk(prop):
             continue
         record(prop).pending.update(changed)
+        if prop.get_context() is prop:
+            if own is None:
+                own = {id(group) for group in _groups_of(chunk)}
+            if id(prop) not in own:
+                for inner in _inside(prop):
+                    record(inner).pending.update(changed)
     for later in _later_branches(chunk, place):
         record(later).pending.update(changed)
 
@@ -2045,6 +2056,51 @@ def later_readers(chunk, place: Callable | None) -> list:
         place: As hidden_layers takes it.
     """
     return [c for c in _later_branches(chunk, place)
+            if c.can_cook() and ((rec := record(c)).mask is None or _touches(rec.pending, rec.mask))]
+
+
+def _inside(group) -> list:
+    """The chunks inside group, and inside the groups in it. Cached until the graph changes."""
+    rec = record(group)
+    version = chunk_scheduler.shape_version()
+    if rec.inside is None or rec.inside[0] != version:
+        rec.inside = (version, tuple(weakref.ref(c) for c in group.get_scene().get_chunks()
+                                     if any(holder is group for holder in _groups_of(c))))
+    return [c for ref in rec.inside[1] if (c := ref()) is not None]
+
+
+def readers_inside(group, reasons: list) -> list | None:
+    """The chunks inside a group the solve reached that read what the chunks above it changed.
+
+    The solve stops at a group: nothing is wired from its input to the chunks inside it. What
+    the chunks above it changed was handed to them (hand_down), and these are the ones it
+    touches, to cook again as the chunks below it would.
+
+    Args:
+        group: The group, with no execute() to run.
+        reasons: The (alias, propagator) pairs that dirtied it, as for should_skip.
+
+    Returns:
+        None when that cannot be told: no reason, or a change of the group's own params,
+        which every chunk inside may read, or the scene's top graph. Then its inside cooks
+        whole, as before, at the next view recook. Empty when only a chunk inside it
+        changed: its own cook said so.
+    """
+    if not reasons or group is group.get_scene().peek_root_context():
+        return None
+    above = False
+    for _alias, source in reasons:
+        if _own_input(group, source):
+            return None
+        # A param's change is its chunk's: a value typed into a chunk inside the group.
+        owner = source
+        while owner is not None and not _is_chunk(owner):
+            owner = owner.get_owner()
+        if owner is not None and not any(holder is group for holder in _groups_of(owner)):
+            above = True
+    if not above:
+        return []
+    return [c for c in _inside(group)
             if c.can_cook() and ((rec := record(c)).mask is None or _touches(rec.pending, rec.mask))]
 
 

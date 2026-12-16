@@ -551,6 +551,7 @@ def _flush() -> None:
             work.sort(key=lambda w: _cook_order(w[0]))
             in_turn = {id(c): i for i, c in enumerate(skip_cook.cook_order([w[0] for w in work], _tie_break))}
             work.sort(key=lambda w: in_turn[id(w[0])])
+            reached_inside = False
             for chunk, changes, was_stale in work:
                 # Reached again since this round began: a cook before it set what it reads
                 # (a Math Ops whose a is @Mult1.result@). Decided on with only the reasons it
@@ -574,6 +575,13 @@ def _flush() -> None:
                     continue
                 if not chunk.can_cook():
                     skip_cook.passed_through(chunk, changes)
+                    inside = _cook_inside(chunk, changes)
+                    reached_inside = reached_inside or inside
+                # A chunk inside a group above it was just reached: it waits for that cook,
+                # or it cooks now on the group's last result and again once that is in.
+                elif reached_inside and _above_is_pending(chunk):
+                    _pending[chunk] = (changes, was_stale)
+                    continue
                 # Not stale any more: it cooked since it was reached -- its own params,
                 # set while it ran, reach it here, and its result already takes them in.
                 if is_cook_stale(chunk):
@@ -838,6 +846,37 @@ def _cook_later_readers(chunk) -> None:
     for reader in skip_cook.later_readers(chunk, _tie_break):
         if not is_cook_stale(reader):
             reader.execute()
+
+
+def _cook_inside(group, changes) -> bool:
+    """Cook again the chunks inside a group that read what the chunks above it changed.
+
+    Nothing is wired from a group's input to the chunks inside it, so the solve stops at the
+    group. Left stale, it had the next view recook cook every chunk inside it; until then the
+    ones that read what changed kept their old result. The group is up to date once they are
+    reached: their cooks come in this flush's next round.
+
+    Returns:
+        Whether any was reached.
+    """
+    # A load cooks every chunk inside its groups itself, in its own order.
+    if chunk_notice._loading_stage is not None:
+        return False
+    readers = skip_cook.readers_inside(group, changes)
+    if readers is None:
+        return False
+    reached = False
+    for reader in sorted(readers, key=_cook_order):
+        # A stale one is pending already, or cooks when the view reveals it.
+        if not is_cook_stale(reader):
+            reader.execute()
+            # Not dispatched (a solve that skips a blocked chunk): the view that reveals it
+            # cooks it, as it would have cooked the whole group.
+            if not is_cook_stale(reader):
+                mark_cook_stale(reader)
+            reached = True
+    clear_cook_stale(group)
+    return reached
 
 
 def _block_below(chunk) -> None:
