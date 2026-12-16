@@ -2812,6 +2812,13 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
 # ---------------------------------------------------------------------------
 # Edge
 
+# The fields a value change sets: no wire or port is made of them (_may_change_edges).
+_VALUE_FIELDS = frozenset({"default", "timeSamples"})
+# The value types an expression can be written in.
+_TEXT_TYPES = frozenset({Sdf.ValueTypeNames.String, Sdf.ValueTypeNames.Token,
+                         Sdf.ValueTypeNames.StringArray, Sdf.ValueTypeNames.TokenArray})
+
+
 class ChunkEdgeItem(QtWidgets.QGraphicsPathItem):
     """Cubic bezier connecting two ChunkPortItems."""
 
@@ -3853,6 +3860,10 @@ class ChunkGraphScene(QtWidgets.QGraphicsScene):
             return
         if sender.GetRootLayer().identifier != self._stage.GetRootLayer().identifier:
             return
+        # A cook's own stage shares the root layer and is not the scene's: it resyncs '/'
+        # as each cook ends, and every one rebuilt every wire of the graph.
+        if chunk_cook.is_cook_stage(sender):
+            return
         # Before any early return below. A wire is an inputs: property, so an edit to one or
         # any resync can move it; a cook's hundreds of plain attribute writes cannot.
         if self._fed_outputs_index is not None and (
@@ -3922,7 +3933,33 @@ class ChunkGraphScene(QtWidgets.QGraphicsScene):
         # Deferred: a single cook emits hundreds of these notices -- one per attribute it
         # writes -- and rebuilding every edge in the scene on each was 286 rebuilds for one
         # group expand. The edges only have to be right once the notices stop arriving.
-        self._request_build_edges()
+        if self._may_change_edges(notice, root):
+            self._request_build_edges()
+
+    def _may_change_edges(self, notice, root) -> bool:
+        """Whether a stage change can make or cut a wire, or change a port.
+
+        Wires and ports are made of the chunk prims' connections and expressions. A cook
+        writes beside them, never on them, and a number's value (a keyed param at each frame,
+        a node moved) is neither: a turntable rebuilt every wire of the graph four times a
+        frame, more time than the cook it showed. Anything else rebuilds, as before.
+        """
+        if root is None:
+            return True
+        root = Sdf.Path(str(root))
+        for path in notice.GetResyncedPaths():
+            if path.HasPrefix(root) or root.HasPrefix(path):
+                return True
+        for path in notice.GetChangedInfoOnlyPaths():
+            if not path.HasPrefix(root):
+                continue
+            if not path.IsPropertyPath() or not set(notice.GetChangedFields(path)) <= _VALUE_FIELDS:
+                return True
+            # A string's value can be an expression, which draws a wire.
+            attr = self._stage.GetAttributeAtPath(path)
+            if not attr or attr.GetTypeName() in _TEXT_TYPES:
+                return True
+        return False
 
 
 # ---------------------------------------------------------------------------
