@@ -627,16 +627,25 @@ def _packages(module) -> tuple:
     return packages
 
 
+#: Framework folders that can't change what a cook writes: the node graph and widgets of each
+#: UI toolkit, and the host applications. They decide when a chunk cooks, never what its layer
+#: holds, and they change more often than the rest: left in, every UI change cooked everything
+#: again on the next open.
+_NOT_COOK_CODE = frozenset({"frontends", "hosts"})
+
+
 @functools.cache
 def _code_fingerprint(module_dir: str) -> str:
     """Sizes and mtimes of the framework's files and the module's siblings.
 
     A module's result also depends on the helpers it imports, which its own hash does not
     see. Once per directory per process: code edited mid-session needs a restart anyway.
+    Leaves out _NOT_COOK_CODE.
     """
     h = hashlib.sha256()
     framework = Path(__file__).parent
-    files = sorted(framework.rglob("*.py")) + sorted(Path(module_dir).glob("*.py"))
+    cook_code = (p for p in framework.rglob("*.py") if p.relative_to(framework).parts[0] not in _NOT_COOK_CODE)
+    files = sorted(cook_code) + sorted(Path(module_dir).glob("*.py"))
     for path in files:
         try:
             st = path.stat()

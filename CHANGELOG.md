@@ -102,6 +102,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- An update to the node graph, the widgets or a host app (usdview, Houdini, Blender) no longer
+  empties the open and cook caches: the next open reads cached results back instead of cooking
+  every chunk again. Only changes to the rest of `usd_chunks` or to a chunk's own folder do.
 - Editing a chunk whose cook is cached no longer stalls for about 0.7 s while the cook cache
   checks its size. It read each file's size one by one (17,000 files in a full 2 GB cache)
   and now reads the folder in one listing (~35 ms). In usdview the stall came half a second
