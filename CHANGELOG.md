@@ -102,6 +102,10 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- The open and cook caches recognise the same `usd_chunks` code by what its files hold, not
+  by where they are and when they were written: a second worktree, a fresh clone or a
+  checkout that rewrote unchanged files reads cached results back instead of cooking every
+  chunk again.
 - An update to the node graph, the widgets or a host app (usdview, Houdini, Blender) no longer
   empties the open and cook caches: the next open reads cached results back instead of cooking
   every chunk again. Only changes to the rest of `usd_chunks` or to a chunk's own folder do.

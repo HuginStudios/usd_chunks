@@ -636,20 +636,37 @@ _NOT_COOK_CODE = frozenset({"frontends", "hosts"})
 
 @functools.cache
 def _code_fingerprint(module_dir: str) -> str:
-    """Sizes and mtimes of the framework's files and the module's siblings.
+    """What the framework's code and the module's siblings hold.
 
     A module's result also depends on the helpers it imports, which its own hash does not
     see. Once per directory per process: code edited mid-session needs a restart anyway.
     Leaves out _NOT_COOK_CODE.
+
+    By content, under paths relative to their folder, not by path and mtime: another
+    worktree or a fresh checkout of the same code has other paths and mtimes, and would
+    otherwise cook everything again on its first open. ~10 ms for the framework, once.
     """
     h = hashlib.sha256()
-    framework = Path(__file__).parent
-    cook_code = (p for p in framework.rglob("*.py") if p.relative_to(framework).parts[0] not in _NOT_COOK_CODE)
-    files = sorted(cook_code) + sorted(Path(module_dir).glob("*.py"))
+    h.update(_framework_fingerprint(str(Path(__file__).parent)).encode())
+    _hash_files(h, Path(module_dir), sorted(Path(module_dir).glob("*.py")))
+    return h.hexdigest()
+
+
+@functools.cache
+def _framework_fingerprint(framework: str) -> str:
+    """_code_fingerprint's framework half: shared by every module folder, so read once."""
+    root = Path(framework)
+    cook_code = (p for p in root.rglob("*.py") if p.relative_to(root).parts[0] not in _NOT_COOK_CODE)
+    h = hashlib.sha256()
+    _hash_files(h, root, sorted(cook_code))
+    return h.hexdigest()
+
+
+def _hash_files(h, root: Path, files: list[Path]) -> None:
     for path in files:
         try:
-            st = path.stat()
+            data = path.read_bytes()
         except OSError:
             continue
-        h.update(f"{path}|{st.st_size}|{st.st_mtime_ns}\n".encode())
-    return h.hexdigest()
+        h.update(f"{path.relative_to(root).as_posix()}|{len(data)}\n".encode())
+        h.update(data)
