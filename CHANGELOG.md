@@ -98,6 +98,9 @@ This file starts with the first release; development before that is in the commi
 - The node graph no longer rebuilds every wire after each cook, or when a number changes. In
   usdview a keyed turntable plays at about 47 ms a frame instead of 80, and a single edit
   takes about half as long. Wires are still redrawn when one is made or cut.
+- A folded node builds its params panel the first time it is opened, not when the graph is
+  drawn. In usdview the first dive into a group of folded nodes takes about 0.3 s instead
+  of 1.5-4.7 s; opening a node for the first time takes a moment longer (0.2-0.7 s).
 - **Breaking:** Auto-layout (`L`) collapses the nodes it lays out first, so each takes only its
   header's height. Press `C` or double-click a header to open one again.
 - Auto-layout (`L`) never draws a wire backwards: each node sits right of everything wired
