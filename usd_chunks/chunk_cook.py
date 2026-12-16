@@ -42,7 +42,7 @@ import collections
 import logging
 import os
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 
 from pxr import Ar, Sdf, Tf, Usd
@@ -426,10 +426,77 @@ def pull_all() -> None:
 
 
 def _cooks_now(chunk) -> bool:
-    """Whether flush() would cook a pending chunk now: not mid-cook, and not deferred."""
+    """Whether flush() would cook a pending chunk now: not mid-cook, deferred or held."""
     if getattr(chunk, "_executing", False):
         return False
+    if _groups_held and _below_held(chunk):
+        return False
     return not _deferring or (_pull_only is not None and chunk.get_dag_node() in _pull_only)
+
+
+# The groups whose inside a load has still to cook (hold_below): id -> the ids inside it.
+_groups_held: dict[int, frozenset[int]] = {}
+
+
+def _below_held(chunk) -> bool:
+    """Whether chunk is below a held group, and not inside it."""
+    above = skip_cook.chunks_above(chunk)
+    return any(group in above and id(chunk) not in inside for group, inside in _groups_held.items())
+
+
+def hold_below(group) -> None:
+    """Hold back the chunks below group until release(group).
+
+    For a load, which cooks a group's inside after the chunks around it: nothing is wired
+    from a group's input to what is inside, so a solve from above runs on past the group.
+    Cooked then, a chunk below it cooked once without the group's result and again for each
+    group above it, as each one's inside came in.
+    """
+    _groups_held[id(group)] = frozenset(id(c) for c in skip_cook.inside(group))
+
+
+def release(group) -> None:
+    """Let the chunks below group cook (hold_below), and cook what no group holds now."""
+    if _groups_held.pop(id(group), None) is not None and _pending and not _flushing:
+        flush()
+
+
+@contextmanager
+def groups_held_for(roots: list) -> Iterator[Callable]:
+    """Hold what is below each group until the roots inside it have run, for a load.
+
+    A load runs its roots one by one, the chunks around a group before the ones inside it.
+    Each group holding one of roots holds back the chunks below it (hold_below) until every
+    root inside it has had its turn, and then lets them cook, once, with the group's result
+    in. The scene's own top graph holds nothing.
+
+    Yields:
+        done(root): to call once a root has had its turn, run or not.
+    """
+    left: dict[int, list] = {}
+    for root in roots:
+        top = root.get_scene().peek_root_context()
+        for group in skip_cook.groups_of(root):
+            if group is not top:
+                left.setdefault(id(group), [group, 0])[1] += 1
+    for group, _ in left.values():
+        hold_below(group)
+
+    def done(root) -> None:
+        for group in skip_cook.groups_of(root):
+            if (entry := left.get(id(group))) is not None:
+                entry[1] -= 1
+                if not entry[1]:
+                    release(group)
+
+    try:
+        yield done
+    finally:
+        for group, _ in left.values():
+            _groups_held.pop(id(group), None)
+    # Not on a raise, as solving(): what it left pending cooks at the next flush.
+    if _pending and not _flushing:
+        flush()
 
 
 @contextmanager

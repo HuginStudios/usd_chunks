@@ -148,6 +148,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- Opening a network cooks a chunk below a chunkgroup once, after the group's inside. It
+  cooked first without the group's result and again for each group above it: a turntable
+  below two groups cooked three times on every open.
 - An edit above a chunkgroup reaches the chunks inside it that read what changed, right
   away. Before, a Scatter inside a group kept scattering on the ground as it was before the
   ground grew, until the next dive in or out of a group, wire or view switch, which then
