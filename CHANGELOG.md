@@ -11,6 +11,13 @@ This file starts with the first release; development before that is in the commi
 
 ### Added
 
+- Poly Reduce: Thin Pieces mode, for foliage made of loose pieces (conifer needles, leaf
+  cards). It keeps Keep % of the pieces and grows each one kept, so a far tree looks the same
+  with a fraction of the triangles; the trunk and branches stay whole. Reduce, which shrinks
+  each needle, left conifers bald. Foliage picks the pieces by mesh or material subset name
+  (leaf, needle, twig, ... by default). In a forest scene, 25% took the trees from 19.2M
+  triangles to 5.3M, and a rendered frame from 18.8 GB of RAM to 9.4 GB and from 7.6 GB of GPU
+  memory to 4.6 GB.
 - Auto-layout (`L`) shortens long chains: chunks that don't build on each other go onto
   short branches joined by a Merge, and a chunk moves up beside the branch it reads from.
   The scene cooks the same. Which chunks build on which comes from what each one's last
