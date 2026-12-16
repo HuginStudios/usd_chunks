@@ -1192,6 +1192,8 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
         self._drag_companions: list[ChunkNodeItem] = []
         self._drag_pending_collapse = False
         self._proxy: QtWidgets.QGraphicsProxyWidget | None = None
+        # True while a folded node waits to build its body until it is opened (create_proxy).
+        self._body_deferred = False
         self._port_rebuild_timer: QtCore.QTimer | None = None
         # The width the user dragged this node to, saved as its size in USD; the default
         # otherwise. Nodes without a body keep a fixed one: a dot the default, a merge its pill.
@@ -1451,6 +1453,19 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
                 return
         except RuntimeError:
             return
+        if self._proxy is not None:
+            return
+        if self.chunk.has_state(ChunkFlags.State.COLLAPSED):
+            # A folded node shows no body, and building one is most of what a graph costs
+            # to open: 0.1-0.3 s a node in usdview, seconds for the first dive into a group
+            # of a dozen. Its ports come from its params alone, so the body waits until the
+            # node is opened (_set_collapsed).
+            self._body_deferred = True
+            if not self._locked and self._resize_handle is None:
+                self._resize_handle = _NodeResizeHandle(self)
+            self._rebuild_typed_ports()
+            return
+        self._body_deferred = False
         # Create as a child of the sink so the show() called during init (via
         # update_from_state → set_hidden(False)) doesn't flash a native OS window.
         # for_proxy: the body arrives unstyled, on purpose. Reparenting a styled tree costs
@@ -1472,7 +1487,7 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
         self._proxy = QtWidgets.QGraphicsProxyWidget(self)
         self._proxy.setWidget(chunk_widget)
         self._proxy.setPos(0, _NODE_HEADER_H)
-        if not self._locked:
+        if not self._locked and self._resize_handle is None:
             self._resize_handle = _NodeResizeHandle(self)
         # Proxies are built in deferred batches, so a node can arrive while the view is
         # already zoomed past the LOD threshold. Without this it would come up showing a
@@ -1555,16 +1570,19 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
         # prim attributes, so bail rather than crash; the scene rebuild will drop this node.
         if not self.prim.IsValid():
             return
-        if self._proxy is None:
-            return
-        try:
-            if self._proxy.widget() is None:
-                return
-        except RuntimeError:
-            # C++ QGraphicsProxyWidget already destroyed (e.g. node deleted between
-            # scheduling this deferred rebuild and it firing) -- nothing to rebuild.
-            return
         collapsed = self.chunk.has_state(ChunkFlags.State.COLLAPSED)
+        if self._proxy is None:
+            # A folded node with its body not built yet places its ports from its params.
+            if not (self._body_deferred and collapsed):
+                return
+        else:
+            try:
+                if self._proxy.widget() is None:
+                    return
+            except RuntimeError:
+                # C++ QGraphicsProxyWidget already destroyed (e.g. node deleted between
+                # scheduling this deferred rebuild and it firing) -- nothing to rebuild.
+                return
         if not collapsed and not self._proxy.isVisible():
             # An open node's ports are placed off its body's widgets, and a body hidden for
             # far zoom has no layout to read: placed now, every typed port was dropped, and
@@ -2620,6 +2638,9 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
         expanding = collapsed != self._collapsed
         self._collapsed = collapsed
         self.prepareGeometryChange()
+        if not collapsed and self._body_deferred:
+            # Opened for the first time: build the body it waited for (create_proxy).
+            self.create_proxy()
         if self._proxy is not None:
             self._proxy.setVisible(not collapsed)
         if collapsed:
@@ -3247,7 +3268,8 @@ class ChunkGraphScene(QtWidgets.QGraphicsScene):
                     # stuck at header height since create_proxy() never ran. One file load can
                     # fire several rebuilds (each wiring/reactive pass gets its own), so this
                     # is not just a theoretical race. Queue it again rather than leave it dark.
-                    if existing._proxy is None and not existing._is_dot and not existing._is_merge:
+                    if (existing._proxy is None and not existing._body_deferred
+                            and not existing._is_dot and not existing._is_merge):
                         new_nodes.append(existing)
                 except RuntimeError:
                     existing = None  # its C++ item was already destroyed somehow -- rebuild it
