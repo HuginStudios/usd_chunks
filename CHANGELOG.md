@@ -114,6 +114,10 @@ This file starts with the first release; development before that is in the commi
   in Storm. The prototype prims are numbered once per prim, so in a scatter with such rows a
   later row's `Prototypes/proto_N` path changes; a chunk that named one by path should name
   the first row's.
+- In usdview, dragging a slider or a gizmo refreshes usdview's prim tree and property view
+  when you let go (and once a second during a long drag), not after every step. The viewport
+  still shows each step. See
+  [usdview's panels during a drag](docs/node-graph-basics.md#usdviews-panels-during-a-drag).
 - **Breaking:** Auto-layout (`L`) collapses the nodes it lays out first, so each takes only its
   header's height. Press `C` or double-click a header to open one again.
 - Auto-layout (`L`) never draws a wire backwards: each node sits right of everything wired
