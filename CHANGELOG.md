@@ -102,6 +102,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- A node's params panel in the graph takes about a third less time to build. In usdview the
+  first dive into a group of 14 open nodes builds their panels in about 3.1 s of CPU instead of
+  4.3-5.3 s. The panels look the same.
 - The open and cook caches recognise the same `usd_chunks` code by what its files hold, not
   by where they are and when they were written: a second worktree, a fresh clone or a
   checkout that rewrote unchanged files reads cached results back instead of cooking every

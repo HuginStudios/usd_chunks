@@ -37,7 +37,7 @@ from usd_chunks.chunk_flags import ChunkFlags
 from usd_chunks.chunk_notice import ChunkNoticeAlias, NoticeConnection
 from usd_chunks.frontends.qt import node_theme, prim_trace, window_state
 from usd_chunks.frontends.qt.backdrop_item import BackdropItem, BackdropTextPopup
-from usd_chunks.frontends.qt.widgets import ChunkContextBreadcrumb, ContainerWidget, ChunkWidget, FilterableChunkMenu, GraphItemEntry, LabeledWidget, NODE_GRAPH_ITEMS, apply_chunk_stylesheet, disconnect_when_destroyed, ViewSlotState, pre_delete_hooks, slot_for_key
+from usd_chunks.frontends.qt.widgets import ChunkContextBreadcrumb, ContainerWidget, ChunkWidget, FilterableChunkMenu, GraphItemEntry, LabeledWidget, NODE_GRAPH_ITEMS, disconnect_when_destroyed, ViewSlotState, pre_delete_hooks, slot_for_key
 
 logger = logging.getLogger(__name__)
 
@@ -273,27 +273,6 @@ class _BodyLayoutWatcher(QtCore.QObject):
             self._on_change()
         return False
 
-
-# Hidden top-level sink widget: child QWidgets parented here avoid a native OS
-# window (and the Windows flash that comes with it) while staying off the viewport.
-_proxy_sink: QtWidgets.QWidget | None = None
-
-
-def _get_proxy_sink() -> QtWidgets.QWidget:
-    global _proxy_sink
-    # Rebuilt if Qt deleted it (a host tearing down its windows): a dead sink raised on
-    # every node body built afterwards.
-    if _proxy_sink is None or not shiboken6.isValid(_proxy_sink):
-        _proxy_sink = QtWidgets.QWidget()
-        # Logically visible (so children inherit WA_WState_Visible and isVisible()
-        # returns True for port placement) but physically suppressed so nothing renders.
-        _proxy_sink.setAttribute(QtCore.Qt.WA_DontShowOnScreen)
-        # This persistent top-level sink is never closed. Without WA_QuitOnClose=False it
-        # counts as an open window, so usdview's quitOnLastWindowClosed never fires when the
-        # main window closes and the process hangs on exit.
-        _proxy_sink.setAttribute(QtCore.Qt.WA_QuitOnClose, False)
-        _proxy_sink.show()
-    return _proxy_sink
 
 #: Inset of the floating context path from the graph viewport's top-left corner.
 _BREADCRUMB_MARGIN = 6
@@ -1466,22 +1445,13 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
             self._rebuild_typed_ports()
             return
         self._body_deferred = False
-        # Create as a child of the sink so the show() called during init (via
-        # update_from_state → set_hidden(False)) doesn't flash a native OS window.
-        # for_proxy: the body arrives unstyled, on purpose. Reparenting a styled tree costs
-        # ~22ms against ~2.5ms for an unstyled one, because the move re-resolves the style
-        # of every descendant -- more than is saved by applying the sheet early. So the
-        # sheet waits until the reparent below is done.
-        chunk_widget = ChunkWidget(self.chunk, parent=_get_proxy_sink(), for_proxy=True)
-        # setWidget() requires a top-level widget.  Reparent to None first, but set
-        # WA_DontShowOnScreen beforehand so the OS never calls ShowWindow during the
-        # transition from child → top-level.
-        chunk_widget.setAttribute(QtCore.Qt.WA_DontShowOnScreen)
-        chunk_widget.setParent(None)
-        # Now, with the move paid for: this is the one application for this tree, and any
-        # later one (set_selected) finds the guard already set.
-        chunk_widget._defer_stylesheet = False
-        apply_chunk_stylesheet(chunk_widget)
+        # Built with no parent, as QGraphicsProxyWidget.setWidget needs a top-level widget.
+        # ChunkWidget keeps a parentless body off the screen and styles it while it is
+        # still empty (build_collapsable). It used to be built under a shared hidden sink
+        # and then reparented to None, styled only after the move: the move and the late
+        # sheet each made Qt re-resolve the style of every widget in the body, about 30k
+        # events and a third of the time to build the bodies of a 14-node group.
+        chunk_widget = ChunkWidget(self.chunk, for_proxy=True)
         chunk_widget.setFixedWidth(int(self._width))
         self._chunk_widget = chunk_widget  # pin Python ref; PySide6 may GC despite Qt C++ ownership
         self._proxy = QtWidgets.QGraphicsProxyWidget(self)
