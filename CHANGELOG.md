@@ -317,6 +317,12 @@ This file starts with the first release; development before that is in the commi
 - A graph node is only as tall as its rows when a readout in it wraps over several lines.
   Before, a readout that got long text after the node was built (a cook's report) left a
   tall blank block under the node's last row.
+- A chunk that bakes a frame range (a solver) follows the keys of the chunks above it when an
+  edit in a change block cooks it: a script's `chunk.change_block()`, or the full cook a chunk
+  that previews a drag gets once the handle is let go. Every frame was baked from the same
+  keyed values, so an arm posed with keys in Pose Articulation was solved as if they never
+  changed, and an arm baked to follow a keyed path kept joint angles up to 15 degrees off a
+  fresh bake after one of the keys was dragged.
 
 ## [1.0.0-rc.3] - 2026-12-01
 
