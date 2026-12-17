@@ -1826,14 +1826,16 @@ def _key_what_moved(keyed: list, frame: float | None) -> None:
 def _write(chunk: core.ChunkBase, gizmo, value: Any) -> None:
     """apply_bindings' write: through a solve hook, or into the driver params. A keyed param
     the write moves is keyed at the current frame instead, and a wired one moves its source
-    (_key_what_moved), all in one cook."""
+    (_key_what_moved), all in one cook.
+
+    One cook whatever the write sets: a translate handle sets x, y and z, a solve hook may
+    set a dozen params, and each set on its own solves everything downstream -- a cook of
+    the chunk and all below it per param, per handle move."""
     keyed = _keyed_params(chunk)
-    if not keyed:
-        _write_params(chunk, gizmo, value)
-        return
     with chunk_cook.batched_solve():
         _write_params(chunk, gizmo, value)
-        _key_what_moved(keyed, _current_frame(chunk))
+        if keyed:
+            _key_what_moved(keyed, _current_frame(chunk))
 
 
 def _write_params(chunk: core.ChunkBase, gizmo, value: Any) -> None:

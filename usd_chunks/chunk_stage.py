@@ -2472,8 +2472,8 @@ class ChunkStageSync(metaclass=RegistrySingleton):
             return
 
         existing = getattr(vector, '_param_attr_path', None)
-        if existing and existing.startswith(str(prim_path)):
-            return  # already wired to this chunk prim
+        if existing and existing.startswith(str(prim_path)) and self._stage.GetAttributeAtPath(Sdf.Path(existing)):
+            return  # already wired to this chunk prim, and the attr is still there (see _sync_param_input)
 
         raw = getattr(vector, 'raw_value', None)
         is_expr = isinstance(raw, str) and chunk_utils.has_expression(raw)
@@ -2590,8 +2590,12 @@ class ChunkStageSync(metaclass=RegistrySingleton):
             return
 
         existing = getattr(param, '_param_attr_path', None)
-        if existing and existing.startswith(prim_path):
-            return  # already wired; data_changed already wrote the value
+        # Already wired, and data_changed already wrote the value -- while the attribute is
+        # there. An undo back to before the param was first changed takes the attribute away
+        # and leaves the param bound to it: every later edit then wrote to nothing, so it was
+        # neither saved nor an undo step of its own. Made again below instead.
+        if existing and existing.startswith(prim_path) and self._stage.GetAttributeAtPath(Sdf.Path(existing)):
+            return
 
         raw = getattr(param, 'raw_value', None)
         is_button = ChunkFlags.ParamType.BUTTON in param.evaluate_type()
