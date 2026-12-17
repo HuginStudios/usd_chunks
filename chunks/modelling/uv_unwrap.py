@@ -11,7 +11,7 @@ without touching the mesh's points: two faces meeting at a seam simply give the 
 vertex different coordinates. A triangle mesh keeps its topology exactly. A polygon mesh is
 fan-triangulated first (xatlas works on triangles, and one quad's two halves may land in
 different charts), and everything indexed by face or face-corner -- faceVarying and
-uniform primvars, GeomSubsets -- is carried onto the triangles.
+uniform primvars, normals, GeomSubsets -- is carried onto the triangles.
 
 **One Atlas** packs every mesh under the picked prim into a single 0-1 square, at one
 texel density measured in world space, so a whole asset bakes to one texture. Off, each
@@ -175,22 +175,26 @@ def _author(stage, plan: _Plan, name: str) -> None:
                 Vt.IntArray.FromNumpy(np.ascontiguousarray(plan.triangles.reshape(-1), dtype=np.int32)),
             ),
         ]
-        corner_order = plan.corners.reshape(-1)
         for primvar in api.GetPrimvars():
             if primvar.GetPrimvarName() == name:
                 continue
-            interpolation = primvar.GetInterpolation()
-            if interpolation not in (UsdGeom.Tokens.faceVarying, UsdGeom.Tokens.uniform):
-                continue
-            values = primvar.ComputeFlattened() if primvar.HasValue() else None
+            picks = _picks(plan, primvar.GetInterpolation())
+            values = primvar.ComputeFlattened() if picks is not None and primvar.HasValue() else None
             if not values:
                 continue
-            picks = corner_order if interpolation == UsdGeom.Tokens.faceVarying else plan.face_of_tri
             if picks.max(initial=-1) >= len(values):
                 blocks.append(primvar.GetAttr())
                 continue
             writes.append((primvar.GetAttr(), _remap(values, picks)))
             blocks.append(primvar.CreateIndicesAttr())
+        # `normals` is no primvar (GetPrimvars skips it) but is stored the same ways.
+        normals = mesh.GetNormalsAttr()
+        picks = _picks(plan, mesh.GetNormalsInterpolation())
+        if picks is not None and (values := normals.Get()):
+            if picks.max(initial=-1) >= len(values):
+                blocks.append(normals)
+            else:
+                writes.append((normals, _remap(values, picks)))
         for subset in UsdGeom.Subset.GetAllGeomSubsets(UsdGeom.Imageable(prim)):
             if subset.GetElementTypeAttr().Get() != UsdGeom.Tokens.face:
                 continue
@@ -215,6 +219,18 @@ def _author(stage, plan: _Plan, name: str) -> None:
             attr.Set(value)
         for attr in blocks:
             attr.Block()
+
+
+def _picks(plan: _Plan, interpolation) -> np.ndarray | None:
+    """Which old value each triangle corner (faceVarying) or triangle (uniform) takes.
+
+    None for values per point or one for the mesh: the points don't change.
+    """
+    if interpolation == UsdGeom.Tokens.faceVarying:
+        return plan.corners.reshape(-1)
+    if interpolation == UsdGeom.Tokens.uniform:
+        return plan.face_of_tri
+    return None
 
 
 def _remap(values, picks):
