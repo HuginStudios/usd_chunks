@@ -69,7 +69,7 @@ Expression syntax: @ChunkName.param_name@ — authors both a string value and a 
     )
     {
         uniform token info:chunkType = "set_variant"
-        token inputs:chunk.connect = </chunks/AddVariants.outputs:chunk>
+        token inputs:chunk.connect = </chunks/Reference1.outputs:chunk>
         string inputs:primpath_location = "@Prim.primpath_location@"
         string inputs:primpath_location.connect = </chunks/Prim.inputs:primpath_location>
         string inputs:variant_set = "test"

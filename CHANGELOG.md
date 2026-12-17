@@ -245,6 +245,9 @@ This file starts with the first release; development before that is in the commi
 - In the first file a program opens, a chunk that reads a prim from a branch it is not wired
   to says so right away, as in every file opened after it. It used to say so only at the
   first edit.
+- The `chunkgroups/examples/variant_switch.usda` example shows its variants when opened. Its
+  Set Variant sat beside the two References instead of after them, so an editor's Output showed
+  only the empty prim.
 - Undoing a change that takes a node out of the graph also moves the other nodes back to
   where they were. They stayed put until the graph was opened again.
 - A chunk wired to another only by a param wire is below it in a file opened again, as it
