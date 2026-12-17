@@ -14,6 +14,9 @@ skip_cook.changed_paths would have found by comparing the two layers again.
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import Callable, Iterator
+
 from pxr import Sdf
 
 #: Info fields the bindings refuse to set directly; each has its own way in.
@@ -26,6 +29,31 @@ _LIST_EDITED = {
 _LAYER_SKIP = frozenset({"subLayers", "subLayerOffsets"})
 
 _ROOT = Sdf.Path.absoluteRootPath
+
+#: Set by keeping_defs, for the reconcile inside it.
+_keep_def: Callable[[Sdf.Path], bool] | None = None
+
+
+@contextlib.contextmanager
+def keeping_defs(keep_def: Callable[[Sdf.Path], bool]) -> Iterator[None]:
+    """Reconcile inside, a bare parent dst has as a `def` and src as an `over` stays a `def`
+    where keep_def(path) says so, and is not a change.
+
+    A cook's Define writes `def "World"` or `over "World"` by what its stage defines, and
+    what it sees changes as a network is wired: a Mesh made first, then put after another
+    branch at a Merge, sees that branch define /World. Its `def` turned `over` was reported
+    as /World changed, and its first edit cooked everything below /World again. A `def`
+    where the cook sees a definition anyway changes nothing for the chunks that see its
+    layer: they see what it sees. Asked only where src's prim is a bare parent, an `over`
+    with nothing of its own but the prims under it (parent_only), with variant selections
+    stripped. Not an argument of reconcile, which tests wrap.
+    """
+    global _keep_def
+    held, _keep_def = _keep_def, keep_def
+    try:
+        yield
+    finally:
+        _keep_def = held
 
 
 def reconcile(src: Sdf.Layer, dst: Sdf.Layer,
@@ -66,9 +94,9 @@ def _layer_info(src: Sdf.Layer, dst: Sdf.Layer, sublayers=None) -> bool:
     return _info(src.pseudoRoot, dst.pseudoRoot, skip=_LAYER_SKIP) or moved
 
 
-def _info(s, d, skip: frozenset = frozenset()) -> bool:
+def _info(s, d, skip: frozenset = frozenset(), prim: bool = False) -> bool:
     """Set on d each info field of s it lacks or holds differently; clear the ones s lacks.
-    Whether it changed any."""
+    Whether it changed any. Given prim, d may keep its `def` (keeping_defs)."""
     changed = False
     s_keys = s.ListInfoKeys()
     d_keys = set(d.ListInfoKeys())
@@ -88,6 +116,8 @@ def _info(s, d, skip: frozenset = frozenset()) -> bool:
         value = s.GetInfo(key)
         if key in d_keys and d.GetInfo(key) == value:
             continue
+        if key == "specifier" and prim and _keep_def is not None and _keeps_def(s, d):
+            continue
         changed = True
         if key == "timeSamples":
             _time_samples(s, d, value)
@@ -104,6 +134,12 @@ def _info(s, d, skip: frozenset = frozenset()) -> bool:
         else:
             d.SetInfo(key, value)
     return changed
+
+
+def _keeps_def(s, d) -> bool:
+    """Whether d's `def` stays where s is a bare `over` parent (keeping_defs)."""
+    return (d.specifier == Sdf.SpecifierDef and parent_only(s)
+            and _keep_def(s.path.StripAllVariantSelections()))
 
 
 def _time_samples(s, d, samples: dict) -> None:
@@ -204,7 +240,7 @@ def _prim(src: Sdf.Layer, dst: Sdf.Layer, s, d, changed: set) -> None:
             if name in s_parent.nameChildren:
                 _copy(src, dst, s_parent.nameChildren[name].path)
         return
-    if _info(s, d) | _properties(src, dst, s, d):
+    if _info(s, d, prim=True) | _properties(src, dst, s, d):
         changed.add(s.path)
     for set_name, vset in s.variantSets.items():
         d_set = d.variantSets[set_name]
