@@ -220,6 +220,11 @@ This file starts with the first release; development before that is in the commi
 
 - Render Product no longer warns that a Windows path such as `C:/renders/beauty.png` is
   relative when the network is opened in the browser editor, on Linux or on macOS.
+- A group with no Output or View inside cooks again when its last chunk is also wired
+  straight to a chunk outside it, as networks saved before Ctrl+G dropped crossing wires can
+  be. That wire made the last chunk look taken, so the group had no end, handed on nothing,
+  and every chunk in it stayed held: the living-room demo drew no bowl or apples in usdview,
+  and in the browser editor nothing at all.
 - A cook read back from the cook cache or the open cache defines the parents of its prims as a
   cook would. Its `/World` was a `def` or an `over` by what else was defined where it was
   cooked, so two Meshes under one parent, read back in the other order, left one rock with
