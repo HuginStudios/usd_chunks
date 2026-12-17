@@ -224,6 +224,7 @@ def _build(scene):
     return box
 
 
+@pytest.mark.usefixtures("cooks_not_read_back")
 def test_l_splits_a_long_chain_into_branches_that_cook_the_same(tmp_path) -> None:
     with Scene.new() as scene:
         box = _build(scene)
@@ -256,6 +257,7 @@ def test_l_splits_a_long_chain_into_branches_that_cook_the_same(tmp_path) -> Non
         assert _scene_prims(scene.get_stage()) == before
 
 
+@pytest.mark.usefixtures("cooks_not_read_back")
 def test_a_chain_into_a_merge_slot_gives_that_slot_its_branches() -> None:
     with Scene.new() as scene:
         a = scene.create.cube(name="A", prim_path="/geo/a")
@@ -493,6 +495,7 @@ def test_a_chunk_stays_below_what_it_looks_up_by_an_unmarked_path(tmp_path, monk
         assert bound() == [Sdf.Path("/looks/red")]
 
 
+@pytest.mark.usefixtures("cooks_not_read_back")
 def test_a_chain_read_halfway_by_a_chunk_outside_it_keeps_what_that_chunk_gets() -> None:
     """Only Tint is shown, and it reaches the chain through a param wire to Lift: Ball, above
     Lift, is in the scene because of that wire. Moved onto a branch of its own it was lost."""
