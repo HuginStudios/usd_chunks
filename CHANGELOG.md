@@ -184,6 +184,9 @@ This file starts with the first release; development before that is in the commi
   go. Slower cooks still wait for the rest or the release. Whether a drag is slow is judged
   on a running average of its cooks, so one spike does not slow it, and the 1/30 s between
   drag cooks counts from when the last one began, so a 45 ms cook runs about twice as often.
+- A chunk wired below many others (the end of a long chain, or below a Merge of many branches)
+  cooks faster: each cook looked up the parents of every chunk wired to it, one by one. With 300
+  chunks wired to it, that took 7.5 ms a cook and now takes 0.35 ms.
 
 ### Fixed
 
