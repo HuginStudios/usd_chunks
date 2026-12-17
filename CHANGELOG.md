@@ -102,6 +102,11 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- The node graph builds a node's params panel when the view first gets close enough to show
+  it, not all at once when the graph opens. In usdview a 300-chunk network opened with none of
+  its nodes on screen spent 31 s building panels it then didn't show, and now builds none. Until
+  then a node is drawn at the height of a built node like it, or an estimate from its params,
+  and auto-layout (`L`) spaces it at that height.
 - A node's params panel in the graph takes about a third less time to build. In usdview the
   first dive into a group of 14 open nodes builds their panels in about 3.1 s of CPU instead of
   4.3-5.3 s. The panels look the same.
