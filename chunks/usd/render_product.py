@@ -7,6 +7,7 @@ Requires: pxr (OpenUSD), usd_chunks.
 from __future__ import annotations
 
 import logging
+import ntpath
 import os
 import re
 
@@ -52,7 +53,9 @@ def _warn_if_usd_cannot_find_it(product_name):
             product_name,
         )
 
-    if not os.path.isabs(product_name):
+    # A drive or share (C:/renders, //server/renders) is absolute wherever the network is
+    # opened: os.path is posixpath in the browser editor's Python and on Linux and macOS.
+    if not (os.path.isabs(product_name) or ntpath.splitdrive(product_name)[0]):
         logger.warning(
             "Render Product: %r is relative, and USD looks for a written product under "
             "the working directory rather than beside the scene. An absolute path is "

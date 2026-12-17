@@ -11,6 +11,7 @@ import importlib
 import types
 import logging
 import os
+import posixpath
 import sys
 
 import pytest
@@ -177,6 +178,17 @@ class TestRenderProduct:
             caplog.clear()
             mod._warn_if_usd_cannot_find_it(absolute)
         assert not caplog.records, "an absolute path with no placeholder is checkable"
+
+    def test_a_windows_drive_path_is_absolute_on_any_os(self, caplog, monkeypatch):
+        """A network made on Windows names its products C:/...; opened where os.path is
+        posixpath (the browser editor's Python, Linux, macOS), that was called relative."""
+        mod = importlib.import_module("chunks.usd.render_product")
+        monkeypatch.setattr(mod.os, "path", posixpath)
+
+        with caplog.at_level(logging.WARNING, logger=mod.logger.name):
+            caplog.clear()
+            mod._warn_if_usd_cannot_find_it("C:/UsdScenes/renders/beauty.png")
+        assert not caplog.records, [r.getMessage() for r in caplog.records]
 
     def test_product_name_and_type_are_authored(self):
         scene, stage = _setup_stage()
