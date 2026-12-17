@@ -187,6 +187,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- The `chunkgroups/examples/variant_switch.usda` example shows its variants when opened. Its
+  Set Variant sat beside the two References instead of after them, so an editor's Output showed
+  only the empty prim.
 - A chunk whose cook was read back from the cook cache no longer cooks again at every edit on
   another branch of the same Merge. Read back, what it reads was unknown, so it counted as
   reading everything, and each cook read it back again. Its next cook now runs the module once,
