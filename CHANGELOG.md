@@ -11,6 +11,12 @@ This file starts with the first release; development before that is in the commi
 
 ### Added
 
+- Hair and fur chunks, in `chunks/groom/`: Groom Guides grows guide strands on a surface,
+  styled by key guides you drag in the viewport; Groom Hair fills in dense hair between them
+  in three layers (undercoat, main coat, guard hairs), with a preview share and camera level
+  of detail; Groom Clump, Groom Bend, Groom Curl and Groom Frizz shape it, stacked in any
+  order; Groom Look colours it with MaterialX's `chiang_hair_bsdf`. All of it is plain USD
+  `BasisCurves`. See `docs/groom.md`.
 - A chunk can react to a simulation below it, frame by frame: a module with
   `reacts_to_solver=True` in its config, or a `reacts_to_solver(node)` hook, is cooked at each
   frame as the RBD Solver steps an articulation with a motor (not when it settles), and reads
