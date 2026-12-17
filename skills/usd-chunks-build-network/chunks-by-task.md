@@ -45,6 +45,13 @@ the network can't show, change or rebuild.
 
 - `vine`: climbing vines over the painted part of a mesh, with points for leaves.
 - `add_curves`: hair or fur strands on a mesh's faces.
+- `groom_guides`: the start of a groom: guide strands over a mesh for fur or hair, styled by key guides you drag. Pick the groom chunks over `add_curves` for a coat you clump, curl and colour.
+- `groom_hair`: dense fur or hair from `groom_guides`' guides, in layers (undercoat, main coat, guard hairs), with a preview share and camera level of detail.
+- `groom_clump`: gather `groom_hair`'s strands into clumps (locks), pulled in toward the tip.
+- `groom_bend`: bend whole clumps sideways, in arcs or J hooks.
+- `groom_curl`: curl or wave each lock as one ringlet.
+- `groom_frizz`: frizz the strands toward the tip, with a share of loose strays.
+- `groom_look`: colour the hair with a hair material: melanin or any colour, shades, stripes or patches. Put it last.
 - `trails`: a curve through every position a point has had over time (motion paths, streaks).
 - `curves_to_mesh`: curves (vines, hair, trails) as tube meshes with UVs, so they take a real material.
 
