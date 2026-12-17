@@ -62,6 +62,7 @@ stack boxes.
 - `sweep`: a section swept along a path into a solid: a handle, a bent pipe, a spring, a moulding.
 - `loft`: a solid through cross-sections: a knife blade, a guitar neck, a boat hull.
 - `rock`: shapes a closed mesh into a rock, boulder, sea stack or arch by a 0..1 field (`noise_field` Fractal); bulges merge, nothing folds through itself.
+- `melt`: melts scattered rocks into each other and into the ground with soft fillets; each touching group becomes one mesh. Keep Parts leaves trees as they are and raises the ground round each foot.
 - `select_elements`: a named group of faces, points or edges, by click, numbers, box, sphere, facing or field. The first step of most edits.
 - `group_edit`: a group from other groups: add, subtract, intersect, invert, grow or shrink.
 - `extrude`: pushes a group of faces out along their normals, as one region or each face; names the top and side faces.

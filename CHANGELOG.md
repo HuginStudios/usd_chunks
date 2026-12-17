@@ -123,6 +123,12 @@ This file starts with the first release; development before that is in the commi
   selection text too (`faces 0-11`, `* ^top`). See `docs/modelling.md`, with its known gaps,
   and `examples/scripts/mug_door_table.py` and `jar_bowl_panel.py`. Boolean and the outline
   language's shapes need manifold3d, and Rock scikit-image; each chunk asks for what it needs.
+- Melt: melts scattered rocks into each other and into the ground with soft fillets, through
+  signed distance fields. Each group of touching rocks becomes one mesh with the ground's
+  material and a `melt` primvar (1 on the rock, 0 on the ground) to mix materials by. Keep
+  Parts leaves trees and scanned rocks as they are and raises the ground round each foot;
+  Draft melts at half the Resolution while a scene is laid out. Moving one rock melts again
+  only what it reaches. Needs scipy and scikit-image. See "Melt" in `docs/modelling.md`.
 
 ### Changed
 
