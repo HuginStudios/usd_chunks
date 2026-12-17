@@ -187,6 +187,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- Picking a chunk that can't load (a library this Python lacks, an error in its module) now says
+  why in the Flet, ImGui, Blender and web editors, instead of creating nothing without a word.
+  The log names the module too, where it said "Could not load module None".
 - A chunk whose cook was read back from the cook cache no longer cooks again at every edit on
   another branch of the same Merge. Read back, what it reads was unknown, so it counted as
   reading everything, and each cook read it back again. Its next cook now runs the module once,

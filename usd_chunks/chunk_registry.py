@@ -1618,7 +1618,7 @@ class ChunkModule:
             Sequence[ChunkBase]: The created chunks, empty if loading failed.
         """
         if not self._pre_load():
-            logger.warning("Could not load module %s", self.module)
+            logger.warning("Could not load module %s", self.module_name)
             return []
 
         start = timer()
