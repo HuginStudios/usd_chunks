@@ -223,6 +223,9 @@ This file starts with the first release; development before that is in the commi
   cooked, so two Meshes under one parent, read back in the other order, left one rock with
   only an `over` above it. It was not in the scene, and the Transform below it was blocked:
   "/World/rocks/a is made by Mesh1, which isn't wired above Transform".
+- A reopened Mesh (Cube, Sphere, Torus, Cone, Tube, Grid, Ground, Plane) shows its shape's
+  params again. One whose cook took 50 ms or more (a dense torus, or any shape on a busy
+  machine) was read back from the cook cache on reopen and showed none of them.
 - Picking a chunk that can't load (a library this Python lacks, an error in its module) now says
   why in the Flet, ImGui, Blender and web editors, instead of creating nothing without a word.
   The log names the module too, where it said "Could not load module None".

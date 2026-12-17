@@ -493,6 +493,15 @@ def menu_changed(owner: chunk.Chunk, notice, sender: chunk.ChunkParamBase):
             g.set_state(chunk.ChunkFlags.State.HIDDEN | chunk.ChunkFlags.State.DISABLED)
 
 
+def _loaded(owner: chunk.Chunk, notice, sender) -> None:
+    """Show the saved shape's params on reopen. A restored mesh_type sends no change, and a
+    cook read back from the cook cache (a Mesh cook that took 50 ms or more is kept there)
+    never runs execute(), so neither shows them and every shape group stays hidden."""
+    menu = owner.get_param("mesh_type", chunk.is_param_t(str))
+    if menu is not None:
+        menu_changed(owner, notice, menu)
+
+
 def add_texture(prim: Usd.Prim, texture_file: str | None = None):
     """Bind the UV checker material to prim, with this chunk's checker.png by default."""
     path = texture_file or os.path.join(os.path.dirname(__file__), "checker.png")
@@ -560,8 +569,9 @@ def execute(node: chunk.Chunk) -> None:
     "cube1"), so each recook cleared the shape the callback had made. Every param change
     cooks the chunk anyway, from an empty layer, so the build lives here alone.
 
-    menu_changed's hidden/disabled bookkeeping is reapplied first: mesh_type's restored value
-    on load sends no change, and the panel should show the shape that is built.
+    menu_changed's hidden/disabled bookkeeping is reapplied first, so the panel shows the
+    shape that is built. Not enough on reopen: a cook read back from a cache never gets here,
+    which is what _loaded is for.
     """
     menu = node.get_param("mesh_type", chunk.is_param_t(str))
     if menu is None:
@@ -659,6 +669,7 @@ def main():
     chunk_api = chunk.Chunk("Mesh")
     chunk_api.add_params([path, menu, cube_group, sphere_group, torus_group, cone_group, tube_group, grid_group])
     chunk_api.add_callback(menu_changed, sender=menu)
+    chunk_api.add_callback(_loaded, notice_alias=chunk.ChunkNoticeAlias.CHUNK_LOADED)
 
     return chunk_api
 
