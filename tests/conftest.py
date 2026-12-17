@@ -154,12 +154,7 @@ def delete_widgets_left_by_the_file():
     app = QtWidgets.QApplication.instance() if QtWidgets is not None else None
     if app is None:
         return
-    from usd_chunks.frontends.qt import nodegraph
-
-    sink = nodegraph._proxy_sink  # shared by every graph for the whole process; keep it
     for widget in app.topLevelWidgets():
-        if widget is sink:
-            continue
         widget.close()
         widget.deleteLater()
     QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete)

@@ -82,3 +82,60 @@ def test_undo_puts_a_row_value_back(field) -> None:
             assert [row(0).value, row(1).value] == [1.0, 9.0]
         finally:
             history.close()
+
+
+@pytest.mark.parametrize("before", [0, 2])
+def test_undo_takes_an_added_row_away_and_redo_brings_it_back(before) -> None:
+    """Undo of a new row (a click in Edit Instances, a Prototypes row added) put the arrays
+    back, but the list kept the row: the edit stayed, holding the template's defaults."""
+    with Scene() as scene:
+        module = register_stub_module(main=_main)
+        (c,) = module.load()
+        scene.add_chunk(c)
+        rows = c.get_param("rows")
+        rows.size = before
+        for i in range(before):
+            _row(c, "plain", i).value = float(i + 1)
+        history = chunk_undo.History(scene.get_stage())
+        history.listen()
+        try:
+            start = history.key()
+            with chunk.change_block():
+                rows.size = before + 1
+                _row(c, "plain", before).value = 7.0
+            added = history.key()
+            assert added != start
+
+            assert history.move_to(start)
+            assert rows.size == before
+            assert [_row(c, "plain", i).value for i in range(before)] == [float(i + 1) for i in range(before)]
+            assert history.move_to(added)
+            assert rows.size == before + 1
+            assert _row(c, "plain", before).value == 7.0
+        finally:
+            history.close()
+
+
+@pytest.mark.parametrize("how", ["remove_index", "size"])
+def test_a_row_taken_away_stays_away_after_a_save(tmp_path, how) -> None:
+    """Taking a row away wrote nothing: the arrays kept it, and it came back on reopen."""
+    path = tmp_path / "net.usda"
+    with Scene() as scene:
+        module = register_stub_module(main=_main)
+        (c,) = module.load()
+        scene.add_chunk(c)
+        rows = c.get_param("rows")
+        rows.size = 3
+        for i in range(3):
+            _row(c, "plain", i).value = float(i + 1)
+        if how == "remove_index":
+            rows.remove_index(1)  # the Params panel's delete button
+        else:
+            rows.size = 2
+        kept = [_row(c, "plain", i).value for i in range(2)]
+        scene.save(str(path))
+
+    with Scene.open(str(path)) as scene:
+        (c,) = [x for x in scene.get_chunks() if x.get_param("rows") is not None]
+        assert c.get_param("rows").size == 2
+        assert [_row(c, "plain", i).value for i in range(2)] == kept

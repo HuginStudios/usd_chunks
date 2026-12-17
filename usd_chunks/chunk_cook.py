@@ -42,7 +42,7 @@ import collections
 import logging
 import os
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 
 from pxr import Ar, Sdf, Tf, Usd
@@ -101,8 +101,12 @@ _after_cook_hooks: list[Callable] = []
 # cook again without it. Weak, so a deleted chunk blocks nothing.
 _blocked: weakref.WeakSet = weakref.WeakSet()
 
-# Orders the chunks of one flush round that sit at the same depth. See break_ties_with().
+# Orders the chunks of one flush round that no wire orders. See break_ties_with().
 _tie_break: Callable | None = None
+
+# Gives the params a chunk made in its first cook of a load their saved values. See
+# restore_made_params_with().
+_restore_made: Callable | None = None
 
 # How many holds are open (hold()): while any is, nothing else cooks.
 _held = 0
@@ -138,16 +142,34 @@ def after_cook(fn: Callable) -> None:
 
 
 def break_ties_with(fn: Callable) -> None:
-    """Cook the chunks of a flush round that sit at the same depth in the order of fn(chunk).
+    """Cook the chunks of a flush round that no wire orders in the order of fn(chunk).
 
     For what sits above this module and knows what the DAG does not: a Merge's slots are on
-    the stage (chunk_stage.branch_place). Without it they cook in the order they were reached.
+    the stage (chunk_stage.branch_place). Its branches cook one after the other, and a
+    change on one reaches the later ones that read it (skip_cook.later_readers). Without
+    it they cook in the order they were reached.
 
     Args:
         fn: Called with a chunk; lower cooks first.
     """
     global _tie_break
     _tie_break = fn
+
+
+def restore_made_params_with(fn: Callable) -> None:
+    """Have fn(chunk) give the params a chunk's first cook of a load made their saved values.
+
+    For what sits above this module and knows where they are saved (chunk_stage). A Light
+    shows its prim's attributes as params it makes in its cook, so a load restored their
+    saved values only after that cook, and cooked it, and what is below it, a second time.
+    Run as the cook ends, before its driven attributes are authored, the first cook's result
+    already holds them.
+
+    Args:
+        fn: Called with the chunk.
+    """
+    global _restore_made
+    _restore_made = fn
 
 
 def _cook_order(chunk) -> tuple:
@@ -424,10 +446,77 @@ def pull_all() -> None:
 
 
 def _cooks_now(chunk) -> bool:
-    """Whether flush() would cook a pending chunk now: not mid-cook, and not deferred."""
+    """Whether flush() would cook a pending chunk now: not mid-cook, deferred or held."""
     if getattr(chunk, "_executing", False):
         return False
+    if _groups_held and _below_held(chunk):
+        return False
     return not _deferring or (_pull_only is not None and chunk.get_dag_node() in _pull_only)
+
+
+# The groups whose inside a load has still to cook (hold_below): id -> the ids inside it.
+_groups_held: dict[int, frozenset[int]] = {}
+
+
+def _below_held(chunk) -> bool:
+    """Whether chunk is below a held group, and not inside it."""
+    above = skip_cook.chunks_above(chunk)
+    return any(group in above and id(chunk) not in inside for group, inside in _groups_held.items())
+
+
+def hold_below(group) -> None:
+    """Hold back the chunks below group until release(group).
+
+    For a load, which cooks a group's inside after the chunks around it: nothing is wired
+    from a group's input to what is inside, so a solve from above runs on past the group.
+    Cooked then, a chunk below it cooked once without the group's result and again for each
+    group above it, as each one's inside came in.
+    """
+    _groups_held[id(group)] = frozenset(id(c) for c in skip_cook.inside(group))
+
+
+def release(group) -> None:
+    """Let the chunks below group cook (hold_below), and cook what no group holds now."""
+    if _groups_held.pop(id(group), None) is not None and _pending and not _flushing:
+        flush()
+
+
+@contextmanager
+def groups_held_for(roots: list) -> Iterator[Callable]:
+    """Hold what is below each group until the roots inside it have run, for a load.
+
+    A load runs its roots one by one, the chunks around a group before the ones inside it.
+    Each group holding one of roots holds back the chunks below it (hold_below) until every
+    root inside it has had its turn, and then lets them cook, once, with the group's result
+    in. The scene's own top graph holds nothing.
+
+    Yields:
+        done(root): to call once a root has had its turn, run or not.
+    """
+    left: dict[int, list] = {}
+    for root in roots:
+        top = root.get_scene().peek_root_context()
+        for group in skip_cook.groups_of(root):
+            if group is not top:
+                left.setdefault(id(group), [group, 0])[1] += 1
+    for group, _ in left.values():
+        hold_below(group)
+
+    def done(root) -> None:
+        for group in skip_cook.groups_of(root):
+            if (entry := left.get(id(group))) is not None:
+                entry[1] -= 1
+                if not entry[1]:
+                    release(group)
+
+    try:
+        yield done
+    finally:
+        for group, _ in left.values():
+            _groups_held.pop(id(group), None)
+    # Not on a raise, as solving(): what it left pending cooks at the next flush.
+    if _pending and not _flushing:
+        flush()
 
 
 @contextmanager
@@ -460,6 +549,31 @@ def _set_failed(chunk, failed: bool) -> None:
             chunk.set_state(flag)
         else:
             chunk.unset_state(flag)
+
+
+#: The longest reason kept for a failed cook: USD's own errors can run to pages.
+_MAX_PROBLEM = 600
+
+
+def _fail(chunk, problem: str | None) -> None:
+    """Mark chunk's cook as failed, with why: the node reads it as the mark changes."""
+    if chunk.has_state(ChunkFlags.State.FAILED) and cook_problem(chunk) != problem:
+        # Failed already, for another reason: cleared first, so the node hears of it.
+        _set_failed(chunk, False)
+    chunk._cook_problem = problem
+    _set_failed(chunk, True)
+
+
+def _why(error: Exception) -> str:
+    """What a node says about the error its cook raised."""
+    if isinstance(error, CookCancelled):
+        why = "Its last cook was cancelled."
+    else:
+        text = str(error).strip() or type(error).__name__
+        if len(text) > _MAX_PROBLEM:
+            text = text[:_MAX_PROBLEM].rstrip() + "…"
+        why = f"Its last cook failed: {text}"
+    return f"{why}\n\nThe nodes below it did not cook. It cooks again on the next change."
 
 
 @contextmanager
@@ -522,6 +636,9 @@ def _flush() -> None:
                                    + ", ".join(getattr(c, "name", "?") for c in chunks))
             work = [(c, *_pending.pop(c)) for c in chunks]
             work.sort(key=lambda w: _cook_order(w[0]))
+            in_turn = {id(c): i for i, c in enumerate(skip_cook.cook_order([w[0] for w in work], _tie_break))}
+            work.sort(key=lambda w: in_turn[id(w[0])])
+            reached_inside = False
             for chunk, changes, was_stale in work:
                 # Reached again since this round began: a cook before it set what it reads
                 # (a Math Ops whose a is @Mult1.result@). Decided on with only the reasons it
@@ -529,6 +646,12 @@ def _flush() -> None:
                 # new dispatch's, so it never cooked at all.
                 if chunk in _pending:
                     changes = changes + _pending.pop(chunk)[0]
+                    # And something above it is still to cook -- a later branch of a Merge it
+                    # is below, reached from an earlier one (_cook_later_readers): it waits
+                    # for that. Cooked now, it read what that branch made the last time.
+                    if _above_is_pending(chunk):
+                        _pending[chunk] = (changes, was_stale)
+                        continue
                 # Decided here, not when the solve reached it: the chunks above it
                 # have cooked by now (upstream first) and handed down what changed.
                 # A chunk that bakes a frame range is not cooked for a frame change: a new
@@ -539,6 +662,13 @@ def _flush() -> None:
                     continue
                 if not chunk.can_cook():
                     skip_cook.passed_through(chunk, changes)
+                    inside = _cook_inside(chunk, changes)
+                    reached_inside = reached_inside or inside
+                # A chunk inside a group above it was just reached: it waits for that cook,
+                # or it cooks now on the group's last result and again once that is in.
+                elif reached_inside and _above_is_pending(chunk):
+                    _pending[chunk] = (changes, was_stale)
+                    continue
                 # Not stale any more: it cooked since it was reached -- its own params,
                 # set while it ran, reach it here, and its result already takes them in.
                 if is_cook_stale(chunk):
@@ -565,6 +695,12 @@ def _flush() -> None:
             _solve_deferred.clear()
             for fn in pending:
                 fn()
+
+
+def _above_is_pending(chunk) -> bool:
+    """Whether a chunk upstream of chunk is waiting for the flush's next round."""
+    waiting = {id(c) for c in _pending if c is not chunk and _cooks_now(c)}
+    return bool(waiting) and not waiting.isdisjoint(skip_cook.chunks_above(chunk))
 
 
 @contextmanager
@@ -750,9 +886,9 @@ def cook(chunk, layer_of: Callable, stamp: Callable) -> bool:
         with key_bake.inputs_sampled(chunk):
             _run(chunk, stage, ctx, execute, layer_of, stamp)
     except Exception as e:
-        _set_failed(chunk, True)
         below = chunk_scheduler.downstream_closure(chunk.get_dag_node())
         if not isinstance(e, CookBlocked):
+            _fail(chunk, _why(e))
             _below_failed.update(below)
             raise
         # The chunks below it wait out the pass; it does not.
@@ -763,10 +899,10 @@ def cook(chunk, layer_of: Callable, stamp: Callable) -> bool:
         # A script's chunk not wired yet (chunk_scene.place) keeps quiet, and is not marked
         # as having said so: if it is still blocked once wired, that cook says it.
         pending = getattr(chunk, "_wiring_pending", False)
-        if not pending and (chunk not in _blocked or getattr(chunk, "_cook_problem", None) != str(e)):
+        if not pending and (chunk not in _blocked or cook_problem(chunk) != str(e)):
             logger.warning("%s is blocked: %s", chunk.name, e)
         _blocked.add(chunk)
-        chunk._cook_problem = None if pending else str(e)
+        _fail(chunk, None if pending else str(e))
         # It shows nothing: what the cook made without the prim it could not see -- a
         # Scatter's fallback ground -- is not its result.
         if ctx is not None and ctx.anonymous:
@@ -785,7 +921,49 @@ def cook(chunk, layer_of: Callable, stamp: Callable) -> bool:
     # out whether it can see it.
     for waiting in skip_cook.waiting_on(chunk):
         waiting.execute()
+    _cook_later_readers(chunk)
     return True
+
+
+def _cook_later_readers(chunk) -> None:
+    """Cook again the chunks on later branches of a Merge that read what chunk has changed.
+
+    Not one that is stale: it cooks anyway, and finds the change handed down to it.
+    """
+    for reader in skip_cook.later_readers(chunk, _tie_break):
+        if not is_cook_stale(reader):
+            reader.execute()
+
+
+def _cook_inside(group, changes) -> bool:
+    """Cook again the chunks inside a group that read what the chunks above it changed.
+
+    Nothing is wired from a group's input to the chunks inside it, so the solve stops at the
+    group. Left stale, it had the next view recook cook every chunk inside it; until then the
+    ones that read what changed kept their old result. The group is up to date once they are
+    reached: their cooks come in this flush's next round.
+
+    Returns:
+        Whether any was reached.
+    """
+    # A load cooks every chunk inside its groups itself, in its own order.
+    if chunk_notice._loading_stage is not None:
+        return False
+    readers = skip_cook.readers_inside(group, changes)
+    if readers is None:
+        return False
+    reached = False
+    for reader in sorted(readers, key=_cook_order):
+        # A stale one is pending already, or cooks when the view reveals it.
+        if not is_cook_stale(reader):
+            reader.execute()
+            # Not dispatched (a solve that skips a blocked chunk): the view that reveals it
+            # cooks it, as it would have cooked the whole group.
+            if not is_cook_stale(reader):
+                mark_cook_stale(reader)
+            reached = True
+    clear_cook_stale(group)
+    return reached
 
 
 def _block_below(chunk) -> None:
@@ -819,8 +997,7 @@ def _chunks_below(chunk) -> list:
 
 
 def _mark_not_cooked(chunk, blocker) -> None:
-    _set_failed(chunk, True)
-    chunk._cook_problem = f"Not cooked: {blocker.name} above it is blocked."
+    _fail(chunk, f"Not cooked: {blocker.name} above it is blocked.")
     chunk._blocked_by = weakref.ref(blocker)
 
 
@@ -979,8 +1156,10 @@ def _keep_driven(chunk, ctx: Sdf.Layer, scratch: Sdf.Layer) -> None:
 def _cook_into(chunk, stage, ctx, scratch, execute, layer_of, cached, skipping) -> None:
     """Run the module, or read its cook back from the cache, into scratch or else ctx."""
     target = scratch if scratch is not None else ctx
+    # Read back last time, its next cook runs the module: see skip_cook.learns_reads.
+    read_back = cached is not None and skipping and skip_cook.learns_reads(chunk)
     with _cooking_into(chunk, scratch, ctx):
-        if cached is None or not cached.restore(chunk, target):
+        if cached is None or read_back or not cached.restore(chunk, target):
             if cached is not None:
                 cached.before_cook(chunk)
             if skipping:
@@ -1069,7 +1248,7 @@ def _diff_cooked(chunk, stage, ctx, execute, layer_of, cached, kept) -> set[Sdf.
         reason = "it writes onto chunk prims"
     if reason is not None:
         chunk._diff_ok = False
-        skip_cook.changed_scene(chunk, state, after)
+        skip_cook.changed_scene(chunk, state, after, _tie_break)
         logger.debug("%s is cooked by clearing its layer from now on: %s", chunk.name, reason)
         return None
     _keep_driven(chunk, ctx, scratch)
@@ -1161,6 +1340,8 @@ def _run(chunk, stage, ctx, execute, layer_of, stamp) -> None:
                     # What a param drives is its own state, not the cook's
                     # output -- see ChunkBase.reauthor_driven_attrs.
                     if ctx.anonymous:
+                        if first_cook and loading and _restore_made is not None:
+                            _restore_made(chunk)
                         chunk.reauthor_driven_attrs()
                     if skipping:
                         # What the reconcile changed, when nothing else wrote to the layer since
@@ -1168,7 +1349,7 @@ def _run(chunk, stage, ctx, execute, layer_of, stamp) -> None:
                         writes = getattr(chunk, "_diff_writes", None)
                         known = (reconciled if reconciled is not None and writes is not None
                                  and writes.layer_id == ctx.identifier and not writes.outside else None)
-                        skip_cook.finish(chunk, ctx, before, known)
+                        skip_cook.finish(chunk, ctx, before, known, _tie_break)
                         if writes is not None:
                             writes.outside = False
                     if cached is not None:
@@ -1314,7 +1495,7 @@ def dispatch(chunk, node, changes, seed) -> None:
         changes: The (alias, propagator) changes that reached it.
         seed: The propagator whose execute() started the solve.
     """
-    skip_cook.note_state(chunk)
+    switched = skip_cook.note_state(chunk, _tie_break)
     if chunk in _pending:
         _pending[chunk][0].extend(changes)
     else:
@@ -1325,6 +1506,8 @@ def dispatch(chunk, node, changes, seed) -> None:
     # A chunk with no execute() (a chunkgroup) stays stale, which tells recook_for_view
     # its inside needs cooking.
     mark_cook_stale(chunk)
+    if switched:
+        _cook_later_readers(chunk)
 
 
 def mark_own_change(chunk) -> None:

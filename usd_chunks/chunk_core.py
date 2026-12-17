@@ -771,7 +771,13 @@ class ChunkContainerWidgetBase(Generic[GroupT]):
 
         self.param_widgets[param.get_hash()] = widget
 
-        if param.has_flag(ChunkFlags.ParamFlags.LABELED):
+        # An output is always named: it is a result to read, and a greyed field with no name
+        # reads as a broken control. Most outputs are declared with flags=OUTPUT alone, which
+        # replaces the LABELED a Slider has by default. Not a Label, whose label is already its
+        # placeholder text, nor a part of an output vector, which the vector names.
+        names_output = (is_output and t != ChunkFlags.ParamType.LABEL
+                        and not isinstance(self.group, ChunkVectorBase))
+        if param.has_flag(ChunkFlags.ParamFlags.LABELED) or names_output:
             layout.add_widget(widget, param.get_label())
         else:
             layout.add_widget(widget)
@@ -1369,17 +1375,16 @@ class NameSyncedContainer(Generic[ChunkT], chunk_notice.ChunkNoticePropagator):
                 if g not in cm:
                     return None
 
-                if g in cm.maps[0]:
-                    # Found g in first layer, so can look for next entry in the query
-                    idx += 1
+                # The group g names, at this level or below it: a bare name finds a param at any
+                # depth, so a path can start at a group inside another ('rows.1.value' for a list
+                # in a group). Taking only this level's own names never moved on from one below.
+                grp = self._params.get(cm[g])
+                if not grp or not isinstance(grp, ChunkContainerBase):
+                    raise NameError(f"Could not find param {name}. {g} is not a container type parameter")
 
-                    # FInd the parameter matching g and update cm to reflected the parameters own children.
-                    grp = self._params.get(cm.maps[0].get(g))
-                    if not grp or not isinstance(grp, ChunkContainerBase):
-                        raise NameError(f"Could not find param {name}. {g} is not a container type parameter")
-
-                    cm = grp.children._names
-
+                # Then look for the next name among the group's own children.
+                cm = grp.children._names
+                idx += 1
                 g = hierarchy[idx]
 
             if key := cm.get(g):
