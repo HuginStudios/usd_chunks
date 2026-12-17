@@ -99,3 +99,27 @@ def test_values_set_in_a_change_block_cook_once():
         assert apart == 2
         assert counts[place.name] == 1, f"cooked {counts[place.name]} times for one block"
         assert (place.get_param("tx").value, place.get_param("ty").value) == (3.0, 4.0)
+
+
+def test_a_handle_move_cooks_once():
+    """A handle write sets several params -- a translate handle's x, y and z, or a solve
+    hook's whole set (the Transform handle sets nine) -- and each set solved everything below
+    on its own: one handle move cooked the chunk once per param it wrote."""
+    from pxr import Gf
+
+    from usd_chunks.gizmo import runtime as chunk_gizmo
+
+    with Scene() as scene:
+        cube = scene.create.cube(prim_path="/box")
+        place = scene.create.transform(cube, primpath_location="/box")
+
+        counts = collections.Counter()
+        restore = _count_cooks("transform", counts)
+        try:
+            moved = Gf.Matrix4d().SetTranslate(Gf.Vec3d(4.0, 5.0, 6.0))
+            chunk_gizmo.apply_bindings(place, "transform", moved)
+        finally:
+            restore()
+
+        assert counts[place.name] == 1, f"cooked {counts[place.name]} times for one handle move"
+        assert tuple(place.get_param(n).value for n in ("tx", "ty", "tz")) == (4.0, 5.0, 6.0)
