@@ -11,6 +11,11 @@ This file starts with the first release; development before that is in the commi
 
 ### Added
 
+- Edit Instances chunk: moves, turns, sizes or removes single instances of a scatter by hand.
+  Put it after Scatter Points; with it selected, press B in usdview's viewport and click an
+  instance to get a row and a handle to drag it by. An edit finds its instance by where the
+  scatter put it, not by number, so a new seed never hands it to another one. See
+  `docs/edit-instances.md`.
 - A chunk can react to a simulation below it, frame by frame: a module with
   `reacts_to_solver=True` in its config, or a `reacts_to_solver(node)` hook, is cooked at each
   frame as the RBD Solver steps an articulation with a motor (not when it settles), and reads
