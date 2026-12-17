@@ -415,3 +415,17 @@ def test_inputs_at_their_default_are_left_unauthored(env):
         inp = shader.GetInput(name)
         assert inp is None or not inp.GetAttr().HasAuthoredValue(), name
     assert tuple(shader.GetInput("base_color").Get()) == pytest.approx((0.2, 0.4, 0.6))
+
+
+def test_a_menu_on_an_int_input_authors_its_option_value(env):
+    """place2d's operationorder is an int with options SRT and TRS (0, 1). Picking TRS authored
+    the string "TRS" on the int input, which failed in silence: the pick changed nothing."""
+    stage, _, entries, module = env
+    place = _create(env, next(k for k in entries if k.endswith("/place2d")))
+    order = place.get_param("operationorder")
+    assert order.value == "SRT", "the default 0 is the option SRT"
+
+    order.value = "TRS"
+    _cook(stage, place, module)
+    shader = UsdShade.Shader(stage.GetPrimAtPath(place.get_param("prim_path").value))  # no Material: not a terminal
+    assert shader.GetInput("operationorder").Get() == 1

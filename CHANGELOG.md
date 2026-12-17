@@ -187,6 +187,11 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- MaterialX Shader: a menu on a number or colour input changes the material. Picking TRS for
+  place2d's Operation Order, a ramp or noise type, triplanar's Up Axis or luminance's coefficients
+  wrote the option's name onto an int or colour input, which failed without a word, so nothing
+  changed. The input now gets the value the option stands for. Such nodes also no longer log
+  "'0' is not one of [...]" when created.
 - A chunk whose cook was read back from the cook cache no longer cooks again at every edit on
   another branch of the same Merge. Read back, what it reads was unknown, so it counted as
   reading everything, and each cook read it back again. Its next cook now runs the module once,
