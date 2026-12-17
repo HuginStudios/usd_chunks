@@ -102,6 +102,8 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- A handle move cooks its chunk, and every chunk below it, once. Each param the handle set
+  cooked them on its own: a Transform handle cooked three times per mouse move.
 - The node graph builds a node's params panel when the view first gets close enough to show
   it, not all at once when the graph opens. In usdview a 300-chunk network opened with none of
   its nodes on screen spent 31 s building panels it then didn't show, and now builds none. Until
