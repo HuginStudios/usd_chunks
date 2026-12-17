@@ -249,7 +249,13 @@ class ChunkParamWidgetBase(Generic[ParamT], chunk_notice.ChunkNoticePropagator):
             # it there, as dragging its handle does. Setting the slider would change nothing.
             if key_bake.key_edit(self.param, value):
                 return
-            self.param.value = value
+            # Visibly: a chunk held until it is wired in is blocked, and a blocked chunk ran
+            # none of its callbacks (a Mesh switched to Grid kept the Cube's params).
+            owner = self.param.get_chunk() if hasattr(self.param, "get_chunk") else None
+            if owner is None:
+                self.param.value = value
+            else:
+                chunk_notice.set_param_visibly(owner, self.param, value)
 
 
 class ChunkWidgetFactoryBase(Protocol):

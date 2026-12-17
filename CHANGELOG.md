@@ -223,6 +223,12 @@ This file starts with the first release; development before that is in the commi
   cooked, so two Meshes under one parent, read back in the other order, left one rock with
   only an `over` above it. It was not in the scene, and the Transform below it was blocked:
   "/World/rocks/a is made by Mesh1, which isn't wired above Transform".
+- A new node not yet wired in shows the params its menu picks: a Mesh switched from Cube to
+  Grid kept showing the Cube's params, in usdview and in the browser editor. A node held
+  until it is wired is blocked, which dropped its params' notices, and muted once the graph
+  recooks, which skipped its callbacks. The param widgets now set a held node's values with
+  `set_param_visibly` (moved to `chunk_notice`; `engine.set_param_visibly` still works), and
+  Mesh's show/hide callback runs `without_edit_context`, so a muted Mesh runs it too.
 - A reopened Mesh (Cube, Sphere, Torus, Cone, Tube, Grid, Ground, Plane) shows its shape's
   params again. One whose cook took 50 ms or more (a dense torus, or any shape on a busy
   machine) was read back from the cook cache on reopen and showed none of them.

@@ -1,6 +1,6 @@
 from __future__ import annotations
 from pxr import Usd, UsdGeom, Sdf, Vt
-from usd_chunks import chunk, chunk_utils
+from usd_chunks import chunk, chunk_notice, chunk_utils
 import itertools
 import logging
 import numpy as np
@@ -477,6 +477,7 @@ def build_sphere(stage, name, dimx, dimy, radius, pos=(0, 0, 0)):
     return mesh
 
 
+@chunk_notice.without_edit_context  # authors nothing: runs on a Mesh not wired in yet (muted) too
 def menu_changed(owner: chunk.Chunk, notice, sender: chunk.ChunkParamBase):
     """Show the picked shape's params and hide the rest. The build is execute()'s.
 
