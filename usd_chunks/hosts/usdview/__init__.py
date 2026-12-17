@@ -19,6 +19,7 @@ from usd_chunks.frontends.qt import undo as chunk_qt_undo
 from usd_chunks.frontends.qt import autosave as chunk_qt_autosave
 from usd_chunks.frontends.qt import widgets as chunk_qt_widgets
 from usd_chunks import chunk_stage, key_bake
+from usd_chunks.hosts.usdview.panel_refresh import PanelRefreshThrottle
 
 
 logger = logging.getLogger(__name__)
@@ -128,6 +129,9 @@ class UsdviewScene(chunk_scene.SceneSender):
     _stage_listener = None
     #: A _follow_up_axis call is waiting on the event loop.
     _up_axis_check_queued = False
+    #: Holds usdview's panel refreshes back until a drag ends (panel_refresh). Held
+    #: here: a signal connected to a plain object's method does not keep the object alive.
+    _panel_throttle = None
 
     def __init__(self, usdviewAPI: UsdviewModule.UsdviewApi):
         self.usdviewAPI: UsdviewModule.UsdviewApi = usdviewAPI
@@ -193,6 +197,10 @@ class UsdviewScene(chunk_scene.SceneSender):
         frame_slider = getattr(getattr(app_ctrl, "_ui", None), "frameSlider", None)
         if frame_slider is not None:
             self._follow_frame_slider(frame_slider)
+        # usdview refreshes every panel on each stage change, dozens of times a second while a
+        # slider is dragged. Once usdview is up: it wires its timer in its constructor.
+        if app_ctrl is not None:
+            _after_startup(lambda: setattr(self, "_panel_throttle", PanelRefreshThrottle.install(app_ctrl)))
 
     def _follow_frame_slider(self, frame_slider) -> None:
         """Have _on_frame_slider run on each frame change, after usdview's own slot.

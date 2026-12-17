@@ -227,6 +227,14 @@ with its own views. New chunks you create while inside a group are added to that
 See [ChunkGroup](core-chunks.md#chunkgroup) for how params are shared with the outside
 (lofting).
 
+## usdview's panels during a drag
+
+While you drag a slider or a gizmo, the viewport shows every step, but usdview's prim tree,
+property view and the panels under it wait until you let go. They catch up once a second
+during a long drag. Refreshing them after every step made each step slower: the property
+view measures the selected prim's bounding box again each time, and with the root selected
+that is the whole stage.
+
 ## Auto quick save (usdview)
 
 Tick **Chunks > Auto Quick Save** to have usdview keep a copy of your network while it has

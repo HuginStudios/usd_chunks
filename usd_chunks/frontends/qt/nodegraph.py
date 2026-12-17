@@ -37,7 +37,7 @@ from usd_chunks.chunk_flags import ChunkFlags
 from usd_chunks.chunk_notice import ChunkNoticeAlias, NoticeConnection
 from usd_chunks.frontends.qt import node_theme, prim_trace, window_state
 from usd_chunks.frontends.qt.backdrop_item import BackdropItem, BackdropTextPopup
-from usd_chunks.frontends.qt.widgets import ChunkContextBreadcrumb, ContainerWidget, ChunkWidget, FilterableChunkMenu, GraphItemEntry, LabeledWidget, NODE_GRAPH_ITEMS, apply_chunk_stylesheet, disconnect_when_destroyed, ViewSlotState, pre_delete_hooks, slot_for_key
+from usd_chunks.frontends.qt.widgets import ChunkContextBreadcrumb, ContainerWidget, ChunkWidget, FilterableChunkMenu, GraphItemEntry, LabeledWidget, NODE_GRAPH_ITEMS, disconnect_when_destroyed, ViewSlotState, pre_delete_hooks, slot_for_key
 
 logger = logging.getLogger(__name__)
 
@@ -274,26 +274,38 @@ class _BodyLayoutWatcher(QtCore.QObject):
         return False
 
 
-# Hidden top-level sink widget: child QWidgets parented here avoid a native OS
-# window (and the Windows flash that comes with it) while staying off the viewport.
-_proxy_sink: QtWidgets.QWidget | None = None
+# Height of one row of a node body, for a body not built yet (_estimated_body_height).
+# Measured bodies run 26-31 px a row: a Mesh 26, Scatter Points 27, a Transform 29.
+_EST_ROW_H = 28
 
 
-def _get_proxy_sink() -> QtWidgets.QWidget:
-    global _proxy_sink
-    # Rebuilt if Qt deleted it (a host tearing down its windows): a dead sink raised on
-    # every node body built afterwards.
-    if _proxy_sink is None or not shiboken6.isValid(_proxy_sink):
-        _proxy_sink = QtWidgets.QWidget()
-        # Logically visible (so children inherit WA_WState_Visible and isVisible()
-        # returns True for port placement) but physically suppressed so nothing renders.
-        _proxy_sink.setAttribute(QtCore.Qt.WA_DontShowOnScreen)
-        # This persistent top-level sink is never closed. Without WA_QuitOnClose=False it
-        # counts as an open window, so usdview's quitOnLastWindowClosed never fires when the
-        # main window closes and the process hangs on exit.
-        _proxy_sink.setAttribute(QtCore.Qt.WA_QuitOnClose, False)
-        _proxy_sink.show()
-    return _proxy_sink
+def _body_layout_key(group) -> tuple:
+    """What decides the rows of a body for this group: its params in order, which are
+    hidden, and which groups are folded. Two chunks with the same key build bodies of the
+    same height at the same width, near enough: a readout's wrapped text can still differ.
+    """
+    rows = []
+    for param in group.get_my_params():
+        hidden = param.has_state(ChunkFlags.State.HIDDEN)
+        if isinstance(param, core.ChunkContainerBase) and not isinstance(param, core.ChunkVectorBase):
+            folded = param.has_state(ChunkFlags.State.COLLAPSED)
+            rows.append((param.name, hidden, folded, () if hidden or folded else _body_layout_key(param)))
+        else:
+            rows.append((param.name, hidden))
+    return tuple(rows)
+
+
+def _count_body_rows(key: tuple) -> int:
+    """Rows a body with this layout key shows: a param each, a header per group."""
+    count = 0
+    for row in key:
+        if row[1]:
+            continue
+        count += 1
+        if len(row) == 4 and not row[2]:
+            count += _count_body_rows(row[3])
+    return count
+
 
 #: Inset of the floating context path from the graph viewport's top-left corner.
 _BREADCRUMB_MARGIN = 6
@@ -1192,6 +1204,8 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
         self._drag_companions: list[ChunkNodeItem] = []
         self._drag_pending_collapse = False
         self._proxy: QtWidgets.QGraphicsProxyWidget | None = None
+        # True while a folded node waits to build its body until it is opened (create_proxy).
+        self._body_deferred = False
         self._port_rebuild_timer: QtCore.QTimer | None = None
         # The width the user dragged this node to, saved as its size in USD; the default
         # otherwise. Nodes without a body keep a fixed one: a dot the default, a merge its pill.
@@ -1435,6 +1449,40 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
         self.update()
         return True
 
+    def _view_flattens_body(self) -> bool:
+        """Whether the view would draw this node flat right now, as _apply_lod decides:
+        zoomed out past bodies, or outside the area around the screen that keeps them."""
+        scene = self.scene()
+        views = scene.views() if scene is not None else []
+        if not views or not isinstance(views[0], ChunkGraphView):
+            return False
+        view = views[0]
+        if view.transform().m11() < _LOD_BODY_MIN_SCALE:
+            return True
+        return not view._lod_live_rect().intersects(self.sceneBoundingRect())
+
+    def _estimated_body_height(self) -> float:
+        """The full height of this node's body, for one not built yet.
+
+        A built body with the same layout at the same width gives its measured height;
+        failing that, a row height per param. Only seen as a flat box: a body is built
+        before it comes on screen, and then measures itself.
+        """
+        key = (round(self._width), _body_layout_key(self.chunk))
+        scene = self.scene()
+        known = scene._body_heights.get(key) if isinstance(scene, ChunkGraphScene) else None
+        if known is not None:
+            return known
+        return _NODE_HEADER_H + _count_body_rows(key[1]) * _EST_ROW_H + _NODE_BODY_BOTTOM
+
+    def _show_estimated_height(self) -> None:
+        """Size an open node whose body is not built yet to the body it will have."""
+        estimate = self._estimated_body_height()
+        self._full_height = estimate
+        if estimate != self._height:
+            self._height = estimate
+            self.prepareGeometryChange()
+
     def create_proxy(self):
         """Create the embedded ChunkWidget proxy. Called in deferred batches after scene build."""
         # A merge has no params, so there is no body worth embedding -- and skipping the proxy
@@ -1451,28 +1499,43 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
                 return
         except RuntimeError:
             return
-        # Create as a child of the sink so the show() called during init (via
-        # update_from_state → set_hidden(False)) doesn't flash a native OS window.
-        # for_proxy: the body arrives unstyled, on purpose. Reparenting a styled tree costs
-        # ~22ms against ~2.5ms for an unstyled one, because the move re-resolves the style
-        # of every descendant -- more than is saved by applying the sheet early. So the
-        # sheet waits until the reparent below is done.
-        chunk_widget = ChunkWidget(self.chunk, parent=_get_proxy_sink(), for_proxy=True)
-        # setWidget() requires a top-level widget.  Reparent to None first, but set
-        # WA_DontShowOnScreen beforehand so the OS never calls ShowWindow during the
-        # transition from child → top-level.
-        chunk_widget.setAttribute(QtCore.Qt.WA_DontShowOnScreen)
-        chunk_widget.setParent(None)
-        # Now, with the move paid for: this is the one application for this tree, and any
-        # later one (set_selected) finds the guard already set.
-        chunk_widget._defer_stylesheet = False
-        apply_chunk_stylesheet(chunk_widget)
+        if self._proxy is not None:
+            return
+        if self.chunk.has_state(ChunkFlags.State.COLLAPSED):
+            # A folded node shows no body, and building one is most of what a graph costs
+            # to open: 0.1-0.3 s a node in usdview, seconds for the first dive into a group
+            # of a dozen. Its ports come from its params alone, so the body waits until the
+            # node is opened (_set_collapsed).
+            self._body_deferred = True
+            if not self._locked and self._resize_handle is None:
+                self._resize_handle = _NodeResizeHandle(self)
+            self._rebuild_typed_ports()
+            return
+        if self._view_flattens_body():
+            # Off screen, or zoomed out past where bodies show: the view would flatten this
+            # body as soon as it was built. A 300-chunk graph opened with none of its nodes
+            # on screen built 252 bodies, 31 s, to show none of them. It waits until the
+            # view would show it (set_body_visible); until then the node is drawn flat at
+            # the height a body like it has (_estimated_body_height).
+            self._body_deferred = True
+            if not self._locked and self._resize_handle is None:
+                self._resize_handle = _NodeResizeHandle(self)
+            self._rebuild_typed_ports()
+            return
+        self._body_deferred = False
+        # Built with no parent, as QGraphicsProxyWidget.setWidget needs a top-level widget.
+        # ChunkWidget keeps a parentless body off the screen and styles it while it is
+        # still empty (build_collapsable). It used to be built under a shared hidden sink
+        # and then reparented to None, styled only after the move: the move and the late
+        # sheet each made Qt re-resolve the style of every widget in the body, about 30k
+        # events and a third of the time to build the bodies of a 14-node group.
+        chunk_widget = ChunkWidget(self.chunk, for_proxy=True)
         chunk_widget.setFixedWidth(int(self._width))
         self._chunk_widget = chunk_widget  # pin Python ref; PySide6 may GC despite Qt C++ ownership
         self._proxy = QtWidgets.QGraphicsProxyWidget(self)
         self._proxy.setWidget(chunk_widget)
         self._proxy.setPos(0, _NODE_HEADER_H)
-        if not self._locked:
+        if not self._locked and self._resize_handle is None:
             self._resize_handle = _NodeResizeHandle(self)
         # Proxies are built in deferred batches, so a node can arrive while the view is
         # already zoomed past the LOD threshold. Without this it would come up showing a
@@ -1555,17 +1618,21 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
         # prim attributes, so bail rather than crash; the scene rebuild will drop this node.
         if not self.prim.IsValid():
             return
-        if self._proxy is None:
-            return
-        try:
-            if self._proxy.widget() is None:
-                return
-        except RuntimeError:
-            # C++ QGraphicsProxyWidget already destroyed (e.g. node deleted between
-            # scheduling this deferred rebuild and it firing) -- nothing to rebuild.
-            return
         collapsed = self.chunk.has_state(ChunkFlags.State.COLLAPSED)
-        if not collapsed and not self._proxy.isVisible():
+        if self._proxy is None:
+            # A node whose body is not built yet (folded, or not seen) places its ports from
+            # its params.
+            if not self._body_deferred:
+                return
+        else:
+            try:
+                if self._proxy.widget() is None:
+                    return
+            except RuntimeError:
+                # C++ QGraphicsProxyWidget already destroyed (e.g. node deleted between
+                # scheduling this deferred rebuild and it firing) -- nothing to rebuild.
+                return
+        if not collapsed and self._proxy is not None and not self._proxy.isVisible():
             # An open node's ports are placed off its body's widgets, and a body hidden for
             # far zoom has no layout to read: placed now, every typed port was dropped, and
             # nothing put them back on zooming in. Keep the ports it has until the body shows
@@ -1583,9 +1650,12 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
         # reaches this rebuild, unlike a merge) and rebuilding from the primary alone would
         # drop its other slots' ports on the first body relayout.
         self._ports = [p for p in (*self._exec_in_ports, self._exec_out_port) if p is not None]
-        if collapsed:
-            # Proxy is hidden -- place ports at header centre using param list alone.
+        if collapsed or self._proxy is None:
+            # Proxy is hidden or not built -- place ports at header centre using param list
+            # alone.
             self._place_param_ports_collapsed()
+            if not collapsed:
+                self._show_estimated_height()
         else:
             self._hook_group_animations(self._proxy.widget())
             self._place_param_ports(self._proxy.widget())
@@ -1790,6 +1860,9 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
         self._full_height = _NODE_HEADER_H + chunk_widget.height() + _NODE_BODY_BOTTOM
         self._height = self._full_height
         self.prepareGeometryChange()
+        scene = self.scene()
+        if isinstance(scene, ChunkGraphScene):
+            scene._body_heights[(round(self._width), _body_layout_key(self.chunk))] = self._full_height
 
         param_widgets = {
             w.param: w
@@ -2539,6 +2612,15 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
             scene = self.scene()
             if scene:
                 scene.update_edges_for(self)
+            # getattr: setPos in __init__ lands here before these exist.
+            if (getattr(self, "_proxy", None) is None and getattr(self, "_body_deferred", False)
+                    and isinstance(scene, ChunkGraphScene)
+                    and not self.chunk.has_state(ChunkFlags.State.COLLAPSED)
+                    and not self._view_flattens_body()):
+                # Moved into view with its body still waiting: a new node is made where new
+                # nodes go, then moved to where it belongs (a paste, a drop, a file's saved
+                # position). The view only looks again when it pans or zooms.
+                scene.build_body_soon(self)
         return super().itemChange(change, value)
 
     # ------------------------------------------------------------------
@@ -2620,6 +2702,11 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
         expanding = collapsed != self._collapsed
         self._collapsed = collapsed
         self.prepareGeometryChange()
+        if not collapsed and expanding and self._body_deferred:
+            # Opened for the first time: build the body it waited for (create_proxy). Only on
+            # the open itself: a node waiting to be seen gets here on every state change, a
+            # selection too, and would place its ports again each time.
+            self.create_proxy()
         if self._proxy is not None:
             self._proxy.setVisible(not collapsed)
         if collapsed:
@@ -2694,6 +2781,14 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
         measure the same box.
         """
         proxy = self._proxy
+        if (visible and proxy is None and self._body_deferred
+                and not self.chunk.has_state(ChunkFlags.State.COLLAPSED)):
+            # Waited because nothing showed it (create_proxy): build it now, drawn flat
+            # until it is laid out and the view shows it (_on_heights_settled).
+            scene = self.scene()
+            if isinstance(scene, ChunkGraphScene):
+                scene.build_body_soon(self)
+            return
         try:
             # Don't pull the rug out from under someone mid-edit: a focused body means a
             # field is being typed into, which can only be true at a readable zoom anyway.
@@ -2812,6 +2907,13 @@ class ChunkNodeItem(QtWidgets.QGraphicsItem):
 # ---------------------------------------------------------------------------
 # Edge
 
+# The fields a value change sets: no wire or port is made of them (_may_change_edges).
+_VALUE_FIELDS = frozenset({"default", "timeSamples"})
+# The value types an expression can be written in.
+_TEXT_TYPES = frozenset({Sdf.ValueTypeNames.String, Sdf.ValueTypeNames.Token,
+                         Sdf.ValueTypeNames.StringArray, Sdf.ValueTypeNames.TokenArray})
+
+
 class ChunkEdgeItem(QtWidgets.QGraphicsPathItem):
     """Cubic bezier connecting two ChunkPortItems."""
 
@@ -2886,6 +2988,20 @@ class ChunkGraphScene(QtWidgets.QGraphicsScene):
 
     _PROXY_BATCH_SIZE = 5  # ChunkWidgets created per event-loop tick
 
+    def build_body_soon(self, node: ChunkNodeItem) -> None:
+        """Build this waiting node's body on the next tick, with others asked for meanwhile."""
+        if node in self._bodies_wanted:
+            return
+        self._bodies_wanted.append(node)
+        if len(self._bodies_wanted) == 1:
+            QtCore.QTimer.singleShot(0, self, self._build_wanted_bodies)
+
+    def _build_wanted_bodies(self) -> None:
+        wanted, self._bodies_wanted = self._bodies_wanted, []
+        live = [node for node in wanted if node._proxy is None and node.scene() is self]
+        if live:
+            self._create_proxies_batch(live, getattr(self, "_build_gen", 0))
+
     dive_into = QtCore.Signal(object)  # emitted with the CONTEXT ChunkBase when a group node is double-clicked
 
     def __init__(self, parent=None):
@@ -2899,6 +3015,10 @@ class ChunkGraphScene(QtWidgets.QGraphicsScene):
         self._heights_settled = False
         self._height_settle_timer = None
         self._build_complete = False
+        # Measured full heights of built bodies by (width, layout), for bodies not built
+        # yet (ChunkNodeItem._estimated_body_height), and the bodies the view asked for.
+        self._body_heights: dict[tuple, float] = {}
+        self._bodies_wanted: list = []
         self._stage: Usd.Stage | None = None
         self._scene_sender: chunk_scene.SceneSender | None = None
         self._nodes: dict[str, ChunkNodeItem] = {}  # prim path → node
@@ -3240,7 +3360,8 @@ class ChunkGraphScene(QtWidgets.QGraphicsScene):
                     # stuck at header height since create_proxy() never ran. One file load can
                     # fire several rebuilds (each wiring/reactive pass gets its own), so this
                     # is not just a theoretical race. Queue it again rather than leave it dark.
-                    if existing._proxy is None and not existing._is_dot and not existing._is_merge:
+                    if (existing._proxy is None and not existing._body_deferred
+                            and not existing._is_dot and not existing._is_merge):
                         new_nodes.append(existing)
                 except RuntimeError:
                     existing = None  # its C++ item was already destroyed somehow -- rebuild it
@@ -3335,6 +3456,11 @@ class ChunkGraphScene(QtWidgets.QGraphicsScene):
 
     def _on_heights_settled(self) -> None:
         self._heights_settled = True
+        # A body built since may have measured what one like it now estimates.
+        for node in list(self._nodes.values()):
+            if (node._proxy is None and node._body_deferred
+                    and not node.chunk.has_state(ChunkFlags.State.COLLAPSED)):
+                node._show_estimated_height()
         # Whatever was held off waiting for real heights can now run.
         for view in self.views():
             if hasattr(view, "_apply_lod"):
@@ -3853,6 +3979,10 @@ class ChunkGraphScene(QtWidgets.QGraphicsScene):
             return
         if sender.GetRootLayer().identifier != self._stage.GetRootLayer().identifier:
             return
+        # A cook's own stage shares the root layer and is not the scene's: it resyncs '/'
+        # as each cook ends, and every one rebuilt every wire of the graph.
+        if chunk_cook.is_cook_stage(sender):
+            return
         # Before any early return below. A wire is an inputs: property, so an edit to one or
         # any resync can move it; a cook's hundreds of plain attribute writes cannot.
         if self._fed_outputs_index is not None and (
@@ -3922,7 +4052,33 @@ class ChunkGraphScene(QtWidgets.QGraphicsScene):
         # Deferred: a single cook emits hundreds of these notices -- one per attribute it
         # writes -- and rebuilding every edge in the scene on each was 286 rebuilds for one
         # group expand. The edges only have to be right once the notices stop arriving.
-        self._request_build_edges()
+        if self._may_change_edges(notice, root):
+            self._request_build_edges()
+
+    def _may_change_edges(self, notice, root) -> bool:
+        """Whether a stage change can make or cut a wire, or change a port.
+
+        Wires and ports are made of the chunk prims' connections and expressions. A cook
+        writes beside them, never on them, and a number's value (a keyed param at each frame,
+        a node moved) is neither: a turntable rebuilt every wire of the graph four times a
+        frame, more time than the cook it showed. Anything else rebuilds, as before.
+        """
+        if root is None:
+            return True
+        root = Sdf.Path(str(root))
+        for path in notice.GetResyncedPaths():
+            if path.HasPrefix(root) or root.HasPrefix(path):
+                return True
+        for path in notice.GetChangedInfoOnlyPaths():
+            if not path.HasPrefix(root):
+                continue
+            if not path.IsPropertyPath() or not set(notice.GetChangedFields(path)) <= _VALUE_FIELDS:
+                return True
+            # A string's value can be an expression, which draws a wire.
+            attr = self._stage.GetAttributeAtPath(path)
+            if not attr or attr.GetTypeName() in _TEXT_TYPES:
+                return True
+        return False
 
 
 # ---------------------------------------------------------------------------

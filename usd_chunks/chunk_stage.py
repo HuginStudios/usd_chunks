@@ -790,6 +790,7 @@ class ChunkStageSync(metaclass=RegistrySingleton):
         # Absolute, ./ or ../, and missing input files: the network's portability.
         chunk_cook.after_cook(asset_paths.check)
         chunk_cook.break_ties_with(branch_place)
+        chunk_cook.restore_made_params_with(_restore_shown_params)
         self._attr_changed_listener = NoticeConnection(
             self._on_attr_changed, ChunkNoticeAlias.ATTRIBUTE_CHANGED, globally=True
         )
@@ -1940,6 +1941,9 @@ class ChunkStageSync(metaclass=RegistrySingleton):
             if isinstance(owner, core.ChunkListGroupBase):
                 chunk = owner.get_chunk()
                 if chunk and id(chunk) in self._chunk_prim_paths:
+                    # Not while a file loads: its arrays are what the rows are read from.
+                    if not _loading and self._records_param_writes(owner):
+                        self._sync_list_rows(chunk, owner)
                     self._refresh_gizmo_anchors(chunk)
             return
 
@@ -2243,15 +2247,55 @@ class ChunkStageSync(metaclass=RegistrySingleton):
         if found is not None:
             list_group, name, _ = found
 
-            def write() -> None:
-                # The first row, found when it runs: the row that asked may be gone by then.
-                first = _row_field(list_group, name, 0) if list_group.size else None
-                if first is not None:
-                    self._sync_list_proxy_to_usd(first)
-
-            if chunk_cook.defer_to_batch_end(("list_array", id(list_group), name), write):
+            if chunk_cook.defer_to_batch_end(("list_array", id(list_group), name),
+                                              functools.partial(self._write_list_field, list_group, name)):
                 return
         self._sync_list_proxy_to_usd(proxy_param)
+
+    def _write_list_field(self, list_group: core.ChunkListGroupBase, field: str) -> None:
+        """Write one field's array as the list's rows hold it now: none left, an empty one."""
+        # The first row, found when it runs: the row that asked may be gone by then.
+        first = _row_field(list_group, field, 0) if list_group.size else None
+        if first is not None:
+            self._sync_list_proxy_to_usd(first)
+            return
+        chunk = list_group.get_chunk()
+        prim_path = self._chunk_prim_paths.get(id(chunk)) if chunk is not None else None
+        prim = self._stage.GetPrimAtPath(Sdf.Path(prim_path)) if prim_path else None
+        lg_path = next((p for p, lg in _iter_list_group_arrays(chunk) if lg is list_group), None) if prim else None
+        if lg_path is None:
+            return
+        attr = prim.GetAttribute(f"{_INPUTS_PREFIX}{lg_path.replace('.', ':')}:{field.replace('.', ':')}")
+        if not (attr and attr.IsValid()) or not attr.Get():
+            return
+        prev_write = chunk_notice._usd_write_active
+        chunk_notice._usd_write_active = True
+        try:
+            home = chunk_utils.get_attr_home_layer(attr)
+            with Usd.EditContext(self._stage, home) if home else self._chunk_prim_edit_context(chunk):
+                attr.Set(attr.GetTypeName().type.pythonClass())
+                _store_row_expressions(attr, list_group, field)
+        finally:
+            chunk_notice._usd_write_active = prev_write
+
+    def _sync_list_rows(self, chunk: core.ChunkBase, list_group: core.ChunkListGroupBase) -> None:
+        """Write every array of a list that grew or shrank, at its new length.
+
+        How many rows a list has is how long its arrays are (_load_wire_inputs reads it so).
+        Only a value set wrote them, so a row added with its defaults, or taken away, was not
+        saved -- a deleted Prototypes row came back on reopen -- and an undo that put the arrays
+        back could not tell the list how many rows it had (_adopt_row_count).
+        """
+        fields = {field for field, _ in _row_fields(list_group.proxy_params[0])} if list_group.proxy_params else set()
+        prim_path = self._chunk_prim_paths.get(id(chunk))
+        prim = self._stage.GetPrimAtPath(Sdf.Path(prim_path)) if prim_path else None
+        lg_path = next((p for p, lg in _iter_list_group_arrays(chunk) if lg is list_group), None)
+        if prim and lg_path is not None:
+            fields |= {field for field, _ in _list_field_attrs(prim, lg_path)}
+        for field in sorted(fields):
+            write = functools.partial(self._write_list_field, list_group, field)
+            if not chunk_cook.defer_to_batch_end(("list_array", id(list_group), field), write):
+                write()
 
     def _sync_list_proxy_to_usd(self, proxy_param) -> None:
         """Write the full array for a ListGroup template param when any proxy value changes."""
@@ -4734,10 +4778,10 @@ def _adopt_row_inputs(chunk: core.ChunkBase, prim: Usd.Prim, wanted: set[str] | 
 
     A list keeps a field as one array, a value per row (inputs:prototypes:proto_scale), so
     an undo or a layer edit that puts the array back has to reach every row: Edit > Undo
-    in usdview left a Scatter Points row's Scale as edited. A row past the array's end, or
-    holding an expression, is left alone; with no array at all, the rows go back to the
-    default. The number of rows is not changed here, and a field whose array is still to be
-    written (a row set inside a change block) is left alone.
+    in usdview left a Scatter Points row's Scale as edited. The number of rows follows the
+    arrays' length (_adopt_row_count). A row holding an expression is left alone; with no
+    array at all, the rows go back to the default. A field whose array is still to be written
+    (a row set inside a change block) is left alone.
 
     Args:
         chunk: The chunk.
@@ -4745,6 +4789,7 @@ def _adopt_row_inputs(chunk: core.ChunkBase, prim: Usd.Prim, wanted: set[str] | 
         wanted: The input names to read, or None for all of them.
     """
     for lg_path, list_group in _iter_list_group_arrays(chunk):
+        _adopt_row_count(prim, lg_path, list_group, wanted)
         if not list_group.size or not list_group.proxy_params:
             continue
         for field, _ in _row_fields(list_group.proxy_params[0]):
@@ -4767,6 +4812,53 @@ def _adopt_row_inputs(chunk: core.ChunkBase, prim: Usd.Prim, wanted: set[str] | 
                     value = values[i] if i < len(values) else None
                 if value is not None and not _values_agree(value, row.value):
                     row.value = value
+
+
+def _list_field_attrs(prim: Usd.Prim, lg_path: str) -> list[tuple[str, Usd.Attribute]]:
+    """`(field, attribute)` for each array of the list at lg_path that the chunk prim holds."""
+    prefix = f"{_INPUTS_PREFIX}{lg_path.replace('.', ':')}:"
+    return [(attr.GetName()[len(prefix):].replace(":", "."), attr)
+            for attr in prim.GetAttributes() if attr.GetName().startswith(prefix)]
+
+
+def _adopt_row_count(prim: Usd.Prim, lg_path: str, list_group: core.ChunkListGroupBase,
+                     wanted: set[str] | None) -> None:
+    """Give a list as many rows as its arrays are long, as a load does (_load_wire_inputs).
+
+    Undo of a row added (a click in Edit Instances, a Prototypes row) put the arrays back,
+    but the list kept the row. Only when this list's arrays are among what changed: with
+    none left at all the list is empty, unless nothing named them (a list no row was ever
+    written for keeps its rows). A field still to be written, in a change block, says nothing.
+
+    Args:
+        prim: The chunk prim.
+        lg_path: The list's path among the chunk's params.
+        list_group: The list.
+        wanted: The input names that changed, or None for all of them.
+    """
+    prefix = f"{lg_path.replace('.', ':')}:"
+    if wanted is not None and not any(name.startswith(prefix) for name in wanted):
+        return
+    arrays = _list_field_attrs(prim, lg_path)
+    fields = {field for field, _ in arrays}
+    if list_group.proxy_params:
+        fields |= {field for field, _ in _row_fields(list_group.proxy_params[0])}
+    if any(chunk_cook.is_deferred(("list_array", id(list_group), field)) for field in fields):
+        return
+    lengths = [len(v) for _, attr in arrays
+               if (v := attr.Get(0)) is not None and not isinstance(v, str) and hasattr(v, "__len__")]
+    if not lengths and wanted is None:
+        return
+    rows = max(lengths, default=0)
+    if rows == list_group.size:
+        return
+    # Read from the stage, not an edit to write back: the arrays already say it.
+    prev_write = chunk_notice._usd_write_active
+    chunk_notice._usd_write_active = True
+    try:
+        list_group.size = rows
+    finally:
+        chunk_notice._usd_write_active = prev_write
 
 
 def _storage_attr(param: core.ChunkParamBase) -> Usd.Attribute | None:
@@ -8673,15 +8765,20 @@ def _load_chunks(
                 # Keyed over every chunk (above), the groups included: a batch holds a group's
                 # chunks but not always the groups themselves, and a chain that stops short of
                 # them tied a chunk wired after a nested group with the group's first chunk.
-                for prim, added in sorted(deferred, key=lambda item: cook_keys[id(item[1])]):
-                    if id(added) not in chunks_with_dependencies and not unseen(added):
-                        if id(added) in stale_before and not chunk_cook.is_cook_stale(added):
-                            continue
-                        is_top_level = id(added) in top_level_chunk_ids
-                        if is_top_level or can_execute_sub_chunks:
+                #
+                # What is below a group waits for the roots inside it (groups_held_for): run on
+                # from the chunks above, it cooked before the group's inside, and again as each
+                # one's inside came in -- a turntable below two groups, three times.
+                roots = [added for _, added in sorted(deferred, key=lambda item: cook_keys[id(item[1])])
+                         if id(added) not in chunks_with_dependencies and not unseen(added)
+                         and (id(added) in top_level_chunk_ids or can_execute_sub_chunks)]
+                with chunk_cook.groups_held_for(roots) as done:
+                    for added in roots:
+                        if not (id(added) in stale_before and not chunk_cook.is_cook_stale(added)):
                             if lm.initialized:
                                 lm.get_or_create_layer(added)
                             added.execute()
+                        done(added)
 
                 # Fire CHUNK_LOADED for all loaded chunks (UI notification) and restore
                 # params that were created dynamically inside execute (e.g. show_attribute).
@@ -10371,6 +10468,64 @@ def _runtime_group(chunk: core.ChunkBase, names: list[str]) -> core.ChunkGroupBa
     return container
 
 
+def _bind_to_storage(param: core.ChunkParamBase, attr: Usd.Attribute, existing: str | None,
+                     stage: Usd.Stage) -> None:
+    """Bind a param a chunk made at load to its saved storage attr, and drive the attr it showed.
+
+    Args:
+        param: The param.
+        attr: Its storage on the chunk prim, which holds the saved value or expression.
+        existing: The real prim attr it was bound to (show_attribute), or None.
+        stage: The scene's stage.
+    """
+    param._connect_param_attr(attr)
+    if not existing:
+        return
+    # By path: a chunk gated off already has its layer muted, so the real prim is not on the
+    # stage to hand over as an attribute. set_chunks_muted pushes the value once it is.
+    #
+    # Through connect_usd_attr, not a hand-rolled append + _author_driven_connections: only
+    # connect_usd_attr honours _driven_var_selections, so a param bound inside a variant
+    # (show_attribute) keeps its variant scope on this reload path. _connect_param_attr above
+    # leaves param._var_selections alone (its var_selections defaults to None, "don't
+    # touch"), but the driven connection this authors would otherwise be written outside the
+    # variant, leaking into every variant.
+    if real_attr := stage.GetAttributeAtPath(Sdf.Path(existing)):
+        param.connect_usd_attr(real_attr, var_selections=getattr(param, "_var_selections", ()))
+    # As in _sync_param_input: param._var_selections described `existing` (the real attr,
+    # just handed to connect_usd_attr above), not the chunk's own storage attr
+    # _param_attr_path is now bound to. Clear it so this param's own future value writes
+    # resolve through get_attr_home_layer instead of a stale variant scope that silently
+    # swallows them.
+    param._var_selections = ()
+
+
+def _restore_shown_params(chunk: core.ChunkBase) -> None:
+    """chunk_cook.restore_made_params_with's hook: bind what a first cook showed to its saves.
+
+    A param a chunk's cook made bound to a real prim attr (show_attribute: a Light's
+    intensity), with a value saved on the chunk prim, is bound to that storage now, as the
+    cook ends, rather than by _restore_dynamic_params after it: its saved value goes into
+    this cook's result, and the chunk and the chunks below it cook once. Only those params:
+    one a cook reads back (a list's rows, a vector) is still restored after it.
+    """
+    stage = chunk.get_scene_stage()
+    prim = stage.GetPrimAtPath(get_chunk_prim_path(chunk)) if stage is not None else None
+    if not prim:
+        return
+    prim_path = str(prim.GetPath())
+    for attr in prim.GetAttributes():
+        name = attr.GetName()
+        if not name.startswith(_INPUTS_PREFIX) or not attr.HasAuthoredValue():
+            continue
+        param = chunk.get_param(name[len(_INPUTS_PREFIX):].replace(":", "."))
+        if not isinstance(param, core.ChunkParamBase) or isinstance(param, core.ChunkVectorBase):
+            continue
+        existing = getattr(param, "_param_attr_path", None)
+        if existing and not existing.startswith(prim_path):
+            _bind_to_storage(param, attr, existing, stage)
+
+
 def _restore_dynamic_params(prim: Usd.Prim, chunk: core.ChunkBase) -> None:
     """Restore saved values for params created dynamically inside a CHUNK_LOADED callback.
 
@@ -10433,27 +10588,7 @@ def _restore_dynamic_params(prim: Usd.Prim, chunk: core.ChunkBase) -> None:
         # param and replaced a ${VAR} with a number -- so that attr becomes one the storage
         # drives instead.
         if isinstance(param, core.ChunkParamBase):
-            param._connect_param_attr(attr)
-            if existing:
-                # By path: a chunk gated off already has its layer muted, so the real prim
-                # is not on the stage to hand over as an attribute. set_chunks_muted pushes
-                # the value once it is.
-                #
-                # Through connect_usd_attr, not a hand-rolled append + _author_driven_connections:
-                # only connect_usd_attr honours _driven_var_selections, so a param bound inside a
-                # variant (show_attribute) keeps its variant scope on this reload path.
-                # _connect_param_attr above leaves param._var_selections alone (its
-                # var_selections defaults to None, "don't touch"), but the driven connection
-                # this authors would otherwise be written outside the variant, leaking into
-                # every variant.
-                if real_attr := stage.GetAttributeAtPath(Sdf.Path(existing)):
-                    param.connect_usd_attr(real_attr, var_selections=getattr(param, "_var_selections", ()))
-                # As in _sync_param_input: param._var_selections described `existing` (the
-                # real attr, just handed to connect_usd_attr above), not the chunk's own
-                # storage attr _param_attr_path is now bound to. Clear it so this param's
-                # own future value writes resolve through get_attr_home_layer instead of a
-                # stale variant scope that silently swallows them.
-                param._var_selections = ()
+            _bind_to_storage(param, attr, existing, stage)
             continue
 
         # A ${VAR} or @ref@ is restored as its text, not as the value it had at save time.

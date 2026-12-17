@@ -311,8 +311,7 @@ def apply_chunk_stylesheet(widget: QtWidgets.QWidget) -> bool:
     while parent is not None:
         if getattr(parent, _SHEET_FLAG, False) or getattr(parent, _SELF_STYLING, False):
             # Deliberately not flagged on widget itself: it may be reparented out from
-            # under this ancestor later (the node graph builds under a sink, then
-            # detaches), and would need a sheet of its own at that point.
+            # under this ancestor later, and would need a sheet of its own at that point.
             return False
         parent = parent.parentWidget()
 
@@ -3475,7 +3474,6 @@ class ChunkWidget(ContainerWidget[chunk.ChunkBase]):
 
     # Overridden per-instance in __init__; here so any path that reads it before
     # construction finishes finds a value rather than an AttributeError.
-    _defer_stylesheet = False
     _node_body = False
 
     # Params pages and the ChunkGroup sections on them, told when a chunk is lofted or
@@ -3505,8 +3503,6 @@ class ChunkWidget(ContainerWidget[chunk.ChunkBase]):
     ):
         # Must be set before super().__init__ so build_collapsable sees the correct role.
         self._is_tab_context_widget = is_tab_context
-        # Node bodies style themselves after their reparent, not during construction.
-        self._defer_stylesheet = for_proxy
         # A node's body in the graph, rather than a Params page. Set before super().__init__,
         # which builds the contents.
         self._node_body = for_proxy
@@ -3760,12 +3756,14 @@ class ChunkWidget(ContainerWidget[chunk.ChunkBase]):
         # the base __init__ -- by which point _build_param_widgets has filled the subtree
         # that setStyleSheet then has to re-polish. At this point the tree is still empty.
         #
-        # Skipped for a node body: that one is reparented to None on its way into a
-        # QGraphicsProxyWidget, and reparenting a *styled* tree costs ~22ms against ~2.5ms
-        # unstyled -- more than the full-tree sheet it was meant to save. create_proxy
-        # applies it once the reparent is done instead. Measured, both orderings.
-        if not self._defer_stylesheet:
-            apply_chunk_stylesheet(self)
+        # A node body is built with no parent, for a QGraphicsProxyWidget, and is never a
+        # window of its own: without these, the show() at the end of construction
+        # (update_from_state) would open one, and it would count as an open window that
+        # keeps the host running after its main window closes.
+        if self._node_body and self.parentWidget() is None:
+            self.setAttribute(QtCore.Qt.WidgetAttribute.WA_DontShowOnScreen)
+            self.setAttribute(QtCore.Qt.WidgetAttribute.WA_QuitOnClose, False)
+        apply_chunk_stylesheet(self)
 
         if not isinstance(self.group, chunk.ChunkBase):
             return
@@ -4111,10 +4109,8 @@ class ChunkWidget(ContainerWidget[chunk.ChunkBase]):
         # the selection border rides a dynamic property resolved by that one sheet.
         # build_collapsable now does this while the subtree is still empty, so this is
         # normally its no-op guard path; it still matters for a widget reparented out from
-        # under whatever was covering it. Deferred for a proxy-bound body -- see
-        # build_collapsable.
-        if not self._defer_stylesheet:
-            apply_chunk_stylesheet(self)
+        # under whatever was covering it.
+        apply_chunk_stylesheet(self)
 
         if self.property("chunkSelected") != selected:
             self.setProperty("chunkSelected", selected)

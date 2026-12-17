@@ -111,6 +111,9 @@ class CookRecord:
     scene_changed: bool = False
     #: It cannot cook on its inputs alone, and cooks on the whole stage from now on.
     unmaskable: bool = False
+    #: Its last cook was read back from the cook cache, so what it reads is not known: its
+    #: next cook runs the module (learns_reads), or it counts as reading everything for good.
+    read_back: bool = False
     #: The names of the siblings it read without being wired to them, already warned about.
     #: Emptied by a rewire.
     warned_siblings: frozenset[str] = frozenset()
@@ -124,6 +127,8 @@ class CookRecord:
     later: tuple | None = None
     #: (chunk_scheduler.shape_version(), weakrefs to it and the chunks wired to it): _chunk_prims.
     wired: tuple | None = None
+    #: (chunk_scheduler.shape_version(), weakrefs to the chunks inside it, a group): _inside.
+    inside: tuple | None = None
 
 
 # Weak, so a record goes with its chunk; chunks hash by an id no copy shares.
@@ -1131,6 +1136,11 @@ def _groups_of(chunk) -> Iterator:
         owner = owner.get_owner()
 
 
+def groups_of(chunk) -> list:
+    """The context chunks (chunkgroups, then the tab) that hold chunk, innermost first."""
+    return list(_groups_of(chunk))
+
+
 def layers_below(chunk, layer_of: Callable) -> frozenset[str]:
     """The identifiers of the layers of the chunks below chunk: what it never sees.
 
@@ -1517,16 +1527,25 @@ def _is_chunk(prop) -> bool:
 def hand_down(chunk, changed: Iterable[Sdf.Path], place: Callable | None = None) -> None:
     """Tell every chunk below chunk that these paths changed since it last looked.
 
-    Given place (hidden_layers), the chunks on later branches of a Merge it feeds too.
+    Given place (hidden_layers), the chunks on later branches of a Merge it feeds too. The
+    chunks inside a group below it too, which read what its input brings in, though no wire
+    says so: not those of a group holding chunk.
     """
     changed = frozenset(changed)
     if not changed:
         return
+    own = None
     for node in chunk_scheduler.downstream_closure(chunk.get_dag_node()):
         prop = node.propagator
         if prop is None or prop is chunk or not _is_chunk(prop):
             continue
         record(prop).pending.update(changed)
+        if prop.get_context() is prop:
+            if own is None:
+                own = {id(group) for group in _groups_of(chunk)}
+            if id(prop) not in own:
+                for inner in inside(prop):
+                    record(inner).pending.update(changed)
     for later in _later_branches(chunk, place):
         record(later).pending.update(changed)
 
@@ -1709,6 +1728,7 @@ def run(chunk, main: Usd.Stage, layer: Sdf.Layer, execute, layer_of: Callable | 
     whole one and a first one too.
     """
     rec = record(chunk)
+    rec.read_back = False
     outputs = rec.outputs
     unmaskable = rec.unmaskable
     inputs: set[Sdf.Path] | None = None
@@ -2034,13 +2054,63 @@ def later_readers(chunk, place: Callable | None) -> list:
     The solve that cooked chunk reaches the chunks wired below it. These it does not reach:
     chunk_cook cooks them again.
 
+    Not a chunk with no module to cook (a group, an Output): it reads nothing, and as one
+    that never recorded a read it seemed to read everything. A group cooked that way cooks
+    every chunk inside it at the next view recook. Two groups on one Merge marked each other,
+    so every view recook, diving out of a group among them, cooked the whole network.
+
     Args:
         chunk: The chunk that has cooked, been disabled or been enabled, and handed down
             what that changed.
         place: As hidden_layers takes it.
     """
     return [c for c in _later_branches(chunk, place)
-            if (rec := record(c)).mask is None or _touches(rec.pending, rec.mask)]
+            if c.can_cook() and ((rec := record(c)).mask is None or _touches(rec.pending, rec.mask))]
+
+
+def inside(group) -> list:
+    """The chunks inside group, and inside the groups in it. Cached until the graph changes."""
+    rec = record(group)
+    version = chunk_scheduler.shape_version()
+    if rec.inside is None or rec.inside[0] != version:
+        rec.inside = (version, tuple(weakref.ref(c) for c in group.get_scene().get_chunks()
+                                     if any(holder is group for holder in _groups_of(c))))
+    return [c for ref in rec.inside[1] if (c := ref()) is not None]
+
+
+def readers_inside(group, reasons: list) -> list | None:
+    """The chunks inside a group the solve reached that read what the chunks above it changed.
+
+    The solve stops at a group: nothing is wired from its input to the chunks inside it. What
+    the chunks above it changed was handed to them (hand_down), and these are the ones it
+    touches, to cook again as the chunks below it would.
+
+    Args:
+        group: The group, with no execute() to run.
+        reasons: The (alias, propagator) pairs that dirtied it, as for should_skip.
+
+    Returns:
+        None when that cannot be told: no reason, or a change of the group's own params,
+        which every chunk inside may read, or the scene's top graph. Then its inside cooks
+        whole, as before, at the next view recook. Empty when only a chunk inside it
+        changed: its own cook said so.
+    """
+    if not reasons or group is group.get_scene().peek_root_context():
+        return None
+    above = False
+    for _alias, source in reasons:
+        if _own_input(group, source):
+            return None
+        # A param's change is its chunk's: a value typed into a chunk inside the group.
+        owner = source
+        while owner is not None and not _is_chunk(owner):
+            owner = owner.get_owner()
+        if owner is not None and not any(holder is group for holder in _groups_of(owner)):
+            above = True
+    if not above:
+        return []
+    return [c for c in inside(group)
+            if c.can_cook() and ((rec := record(c)).mask is None or _touches(rec.pending, rec.mask))]
 
 
 def cook_order(chunks: list, place: Callable | None) -> list:
@@ -2171,6 +2241,18 @@ def restored(chunk, layer: Sdf.Layer) -> None:
     rec.mask = None
     rec.looked_up = None
     rec.everything = False
+    rec.read_back = True
+
+
+def learns_reads(chunk) -> bool:
+    """Whether chunk's next cook should run its module rather than read back from the cache.
+
+    True after a read back (restored): with what it reads unknown it counts as a reader of
+    every change on an earlier branch of its Merge (later_readers), and read back again it
+    would stay unknown, so it cooked at every edit there. One cook through run() records
+    what it reads; after that it is skipped like any other.
+    """
+    return record(chunk).read_back
 
 
 def memo(chunk) -> dict | None:
@@ -2213,6 +2295,7 @@ def adopt(chunk, kept: dict, layer: Sdf.Layer, main: Usd.Stage) -> None:
     rec.outputs = frozenset(output_paths(layer))
     rec.scene = scene_state(main)
     rec.layer = layer.identifier
+    rec.read_back = False  # what it reads is known again
 
 
 def unaccounted(chunk) -> None:

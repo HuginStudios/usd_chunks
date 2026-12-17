@@ -11,6 +11,13 @@ This file starts with the first release; development before that is in the commi
 
 ### Added
 
+- Poly Reduce: Thin Pieces mode, for foliage made of loose pieces (conifer needles, leaf
+  cards). It keeps Keep % of the pieces and grows each one kept, so a far tree looks the same
+  with a fraction of the triangles; the trunk and branches stay whole. Reduce, which shrinks
+  each needle, left conifers bald. Foliage picks the pieces by mesh or material subset name
+  (leaf, needle, twig, ... by default). In a forest scene, 25% took the trees from 19.2M
+  triangles to 5.3M, and a rendered frame from 18.8 GB of RAM to 9.4 GB and from 7.6 GB of GPU
+  memory to 4.6 GB.
 - Auto-layout (`L`) shortens long chains: chunks that don't build on each other go onto
   short branches joined by a Merge, and a chunk moves up beside the branch it reads from.
   The scene cooks the same. Which chunks build on which comes from what each one's last
@@ -95,6 +102,41 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- The node graph builds a node's params panel when the view first gets close enough to show
+  it, not all at once when the graph opens. In usdview a 300-chunk network opened with none of
+  its nodes on screen spent 31 s building panels it then didn't show, and now builds none. Until
+  then a node is drawn at the height of a built node like it, or an estimate from its params,
+  and auto-layout (`L`) spaces it at that height.
+- A node's params panel in the graph takes about a third less time to build. In usdview the
+  first dive into a group of 14 open nodes builds their panels in about 3.1 s of CPU instead of
+  4.3-5.3 s. The panels look the same.
+- The open and cook caches recognise the same `usd_chunks` code by what its files hold, not
+  by where they are and when they were written: a second worktree, a fresh clone or a
+  checkout that rewrote unchanged files reads cached results back instead of cooking every
+  chunk again.
+- An update to the node graph, the widgets or a host app (usdview, Houdini, Blender) no longer
+  empties the open and cook caches: the next open reads cached results back instead of cooking
+  every chunk again. Only changes to the rest of `usd_chunks` or to a chunk's own folder do.
+- Editing a chunk whose cook is cached no longer stalls for about 0.7 s while the cook cache
+  checks its size. It read each file's size one by one (17,000 files in a full 2 GB cache)
+  and now reads the folder in one listing (~35 ms). In usdview the stall came half a second
+  after the last edit, so right after a slider drag stopped.
+- The node graph no longer rebuilds every wire after each cook, or when a number changes. In
+  usdview a keyed turntable plays at about 47 ms a frame instead of 80, and a single edit
+  takes about half as long. Wires are still redrawn when one is made or cut.
+- A folded node builds its params panel the first time it is opened, not when the graph is
+  drawn. In usdview the first dive into a group of folded nodes takes about 0.3 s instead
+  of 1.5-4.7 s; opening a node for the first time takes a moment longer (0.2-0.7 s).
+- **Breaking:** Scatter Points: Prototypes rows that name the same prim (and the same variants)
+  share one prototype prim, so a renderer loads that asset once. Before, each row made its own
+  copy: a forest with the same firs in two rows used 2.7 GB more RAM and 1.5 GB more GPU memory
+  in Storm. The prototype prims are numbered once per prim, so in a scatter with such rows a
+  later row's `Prototypes/proto_N` path changes; a chunk that named one by path should name
+  the first row's.
+- In usdview, dragging a slider or a gizmo refreshes usdview's prim tree and property view
+  when you let go (and once a second during a long drag), not after every step. The viewport
+  still shows each step. See
+  [usdview's panels during a drag](docs/node-graph-basics.md#usdviews-panels-during-a-drag).
 - **Breaking:** Auto-layout (`L`) collapses the nodes it lays out first, so each takes only its
   header's height. Press `C` or double-click a header to open one again.
 - Auto-layout (`L`) never draws a wire backwards: each node sits right of everything wired
@@ -145,6 +187,28 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A chunk whose cook was read back from the cook cache no longer cooks again at every edit on
+  another branch of the same Merge. Read back, what it reads was unknown, so it counted as
+  reading everything, and each cook read it back again. Its next cook now runs the module once,
+  and after that it is skipped as usual.
+- A list row taken away (Scatter Points' Prototypes, a Wedge range) stays gone after a save:
+  the file kept it and it came back on reopen. Undo of a row added (a click in Edit Instances)
+  takes the row away again, and undo of a row deleted brings it back; before, the list kept
+  the rows it had.
+- Opening a network cooks a chunk below a chunkgroup once, after the group's inside. It
+  cooked first without the group's result and again for each group above it: a turntable
+  below two groups cooked three times on every open.
+- A Light opened with a network cooks once, with its saved values, and so do the chunks
+  below it. Its first cook used its defaults and it cooked again once the values were
+  restored.
+- An edit above a chunkgroup reaches the chunks inside it that read what changed, right
+  away. Before, a Scatter inside a group kept scattering on the ground as it was before the
+  ground grew, until the next dive in or out of a group, wire or view switch, which then
+  cooked every chunk in the group. An edit inside a group no longer has that next view
+  switch cook the whole group again either.
+- A group on a Merge's branch no longer cooks again, every chunk inside it, when a chunk on
+  another branch cooks. With two groups on one Merge, every dive out of a group, wire or
+  view switch after an edit cooked the whole network.
 - A Merge's branches cook one after the other, top input first, whatever their lengths. A
   chunk that reads what an earlier branch makes cooks again when that branch changes, or when
   a chunk on it is disabled. Before, an edit on one branch left such a chunk with its old

@@ -130,7 +130,8 @@ def test_a_node_collapsed_before_its_proxy_settles_keeps_its_body_hidden(graph) 
     _pump(qapp, 0.3)  # long enough for the proxy to build and heights to settle
 
     assert node._height == nodegraph._NODE_HEADER_H
-    assert node._proxy is not None and not node._proxy.isVisible()
+    # A folded node builds no body until it is opened; one that has a body keeps it hidden.
+    assert node._proxy is None or not node._proxy.isVisible()
 
 
 def test_collapsing_a_wired_node_keeps_the_connected_ports_off_the_exec_ports(graph) -> None:
