@@ -1156,8 +1156,10 @@ def _keep_driven(chunk, ctx: Sdf.Layer, scratch: Sdf.Layer) -> None:
 def _cook_into(chunk, stage, ctx, scratch, execute, layer_of, cached, skipping) -> None:
     """Run the module, or read its cook back from the cache, into scratch or else ctx."""
     target = scratch if scratch is not None else ctx
+    # Read back last time, its next cook runs the module: see skip_cook.learns_reads.
+    read_back = cached is not None and skipping and skip_cook.learns_reads(chunk)
     with _cooking_into(chunk, scratch, ctx):
-        if cached is None or not cached.restore(chunk, target):
+        if cached is None or read_back or not cached.restore(chunk, target):
             if cached is not None:
                 cached.before_cook(chunk)
             if skipping:

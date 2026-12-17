@@ -111,6 +111,9 @@ class CookRecord:
     scene_changed: bool = False
     #: It cannot cook on its inputs alone, and cooks on the whole stage from now on.
     unmaskable: bool = False
+    #: Its last cook was read back from the cook cache, so what it reads is not known: its
+    #: next cook runs the module (learns_reads), or it counts as reading everything for good.
+    read_back: bool = False
     #: The names of the siblings it read without being wired to them, already warned about.
     #: Emptied by a rewire.
     warned_siblings: frozenset[str] = frozenset()
@@ -1725,6 +1728,7 @@ def run(chunk, main: Usd.Stage, layer: Sdf.Layer, execute, layer_of: Callable | 
     whole one and a first one too.
     """
     rec = record(chunk)
+    rec.read_back = False
     outputs = rec.outputs
     unmaskable = rec.unmaskable
     inputs: set[Sdf.Path] | None = None
@@ -2237,6 +2241,18 @@ def restored(chunk, layer: Sdf.Layer) -> None:
     rec.mask = None
     rec.looked_up = None
     rec.everything = False
+    rec.read_back = True
+
+
+def learns_reads(chunk) -> bool:
+    """Whether chunk's next cook should run its module rather than read back from the cache.
+
+    True after a read back (restored): with what it reads unknown it counts as a reader of
+    every change on an earlier branch of its Merge (later_readers), and read back again it
+    would stay unknown, so it cooked at every edit there. One cook through run() records
+    what it reads; after that it is skipped like any other.
+    """
+    return record(chunk).read_back
 
 
 def memo(chunk) -> dict | None:
@@ -2279,6 +2295,7 @@ def adopt(chunk, kept: dict, layer: Sdf.Layer, main: Usd.Stage) -> None:
     rec.outputs = frozenset(output_paths(layer))
     rec.scene = scene_state(main)
     rec.layer = layer.identifier
+    rec.read_back = False  # what it reads is known again
 
 
 def unaccounted(chunk) -> None:
