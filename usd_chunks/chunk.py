@@ -343,8 +343,8 @@ class Menu(ChunkParamBase[str]):
     """A menu param: one choice out of menu_items.
 
     A value is taken as the item it names whatever its case, spaces and underscores
-    ("distant_light" is "DistantLight"). Any other value falls back to the first item, with a
-    warning.
+    ("distant_light" is "DistantLight"). An empty value (no default_value given) is the first
+    item; any other value falls back to the first item, with a warning.
 
     Attributes:
         menu_items: A list of items to display in the menu
@@ -394,6 +394,10 @@ class Menu(ChunkParamBase[str]):
                     return val
                 if (match := _same_menu_item(val, self.menu_items)) is not None:
                     return match
+                if val == "":
+                    # Unset: a Menu declared with menu_items and no default_value (Light,
+                    # Prim) starts at its first item. Only a value naming no item is worth a word.
+                    return self.menu_items[0]
                 logger.warning("%s: %r is not one of %s; using %r", self.name, val, list(self.menu_items),
                                self.menu_items[0])
                 return self.menu_items[0]
