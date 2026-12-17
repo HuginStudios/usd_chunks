@@ -18,6 +18,7 @@ params = [param_for_prop(p) for p in d.inputs]
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from dataclasses import dataclass, field
 from collections.abc import Iterator
@@ -94,6 +95,9 @@ class ShaderProp:
         page (str): Sdr page, used to group params into collapsible Groups
         help (str): Documentation, used as the param tooltip
         options (tuple): Allowed string values, making the param a Menu
+        option_values (tuple): The value each option stands for, as text ("" when the
+            definition gives none): MaterialX's enumvalues. An int, float or vector input
+            with options takes the option's value, not its name (see option_value)
     """
 
     name: str
@@ -105,6 +109,68 @@ class ShaderProp:
     page: str = ""
     help: str = ""
     options: tuple = ()
+    option_values: tuple = ()
+
+
+#: Input types whose menu choice is authored as the option's name itself.
+NAME_TYPES = frozenset({"string", "token"})
+
+
+def option_value(prop: ShaderProp, name: str) -> Any:
+    """The value to author for the menu choice `name` on `prop`'s input.
+
+    A string or token input takes the name. An int, float or vector input takes the value
+    the option stands for: its enumvalue ("TRS" on place2d's int operationorder is 1,
+    "rec709" on luminance's color3 lumacoeffs is (0.2126, 0.7152, 0.0722)), or for an int
+    with no enumvalues the option's index, as MaterialX defines it. Authoring the name
+    instead fails on such an input, so a menu pick changed nothing.
+
+    Returns:
+        The value, or None when it can't be read (a name that is no option, a malformed
+        value): nothing should be authored then.
+    """
+    if not prop.options or prop.sdf_type in NAME_TYPES:
+        return name
+    if name not in prop.options:
+        return None
+    index = prop.options.index(name)
+    text = prop.option_values[index].strip() if index < len(prop.option_values) else ""
+    if not text:
+        return index if prop.sdf_type == "int" else None
+    try:
+        numbers = [float(x) for x in re.split(r"[,\s]+", text) if x]
+    except ValueError:
+        return None
+    if not numbers:
+        return None
+    if prop.sdf_type == "int":
+        return int(numbers[0])
+    if prop.sdf_type in ("float", "double", "half"):
+        return numbers[0]
+    return tuple(numbers)
+
+
+def option_name(prop: ShaderProp, value: Any) -> str | None:
+    """The option whose value is `value` (the first, when several share it), or None."""
+    value = _coerce_default(value)
+    for name in prop.options:
+        if _same_value(option_value(prop, name), value):
+            return name
+    return None
+
+
+def _same_value(a: Any, b: Any) -> bool:
+    if a is None or b is None:
+        return False
+    if isinstance(a, (tuple, list)) or isinstance(b, (tuple, list)):
+        try:
+            a, b = tuple(a), tuple(b)
+        except TypeError:
+            return False
+        return len(a) == len(b) and all(_same_value(x, y) for x, y in zip(a, b))
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool):
+        return abs(float(a) - float(b)) <= 1e-6
+    return a == b
 
 
 @dataclass(frozen=True)
@@ -165,6 +231,7 @@ def _prop_from_sdr(prop, is_output: bool) -> ShaderProp | None:
         page=prop.GetPage() or "",
         help=prop.GetHelp() or "",
         options=tuple(str(o[0]) for o in (prop.GetOptions() or ()) if o),
+        option_values=tuple(str(o[1]) if len(o) > 1 else "" for o in (prop.GetOptions() or ()) if o),
     )
 
 
@@ -365,11 +432,16 @@ def param_for_prop(prop: ShaderProp):
     default = _coerce_default(prop.default)
 
     if prop.options:
+        # The default is a value (int operationorder's 0), the menu holds names: the option
+        # that stands for it. Kept as text for one that none stands for, as before.
+        name = option_name(prop, default)
+        if name is None:
+            name = str(default) if default is not None else prop.options[0]
         return chunk.Menu(
             prop.name,
             prop.label,
             menu_items=list(prop.options),
-            default_value=str(default) if default is not None else prop.options[0],
+            default_value=name,
             flags=ChunkFlags.ParamFlags.LABELED,
         )
 

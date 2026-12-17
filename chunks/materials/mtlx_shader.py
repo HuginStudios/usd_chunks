@@ -584,18 +584,23 @@ def _author_shader(node, stage, sdef, prim_path, shader_path) -> None:
         # shades every surface black in Aurora. Such an input is at its default while the
         # param still holds the value it was built with.
         default = prop.default if prop.default is not None else getattr(param, "default_value", None)
-        at_default = _at_default(param.value, default)
-        if not at_default:
+        # A menu on an int, float or vector input holds the option's name; the input takes the
+        # value it stands for (MaterialX enumvalues), which the param can't write itself.
+        by_option = bool(prop.options) and prop.sdf_type not in shader_defs.NAME_TYPES
+        value = shader_defs.option_value(prop, param.value) if by_option else param.value
+        at_default = _at_default(value, default)
+        if not at_default and value is not None:
             try:
-                inp.Set(param.value)
+                inp.Set(value)
             except Exception:  # noqa: BLE001 - param value this input type cannot hold
                 pass
         if prop.sdf_type == "asset":
             _author_color_space(node, inp.GetAttr())
 
         # Driving the input from the param writes the param's value onto it: only for a value
-        # that isn't the default (and no longer for one set back to it).
-        if at_default:
+        # that isn't the default (and no longer for one set back to it), and never for an
+        # option's name, which the input can't hold.
+        if at_default or by_option:
             param.release_usd_attr(inp.GetAttr())
         else:
             param.connect_usd_attr(inp.GetAttr())

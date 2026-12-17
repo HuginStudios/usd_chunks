@@ -214,6 +214,11 @@ This file starts with the first release; development before that is in the commi
 - A Light opened with a network cooks once, with its saved values, and so do the chunks
   below it. Its first cook used its defaults and it cooked again once the values were
   restored.
+- MaterialX Shader: a menu on a number or colour input changes the material. Picking TRS for
+  place2d's Operation Order, a ramp or noise type, triplanar's Up Axis or luminance's coefficients
+  wrote the option's name onto an int or colour input, which failed without a word, so nothing
+  changed. The input now gets the value the option stands for. Such nodes also no longer log
+  "'0' is not one of [...]" when created.
 - An edit above a chunkgroup reaches the chunks inside it that read what changed, right
   away. Before, a Scatter inside a group kept scattering on the ground as it was before the
   ground grew, until the next dive in or out of a group, wire or view switch, which then
