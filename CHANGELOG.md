@@ -317,6 +317,9 @@ This file starts with the first release; development before that is in the commi
 - A graph node is only as tall as its rows when a readout in it wraps over several lines.
   Before, a readout that got long text after the node was built (a cook's report) left a
   tall blank block under the node's last row.
+- Mesh writes normals on the cube, grid, tube and sphere, as it did on the torus and cone.
+  Without them a MaterialX material that reads the normal (`triplanarprojection`) failed to
+  compile in usdview's Storm and the shape drew grey. The cube and the tube's caps shade flat.
 
 ## [1.0.0-rc.3] - 2026-12-01
 
