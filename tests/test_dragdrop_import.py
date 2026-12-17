@@ -441,8 +441,11 @@ def _field_text(qapp, gv, chunk_obj, param_name):
         if node is not None and getattr(node, "_chunk_widget", None) is not None:
             break
         if node is not None and node._body_deferred:
-            # A folded node builds its fields when it is opened, as a person would to read them.
+            # A folded node builds its fields when it is opened, and one off screen when the
+            # view shows it: open it and look at it, as a person would to read them.
             chunk_obj.unset_state(ChunkFlags.State.COLLAPSED)
+            gv.centerOn(node)
+            gv._apply_lod()
         qapp.processEvents()
     assert node is not None and node._chunk_widget is not None
     _pump(qapp, 0.3)
