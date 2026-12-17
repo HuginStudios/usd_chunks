@@ -1851,10 +1851,14 @@ class ChunkCommon(AttributesBase):
                 # opened on another machine) leaves that one chunk to fail at its cook: refusing
                 # it here aborted the whole open, and nothing of the network could be seen or
                 # fixed. The path is kept, so a save doesn't lose it.
+                try:
+                    where = self.get_identifier()
+                except AttributeError:  # checked while still being built (a Group's icon): no owner yet
+                    where = attr.name
                 if loading is not None:
-                    logger.warning("%s: %s does not exist", self.get_identifier(), value)
+                    logger.warning("%s: %s does not exist", where, value)
                     return True
-                raise ValueError(f"{self.get_identifier()}: {value} does not exist")
+                raise ValueError(f"{where}: {value} does not exist")
 
         return True
 
