@@ -192,6 +192,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- An edit made after undoing a param back to its default is saved and can be undone. Change a
+  param, Ctrl+Z, change it again: the view followed, but the file kept no value for it (lost on
+  reopen), and Ctrl+Z skipped that edit and every later one to go further back.
 - Duplicate Prim copies an instance with its reference or payload, so its geometry comes along.
   It came out as an empty prim. A reference to a prototype inside the copied prim points at the
   copy's prototype, also when the instance is inside an asset the stage references.
