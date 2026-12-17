@@ -16,7 +16,7 @@ from chunk_stubs import register_stub_module
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdShade, Vt
 from PySide6 import QtCore
 
-from usd_chunks import chunk, chunk_registry, cook_cache, sim_bake, surface_samples
+from usd_chunks import chunk, chunk_registry, cook_cache, mesh_reduce, sim_bake, surface_samples
 from usd_chunks.chunk_scene import SceneSender
 from usd_chunks.chunk_stage import initialize as _chunk_usd_init
 
@@ -26,6 +26,9 @@ csgraph = pytest.importorskip("scipy.sparse.csgraph")
 rp = importlib.import_module("chunks.modelling.remesh_proxy")
 
 pytestmark = pytest.mark.skipif(not rp._HAS_DEPS, reason="needs scipy and scikit-image")
+# The budget is met by reducing the remesh, with fast-simplification: the chunk asks for it,
+# the dev install doesn't bring it. Without it a proxy is marching cubes' output, uncapped.
+needs_reduce = pytest.mark.skipif(not mesh_reduce.HAS_DEPS, reason="needs fast-simplification")
 
 
 # ---------------------------------------------------------------------------
@@ -463,6 +466,7 @@ def test_a_source_under_the_budget_is_kept_as_is_not_remeshed(wired) -> None:
     assert node.get_param("out_triangles").value == 12
 
 
+@needs_reduce
 def test_unticking_keep_small_assets_remeshes_a_small_one_too(wired) -> None:
     """Viktor's ticket: a low-poly asset never got a proxy, because the budget that caps the
     proxy also decided which assets to leave alone. The two are separate settings now."""
@@ -542,6 +546,7 @@ def test_the_proxy_carries_smooth_normals_not_flat_facets(wired) -> None:
     assert np.allclose(np.linalg.norm(normals, axis=1), 1.0, atol=1e-5)
 
 
+@needs_reduce
 def test_the_budget_caps_the_proxy_and_a_box_needs_far_less(wired) -> None:
     stage, make = wired
     _box(stage, "/Asset")
@@ -726,6 +731,7 @@ def test_cancel_stops_the_sampling_part_way(in_a_ui, qapp, monkeypatch) -> None:
     assert len(sampled) < 8, f"sampled {len(sampled)} of 12 meshes after Cancel"
 
 
+@needs_reduce
 def test_a_remesh_in_a_process_reports_its_steps_in_order(in_a_ui, qapp, monkeypatch) -> None:
     """The progress window says which step it is on: no true percentage can be had, as how
     long each one takes depends on the asset."""
