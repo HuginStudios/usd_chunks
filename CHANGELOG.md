@@ -192,6 +192,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- Duplicate Prim copies an instance with its reference or payload, so its geometry comes along.
+  It came out as an empty prim. A reference to a prototype inside the copied prim points at the
+  copy's prototype, also when the instance is inside an asset the stage references.
 - A chunk whose cook was read back from the cook cache no longer cooks again at every edit on
   another branch of the same Merge. Read back, what it reads was unknown, so it counted as
   reading everything, and each cook read it back again. Its next cook now runs the module once,
