@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 import re
 
-from pxr import Gf, Sdf, Usd, UsdGeom
+from pxr import Gf, Pcp, Sdf, Usd, UsdGeom
 
 from usd_chunks import chunk, chunk_utils, sdf_authoring
 
@@ -145,6 +145,54 @@ def _anchored(value):
     return value
 
 
+def _own_nodes(node):
+    """node and, below it, the nodes an ancestor's arc or a variant brings in: where the prim's
+    own arcs are written. Not the nodes those arcs bring in: what is written there (a prototype's
+    own reference) comes along with the arc."""
+    yield node
+    for child in node.children:
+        if child.IsDueToAncestor() or child.arcType == Pcp.ArcTypeVariant:
+            yield from _own_nodes(child)
+
+
+def _instance_arcs(source: Usd.Prim, dest_prim: Sdf.PrimSpec, follow) -> None:
+    """Give the copy of an instance the source's references and payloads. The copy is made from the
+    composed stage, and an instance shows neither its arcs (they are not metadata) nor its children
+    (they live in a prototype): copied like any prim it comes out empty. An internal arc into the
+    copied subtree is moved onto the copy; one to a file is anchored to the layer it was written in.
+
+    An internal arc written in a file the stage references (a car asset whose wheels instance a
+    prototype inside it) names a path in that file: it is mapped onto the stage first, and one
+    that maps nowhere points into the file."""
+    def move(item, layer, node):
+        asset, path = item.assetPath, item.primPath
+        if asset:
+            asset = layer.ComputeAbsolutePath(asset)
+        elif not path.isEmpty and not (mapped := node.mapToRoot.MapSourceToTarget(path)).isEmpty:
+            path = follow(mapped)
+        elif not node.IsRootNode():
+            asset = node.layerStack.identifier.rootLayer.identifier
+        if isinstance(item, Sdf.Payload):
+            return Sdf.Payload(asset, path, item.layerOffset)
+        return Sdf.Reference(asset, path, item.layerOffset, item.customData)
+
+    nodes = list(_own_nodes(source.GetPrimIndex().rootNode))
+    for field in ("referenceList", "payloadList"):
+        items = []
+        for node in nodes:
+            for layer in node.layerStack.layers:
+                spec = layer.GetPrimAtPath(node.path)
+                if not spec:
+                    continue
+                ops = getattr(spec, field)
+                for item in (ops.explicitItems if ops.isExplicit else list(ops.prependedItems) + list(ops.appendedItems)):
+                    moved = move(item, layer, node)
+                    if moved not in items:
+                        items.append(moved)
+        if items:
+            getattr(dest_prim, field).prependedItems = items
+
+
 def _instance_spec(writer: sdf_authoring.Writer, source: Usd.Prim, dest_path: str) -> None:
     """An instanceable internal reference to source at dest_path: its type, properties and
     children all come through the reference, and USD shares the subtree between instances."""
@@ -156,9 +204,10 @@ def _instance_spec(writer: sdf_authoring.Writer, source: Usd.Prim, dest_path: st
 def _copy_spec(writer: sdf_authoring.Writer, source: Usd.Prim, dest_path: str, roots=None):
     """Copy source and its subtree to dest_path.
 
-    A relationship target or attribute connection inside the copied subtree is moved onto the
-    copy, as a copy of a folder keeps its own links: an instancer copied with its prototypes,
-    or a material with its shaders, works without the source. One pointing elsewhere is kept.
+    A relationship target, attribute connection, or an instance's internal reference inside the
+    copied subtree is moved onto the copy, as a copy of a folder keeps its own links:
+    an instancer copied with its prototypes, an instance with the prototype it references, or a
+    material with its shaders, works without the source. One pointing elsewhere is kept.
     `roots` is (source root, copy root), set by the outermost call.
     """
     if not source.IsValid():
@@ -220,6 +269,9 @@ def _copy_spec(writer: sdf_authoring.Writer, source: Usd.Prim, dest_path: str, r
             else Sdf.RelationshipSpec(dest_prim, rel_name, True)
         if targets:
             dest_rel.targetPathList.explicitItems = [writer.target_path(follow(t)) for t in targets]
+
+    if source.IsInstance():
+        _instance_arcs(source, dest_prim, follow)
 
     # Recursively copy children
     for child in source.GetChildren():
