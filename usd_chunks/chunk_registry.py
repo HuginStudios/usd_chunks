@@ -419,7 +419,7 @@ class ChunkDependencyManager(metaclass=RegistrySingleton):
     installed without the scene's say-so; see USD_CHUNK_AUTO_INSTALL.
     """
     initialized = False
-    #: Whether `pip list` has run this process -- see install_packages. Not reset by
+    #: Whether update_cache has run this process -- see install_packages. Not reset by
     #: initialize(), which runs again on every stage reload.
     _listed = False
     #: Requirements the user said no to this process. Opening a network with ten nodes of
@@ -496,7 +496,7 @@ class ChunkDependencyManager(metaclass=RegistrySingleton):
 
     def _load_cache(self):
         # Loads the cache from disk. An unreadable or old-format file reads as empty and
-        # update_cache rebuilds from `pip list` -- see chunk_cache.read_package_cache.
+        # update_cache rebuilds it -- see chunk_cache.read_package_cache.
         # Into what this process already knows (initialize keeps it), not over it.
         cache = getattr(self, "_cache", None)
         if cache is None:
@@ -554,10 +554,10 @@ class ChunkDependencyManager(metaclass=RegistrySingleton):
                 # Scatter Points ran its pure-Python path for minutes that way.
                 self._forget(package)
 
-            # One `pip list` per process, not one per chunk that misses. A package that is
+            # One listing per process, not one per chunk that misses. A package that is
             # genuinely absent stays absent for every chunk that wants it, and each of those
-            # loads at once when a host generates its node classes -- Blender paid two
-            # subprocesses per such chunk on the first open of a network. Installing through
+            # loads at once when a host generates its node classes -- Blender paid a
+            # listing per such chunk on the first open of a network. Installing through
             # this manager records what it installed, so nothing here goes stale short of an
             # install made by hand mid-session, which a restart picks up.
             if not self._listed:
@@ -660,7 +660,7 @@ class ChunkDependencyManager(metaclass=RegistrySingleton):
         type(self)._declined.difference_update(packages)
 
         # By the package's name, not the requirement string: "numpy>=2,<3" is what a chunk
-        # declares, and the cache is keyed the way `pip list` spells things. The version is
+        # declares, and the cache is keyed by distribution name. The version is
         # the one that is importable now that pip has run; None when that cannot be told,
         # which package_in_cache reads as satisfying whatever was asked for.
         for package in packages:
@@ -692,41 +692,25 @@ class ChunkDependencyManager(metaclass=RegistrySingleton):
         return bool(install_later and install_later(list(packages), chunk_name))
 
     def update_cache(self):
-        """Record every installed package: what Python can import, then `pip list` on top."""
+        """Record every installed package: every distribution Python can see on sys.path.
+
+        That is site-packages, PYTHONPATH folders and the dependency dir (initialize() puts
+        it on sys.path), read through importlib.metadata in this process. It needs no pip --
+        usdview's bundled Python ships without it -- and no subprocess.
+
+        This used to run `pip list` twice on top, for the interpreter and for the dependency
+        dir: two interpreter starts with pip imported, on the first missing requirement of
+        every process. Both list folders this process already has on sys.path, and a
+        package only pip could see is one this process cannot import -- which a cache hit
+        must not hide, and which install_packages forgets again on the next lookup, since
+        it confirms hits with _still_installed. Where no subprocess can start, the listing
+        raised instead of answering.
+        """
         if not self.initialized:
             return
-
-        # What Python itself can see, everywhere on sys.path: site-packages, PYTHONPATH
-        # folders, the dependency dir. Needs no pip. usdview's bundled Python ships without
-        # pip, so `pip list` below finds nothing there -- and every requirement read as
-        # missing, even mujoco and numpy that were on PYTHONPATH all along.
         for dist in distributions():
             if (name := dist.metadata["Name"]) and dist.version:
                 self._cache[name].add(dist.version)
-
-        # Search the current interpreters' environment
-        args = [python_executable(), "-m", "pip", "list", "--format", "freeze"]
-
-        proc = subprocess.run(
-            args, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            creationflags=_NO_WINDOW_FLAGS,
-        )
-        pip_packages = proc.stdout.decode().split()
-        for p in pip_packages:
-            pname, pversion = self.package_info(p)
-            self._cache[pname].add(pversion)
-
-        # Search the pip_dep_dir
-        args = [python_executable(), "-m", "pip", "list", "--path", self.package_dir, "--format", "freeze"]
-
-        proc = subprocess.run(
-            args, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            creationflags=_NO_WINDOW_FLAGS,
-        )
-        pip_packages = proc.stdout.decode().split()
-        for p in pip_packages:
-            pname, pversion = self.package_info(p)
-            self._cache[pname].add(pversion)
 
     @staticmethod
     def _still_installed(package) -> bool:
@@ -749,7 +733,7 @@ class ChunkDependencyManager(metaclass=RegistrySingleton):
         Reads the ranges chunks declare ("numpy>=2,<3"), not only "==". package_info splits
         on "==" alone, so a ranged requirement would come back with the whole string as its
         name, which no cache entry is ever keyed by -- every chunk declaring a range would
-        miss the cache on every load, costing two `pip list` subprocesses each time.
+        miss the cache on every load, and list the installed packages again each time.
 
         Args:
             package: A requirement string.
