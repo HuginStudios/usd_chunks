@@ -102,6 +102,8 @@ This file starts with the first release; development before that is in the commi
 
 ### Changed
 
+- A handle move cooks its chunk, and every chunk below it, once. Each param the handle set
+  cooked them on its own: a Transform handle cooked three times per mouse move.
 - The node graph builds a node's params panel when the view first gets close enough to show
   it, not all at once when the graph opens. In usdview a 300-chunk network opened with none of
   its nodes on screen spent 31 s building panels it then didn't show, and now builds none. Until
@@ -184,13 +186,18 @@ This file starts with the first release; development before that is in the commi
   go. Slower cooks still wait for the rest or the release. Whether a drag is slow is judged
   on a running average of its cooks, so one spike does not slow it, and the 1/30 s between
   drag cooks counts from when the last one began, so a 45 ms cook runs about twice as often.
+- A chunk wired below many others (the end of a long chain, or below a Merge of many branches)
+  cooks faster: each cook looked up the parents of every chunk wired to it, one by one. With 300
+  chunks wired to it, that took 7.5 ms a cook and now takes 0.35 ms.
 
 ### Fixed
 
-- A network opens when a file it names is missing (moved, or opened on another machine). One
-  missing file used to abort the whole open with "path for attribute value does not exist". Now
-  a warning names the chunk and the file, the path is kept, and only that chunk fails to cook.
-  Setting a missing file by hand is still refused, and that error now names the chunk and the file.
+- An edit made after undoing a param back to its default is saved and can be undone. Change a
+  param, Ctrl+Z, change it again: the view followed, but the file kept no value for it (lost on
+  reopen), and Ctrl+Z skipped that edit and every later one to go further back.
+- Duplicate Prim copies an instance with its reference or payload, so its geometry comes along.
+  It came out as an empty prim. A reference to a prototype inside the copied prim points at the
+  copy's prototype, also when the instance is inside an asset the stage references.
 - A chunk whose cook was read back from the cook cache no longer cooks again at every edit on
   another branch of the same Merge. Read back, what it reads was unknown, so it counted as
   reading everything, and each cook read it back again. Its next cook now runs the module once,
@@ -217,6 +224,10 @@ This file starts with the first release; development before that is in the commi
   chunk that reads what an earlier branch makes cooks again when that branch changes, or when
   a chunk on it is disabled. Before, an edit on one branch left such a chunk with its old
   result, and a file opened again could cook it before the branch it reads was done.
+- A network opens when a file it names is missing (moved, or opened on another machine). One
+  missing file used to abort the whole open with "path for attribute value does not exist". Now
+  a warning names the chunk and the file, the path is kept, and only that chunk fails to cook.
+  Setting a missing file by hand is still refused, and that error now names the chunk and the file.
 - In a graph with no View and no Output, a Merge's bottom input stays the strongest when the
   file is opened again, or another chunk is made. The longest branch used to win.
 - A chunk that names a prim nothing has made is no longer blocked by a chunk on another
@@ -248,6 +259,9 @@ This file starts with the first release; development before that is in the commi
   convex decomposition) no longer stops the solve. MuJoCo refused the whole model ("mesh has
   coplanar vertices"); such a collider now collides as a slab of the same outline, a hundredth
   of its size thick. This holds for jointed links, single bodies and instances.
+- RBD Solver bakes a link nested under another simulated link (a door under the body it hinges
+  on) where it was simulated. Its parent's motion was baked into its own transform as well and
+  applied twice, so it ended up away from the body it is attached to.
 - CAD Import leaves out the mesh points no triangle uses and closes up the triangles with no area
   (a sphere's pole, a cone's tip), also those that would have none once scaled to the stage's
   units. NVIDIA's asset validator failed a mesh with such points and warned on such triangles.
@@ -321,6 +335,12 @@ This file starts with the first release; development before that is in the commi
 - A graph node is only as tall as its rows when a readout in it wraps over several lines.
   Before, a readout that got long text after the node was built (a cook's report) left a
   tall blank block under the node's last row.
+- A chunk that bakes a frame range (a solver) follows the keys of the chunks above it when an
+  edit in a change block cooks it: a script's `chunk.change_block()`, or the full cook a chunk
+  that previews a drag gets once the handle is let go. Every frame was baked from the same
+  keyed values, so an arm posed with keys in Pose Articulation was solved as if they never
+  changed, and an arm baked to follow a keyed path kept joint angles up to 15 degrees off a
+  fresh bake after one of the keys was dragged.
 
 ## [1.0.0-rc.3] - 2026-12-01
 
