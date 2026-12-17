@@ -198,9 +198,11 @@ This file starts with the first release; development before that is in the commi
 
 ### Removed
 
-- RBD Solver's set-down goal (`setDown:*`, added in 1.0.0-rc.3). A chunk above the solver that
-  reacts to it does the same, frame by frame, from what it reads of the simulation (see "Reacting
-  to a solver below" in `docs/writing-a-chunk.md`), and works under any solver that steps.
+- **Breaking:** RBD Solver's set-down goal (`setDown:*`, added in 1.0.0-rc.3). The RBD Solver
+  now ignores a `setDown:*` goal on a robot, so a network that wrote one for it (Robot Policy's
+  Set-Down Aim) solves without the correction. A chunk above the solver that reacts to it does
+  the same, frame by frame, from what it reads of the simulation (see "Reacting to a solver
+  below" in `docs/writing-a-chunk.md`), and works under any solver that steps.
 
 ### Fixed
 
