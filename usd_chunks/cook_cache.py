@@ -63,6 +63,7 @@ from typing import Any
 
 from pxr import Sdf, Usd, UsdGeom
 
+from usd_chunks import chunk_layers
 from usd_chunks.chunk_cache import user_cache_dir
 from usd_chunks.chunk_flags import ChunkFlags
 
@@ -220,6 +221,13 @@ class CookEntry:
         self._before: list | None = None
         self._started = 0.0
         self._restored = False
+        #: path -> whether something but the chunk defines the prim there, as its cook sees
+        #: it (skip_cook.defined_in_sight), set by the cook before restore(). Given it, the
+        #: parents of the entry's prims are settled by it as they are read back
+        #: (chunk_layers.settle_ancestors): whether the entry holds `def "World"` or
+        #: `over "World"` is what else was defined where it was cooked, which its key does
+        #: not hold. Not an argument of restore(), which modules and tests call and wrap.
+        self.defined_elsewhere: Callable[[Sdf.Path], bool] | None = None
 
     @property
     def restored(self) -> bool:
@@ -235,7 +243,10 @@ class CookEntry:
         return cache_dir() / f"{self.key}.params"
 
     def restore(self, chunk, layer: Sdf.Layer) -> bool:
-        """Fill layer from the entry and set the params its cook set. False on a miss."""
+        """Fill layer from the entry and set the params its cook set. False on a miss.
+
+        With defined_elsewhere set, the parents of the entry's prims are settled by it first.
+        """
         if mode() == "refresh":
             return False
         layer_path, params_path = self._layer_path, self._params_path
@@ -255,6 +266,8 @@ class CookEntry:
             source = Sdf.Layer.OpenAsAnonymous(str(layer_path))
             if source is None:
                 raise OSError(f"could not open {layer_path}")
+            if self.defined_elsewhere is not None:
+                chunk_layers.settle_ancestors(source, self.defined_elsewhere)
             layer.TransferContent(source)
         except Exception:  # noqa: BLE001 - an unreadable entry is a miss, and goes
             logger.warning("cook cache: dropping unreadable entry %s", self.key, exc_info=True)

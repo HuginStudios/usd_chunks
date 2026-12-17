@@ -218,6 +218,11 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A cook read back from the cook cache or the open cache defines the parents of its prims as a
+  cook would. Its `/World` was a `def` or an `over` by what else was defined where it was
+  cooked, so two Meshes under one parent, read back in the other order, left one rock with
+  only an `over` above it. It was not in the scene, and the Transform below it was blocked:
+  "/World/rocks/a is made by Mesh1, which isn't wired above Transform".
 - Picking a chunk that can't load (a library this Python lacks, an error in its module) now says
   why in the Flet, ImGui, Blender and web editors, instead of creating nothing without a word.
   The log names the module too, where it said "Could not load module None".

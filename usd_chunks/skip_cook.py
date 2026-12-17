@@ -2232,6 +2232,49 @@ def _execute(chunk, main: Usd.Stage, layer: Sdf.Layer, mask: set[Sdf.Path] | Non
             watch.stages.clear()
 
 
+def defined_in_sight(chunk, main: Usd.Stage, own: Iterable[Sdf.Layer | None],
+                     layer_of: Callable | None = None,
+                     place: Callable | None = None) -> Callable[[Sdf.Path], bool]:
+    """path -> whether what a cook of chunk sees, but its own layers, defines the prim there.
+
+    A cook sees the scene less what hidden_layers hides from it: the layers of the chunks
+    not above it, with the files they bring in. A cook read back from the cache settles the
+    parents of its prims by this (chunk_layers.settle_ancestors), as a Define in a cook
+    would have. Not by the whole scene: a branch beside it that happened to cook first
+    would leave it only an `over "World"`, and a Transform below it, which does not see
+    that branch, would find its prims undefined.
+
+    Args:
+        chunk: The chunk being read back.
+        main: The scene's stage.
+        own: The chunk's own layers, the one read into first: never a definition elsewhere.
+        layer_of: As hidden_layers takes it. Without it, every other layer is seen.
+        place: As hidden_layers takes it.
+    """
+    layers = [layer for layer in own if layer is not None]
+    skip = {layer.identifier for layer in layers}
+    hidden: set[str] | None = None
+
+    def defined(path: Sdf.Path) -> bool:
+        nonlocal hidden
+        prim = main.GetPrimAtPath(path)
+        if not prim:
+            return False
+        definers = {spec.layer.identifier for spec in prim.GetPrimStack()
+                    if spec.specifier != Sdf.SpecifierOver} - skip
+        if not definers:
+            return False
+        if hidden is None:  # once, and only when something defines it at all
+            hidden = set()
+            if layer_of is not None and layers:
+                for _, layer in hidden_layers(chunk, layers[0], layer_of, place).values():
+                    hidden.add(layer.identifier)
+                    hidden.update(sub.identifier for sub in _sublayer_stack(layer))
+        return not definers <= hidden
+
+    return defined
+
+
 def restored(chunk, layer: Sdf.Layer) -> None:
     """A cook read back from the cook cache: forget what it read. finish() hands down.
 
