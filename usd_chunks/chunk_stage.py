@@ -729,6 +729,54 @@ class _PathIndex(dict):
     __ior__ = _refuse
 
 
+#: How near a key's stage time has to be to a frame to be the key at that frame: well above
+#: the float error of mapping a layer's time to the stage's, well below any frame a timeline
+#: steps to. The key menu tells a key's frame the same way.
+_KEY_TIME_TOLERANCE = 1e-6
+#: How many floats either side of the mapped layer time _key_layer_time tries.
+_KEY_SNAP_STEPS = 64
+
+
+def _key_sample_at(layer: Sdf.Layer, offset: Sdf.LayerOffset, attr: Usd.Attribute, frame: float) -> float | None:
+    """The layer's own time of attr's key that shows at stage frame `frame`, or None.
+
+    The nearest within _KEY_TIME_TOLERANCE, not an exact match: a key written at 24 fps
+    shows at 25 fps at 15.625000000000002, and that maps back to a layer time one float
+    away from the key's.
+    """
+    frame = float(frame)
+    near = [(abs(offset * time - frame), time) for time in layer.ListTimeSamplesForPath(attr.GetPath())]
+    near = [pair for pair in near if pair[0] <= _KEY_TIME_TOLERANCE]
+    return min(near)[1] if near else None
+
+
+def _key_layer_time(layer: Sdf.Layer, offset: Sdf.LayerOffset, attr: Usd.Attribute, frame: float) -> float:
+    """The layer time to key attr at so the key shows at stage frame `frame`.
+
+    The time of the key already showing there, so setting it again replaces it. Otherwise
+    the float nearest the inverse-mapped time that maps back to exactly `frame`: the inverse
+    alone is a float off for most frames at another rate (frame 9 at 25 fps showed at
+    9.000000000000002). With no offset, `frame` itself, as before.
+    """
+    frame = float(frame)
+    if offset.IsIdentity():
+        return frame
+    existing = _key_sample_at(layer, offset, attr, frame)
+    if existing is not None:
+        return existing
+    start = offset.GetInverse() * frame
+    best, best_error = start, abs(offset * start - frame)
+    below = above = start
+    for _ in range(_KEY_SNAP_STEPS):
+        if best_error == 0.0:
+            break
+        below, above = math.nextafter(below, -math.inf), math.nextafter(above, math.inf)
+        for time in (below, above):
+            if (error := abs(offset * time - frame)) < best_error:
+                best, best_error = time, error
+    return best
+
+
 class ChunkStageSync(metaclass=RegistrySingleton):
     """Singleton that keeps a Chunk prim on the stage for every chunk in the scene.
 
@@ -2714,7 +2762,9 @@ class ChunkStageSync(metaclass=RegistrySingleton):
         attr = self.param_attr(chunk, param)
         if attr is None:
             return False
-        self._write_keys(chunk, attr, lambda: attr.Set(chunk_utils.as_attr_value(attr, value), Usd.TimeCode(frame)))
+        home, offset = self._key_layer(chunk, attr)
+        time = _key_layer_time(home, offset, attr, frame)
+        self._write_keys(home, lambda: attr.Set(chunk_utils.as_attr_value(attr, value), Usd.TimeCode(time)))
         return True
 
     def _keyed_attr(self, chunk: core.ChunkBase, param: core.ChunkParamBase) -> Usd.Attribute | None:
@@ -2754,9 +2804,13 @@ class ChunkStageSync(metaclass=RegistrySingleton):
     def clear_param_key(self, chunk: core.ChunkBase, param: core.ChunkParamBase, frame: float) -> bool:
         """Remove the key at frame. False when the param has none there."""
         attr = self._keyed_attr(chunk, param)
-        if attr is None or float(frame) not in attr.GetTimeSamples():
+        if attr is None:
             return False
-        self._write_keys(chunk, attr, lambda: attr.ClearAtTime(Usd.TimeCode(frame)))
+        home, offset = self._key_layer(chunk, attr)
+        time = _key_sample_at(home, offset, attr, frame)
+        if time is None:
+            return False
+        self._write_keys(home, lambda: attr.ClearAtTime(Usd.TimeCode(time)))
         return True
 
     def clear_param_keys(self, chunk: core.ChunkBase, param: core.ChunkParamBase) -> None:
@@ -2764,17 +2818,35 @@ class ChunkStageSync(metaclass=RegistrySingleton):
         attr = self._keyed_attr(chunk, param)
         if attr is None:
             return
+        home, _ = self._key_layer(chunk, attr)
 
         def clear():
-            for time in attr.GetTimeSamples():
+            for time in home.ListTimeSamplesForPath(attr.GetPath()):
                 attr.ClearAtTime(Usd.TimeCode(time))
 
-        self._write_keys(chunk, attr, clear)
+        self._write_keys(home, clear)
 
-    def _write_keys(self, chunk, attr, write) -> None:
-        """Run write in the attr's home layer, as the framework's own write: the param
-        listening to the attr must not take a key for a change of its value."""
+    def _key_layer(self, chunk, attr) -> tuple[Sdf.Layer, Sdf.LayerOffset]:
+        """The layer attr's keys are written in (its home), and how that layer's time maps
+        to the stage's.
+
+        Keys are given in stage time, as get_keys reports them, but a layer counts its
+        samples in its own: through its offset in the stage, which scales by the ratio of
+        time codes per second too -- a Stage Settings chunk taking the rate from 24 to 25
+        shows layer frame 24 at 25.
+        """
         home = chunk_utils.get_attr_home_layer(attr) or chunk_utils.get_bookkeeping_layer(self._stage, chunk)
+        return home, self._stage.GetEditTargetForLocalLayer(home).GetMapFunction().timeOffset
+
+    def _write_keys(self, home, write) -> None:
+        """Run write in home, at the layer's own times, as the framework's own write: the
+        param listening to the attr must not take a key for a change of its value.
+
+        Through no offset: the caller has mapped stage time to the layer's already
+        (_key_layer_time, _key_sample_at). Through the layer's offset, USD maps it again in
+        floats, and mapped there and back most frames come out a digit off: a key set at
+        frame 9 showed at 9.000000000000002, and a clear missed the key it was meant for.
+        """
         prev_write = chunk_notice._usd_write_active
         chunk_notice._usd_write_active = True
         try:
