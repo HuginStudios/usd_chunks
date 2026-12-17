@@ -192,3 +192,56 @@ def test_a_reconciled_float_keeps_its_type():
 
     # A float prints with float precision; a double held in a float attribute with its own.
     assert "float x = 0.33333334" in dst.ExportToString()
+
+
+_PARENTS = """#usda 1.0
+{SPECIFIER} "World"
+{
+    {SPECIFIER} "rocks"
+    {
+        def Sphere "b"
+        {
+            double radius = {RADIUS}
+        }
+    }
+}
+"""
+
+
+def _parents(specifier: str, radius: float) -> Sdf.Layer:
+    return _layer(_PARENTS.replace("{SPECIFIER}", specifier).replace("{RADIUS}", str(radius)))
+
+
+def test_a_def_parent_is_kept_where_keeping_defs_says_so():
+    """A cook's Define writes `over "World"` where its stage defines /World already: a `def`
+    left from a cook that saw less is kept there, and is no change -- reported, /World put
+    everything below it in what the cook handed down."""
+    asked = []
+    dst = _parents("def", 1.0)
+    with layer_reconcile.keeping_defs(lambda path: asked.append(path) or True):
+        said = layer_reconcile.reconcile(_parents("over", 2.0), dst)
+
+    assert said == {Sdf.Path("/World/rocks/b")}
+    assert sorted(asked) == [Sdf.Path("/World"), Sdf.Path("/World/rocks")]
+    assert [dst.GetPrimAtPath(p).specifier for p in ("/World", "/World/rocks")] == [Sdf.SpecifierDef] * 2
+
+
+def test_a_def_parent_goes_where_keeping_defs_says_no_and_outside_it():
+    for keeping in (True, False):
+        dst = _parents("def", 1.0)
+        src = _parents("over", 1.0)
+        if keeping:
+            with layer_reconcile.keeping_defs(lambda path: False):
+                said = layer_reconcile.reconcile(src, dst)
+        else:
+            said = layer_reconcile.reconcile(src, dst)
+        assert dst.ExportToString() == src.ExportToString()
+        assert Sdf.Path("/World") in said
+    # An `over` with a field of its own is not a Define's parent: the cook's, kept as it wrote it.
+    dst = _parents("def", 1.0)
+    src = _layer(_PARENTS.replace('{SPECIFIER} "World"', 'over "World" (kind = "group")')
+                 .replace("{SPECIFIER}", "over").replace("{RADIUS}", "1"))
+    with layer_reconcile.keeping_defs(lambda path: True):
+        layer_reconcile.reconcile(src, dst)
+    assert [dst.GetPrimAtPath(p).specifier for p in ("/World", "/World/rocks")] == [
+        Sdf.SpecifierOver, Sdf.SpecifierDef]

@@ -145,6 +145,45 @@ def _child_lists(spec):
                 yield variant.primSpec.nameChildren
 
 
+def define_parents(layer: Sdf.Layer, paths) -> int:
+    """Make `def` each untyped `over` at paths that has a `def` under it.
+
+    define_ancestors for the few parents a caller has already picked, without walking the
+    layer: a cook's first `def` under a parent is found in a step or two. An `over` with no
+    `def` under it overrides someone else's prims and stays one; so does a typed prim, and
+    what is under a class.
+
+    Args:
+        layer (Sdf.Layer): The layer to change -- a chunk's own
+        paths (iterable of Sdf.Path): The parents to make `def`
+
+    Returns:
+        int: how many specs were changed
+    """
+    todo = [spec for path in paths
+            if (spec := layer.GetPrimAtPath(path)) is not None and not spec.typeName
+            and spec.specifier == Sdf.SpecifierOver and _defines_under(spec)]
+    if todo:
+        with Sdf.ChangeBlock():
+            for spec in todo:
+                spec.specifier = Sdf.SpecifierDef
+    return len(todo)
+
+
+def _defines_under(spec) -> bool:
+    """Whether a `def` is anywhere under spec, its variants too; it stops at the first."""
+    todo = [spec]
+    while todo:
+        for children in _child_lists(todo.pop()):
+            for child in children:
+                specifier = child.specifier
+                if specifier == Sdf.SpecifierDef:
+                    return True
+                if specifier != Sdf.SpecifierClass:
+                    todo.append(child)
+    return False
+
+
 def broken_property_specs(layer: Sdf.Layer) -> list[Sdf.Path]:
     """Property paths this layer lists but holds no usable spec for.
 

@@ -54,7 +54,7 @@ from functools import lru_cache
 
 from pxr import Ar, Sdf, Tf, Usd
 
-from usd_chunks import chunk_scheduler, layer_arcs, layer_reconcile
+from usd_chunks import chunk_layers, chunk_scheduler, layer_arcs, layer_reconcile
 from usd_chunks.chunk_flags import ChunkFlags
 from usd_chunks.chunk_naming import CHUNKS_ROOT
 from usd_chunks.cook_errors import CookBlocked, CookCancelled
@@ -1767,12 +1767,16 @@ def run(chunk, main: Usd.Stage, layer: Sdf.Layer, execute, layer_of: Callable | 
             elif first and watches:
                 first = False
                 inputs = input_paths(chunk)
-                masked = inputs | output_paths(layer)
+                written = output_paths(layer)
+                masked = inputs | written
                 hidden = {} if _whole(masked) else hidden_layers(chunk, layer, layer_of, place)
                 if hidden and read_hidden(watches[0], inputs, hidden):
                     mask = masked
                     layer.Clear()
                     continue
+                # Not before it is wired: a script's chunk cooks once before, and again after.
+                if hidden and not getattr(chunk, "_wiring_pending", False):
+                    _define_parents_out_of_sight(main, layer, hidden, written)
             break
         # As the cook left them, once: resolving them is most of what a value change of a
         # param that is an expression costs, and both checks below read them.
@@ -2177,6 +2181,55 @@ def finish(chunk, layer: Sdf.Layer, before: Sdf.Layer | None,
     rec.seen = snapshot(layer)
 
 
+def _define_parents_out_of_sight(main: Usd.Stage, layer: Sdf.Layer, hidden: dict[str, tuple],
+                                 written: set[Sdf.Path]) -> None:
+    """Make `def` the parents a first cook left an `over` only for a layer hidden from it.
+
+    A first cook runs on the whole stage, where its Define writes `over "World"` if a branch
+    beside it, not wired above it, defined /World already. A cook seeing only what is above
+    it writes `def "World"`. Made in a change block, then merged after that branch, the
+    chunk kept the `over`, and the Transform below it, which does not see that branch, found
+    its prims undefined: "/World/rocks/b is made by A, which isn't wired above MoveB".
+
+    Only the parents that hidden layers alone define, and only those with a `def` under them
+    (chunk_layers.define_parents). An `over` nothing else defines is what the module wrote
+    (an sdf_authoring parent), and an `over` that a layer in sight defines is what a cook
+    seeing only what is above it writes too.
+
+    Args:
+        main: The scene's stage, the first cook's.
+        layer: The chunk's layer, just cooked.
+        hidden: hidden_layers for the chunk.
+        written: output_paths(layer).
+    """
+    parents: set[Sdf.Path] = set()
+    for path in written:
+        while path not in parents and path != Sdf.Path.absoluteRootPath and not path.isEmpty:
+            parents.add(path)
+            path = path.GetParentPath()
+    # Those a hidden layer writes too, /World most often: few. Its prims and their parents
+    # (_written_by) are what read_hidden has just asked of each.
+    hidden_ids: set[str] = set()
+    shared: set[Sdf.Path] = set()
+    for _, own in hidden.values():
+        for each in (own, *_sublayer_stack(own)):
+            hidden_ids.add(each.identifier)
+            shared |= parents & _written_by(each)[1]
+    paths = []
+    for path in shared:
+        spec = layer.GetPrimAtPath(path)
+        if spec is None or spec.typeName or spec.specifier != Sdf.SpecifierOver:
+            continue
+        prim = main.GetPrimAtPath(path)
+        if not prim:
+            continue
+        definers = {opinion.layer.identifier for opinion in prim.GetPrimStack()
+                    if opinion.specifier != Sdf.SpecifierOver} - {layer.identifier}
+        if definers and definers <= hidden_ids:
+            paths.append(path)
+    chunk_layers.define_parents(layer, paths)
+
+
 def _whole(mask: set[Sdf.Path] | None) -> bool:
     return mask is None or Sdf.Path.absoluteRootPath in mask
 
@@ -2242,7 +2295,8 @@ def defined_in_sight(chunk, main: Usd.Stage, own: Iterable[Sdf.Layer | None],
     parents of its prims by this (chunk_layers.settle_ancestors), as a Define in a cook
     would have. Not by the whole scene: a branch beside it that happened to cook first
     would leave it only an `over "World"`, and a Transform below it, which does not see
-    that branch, would find its prims undefined.
+    that branch, would find its prims undefined. A diff cook keeps a `def` parent by it
+    (layer_reconcile.keeping_defs).
 
     Args:
         chunk: The chunk being read back.

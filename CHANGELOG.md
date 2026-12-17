@@ -226,6 +226,13 @@ This file starts with the first release; development before that is in the commi
 - A reopened Mesh (Cube, Sphere, Torus, Cone, Tube, Grid, Ground, Plane) shows its shape's
   params again. One whose cook took 50 ms or more (a dense torus, or any shape on a busy
   machine) was read back from the cook cache on reopen and showed none of them.
+- A network built in `chunk.change_block()` no longer blocks a Transform below a Mesh that was
+  made after another branch but merged before it. The Mesh's first cook saw that branch
+  define `/World` and wrote only an `over "World"`, so the Transform, which doesn't see that
+  branch, found the rock undefined: "/World/rocks/b is made by A, which isn't wired above
+  MoveB". A first cook now writes `def` for a parent that only a branch it doesn't see defines.
+  A later cook that sees another branch define the parent keeps the `def` and doesn't count it
+  as a change, so the first edit after merging doesn't recook everything under `/World`.
 - Picking a chunk that can't load (a library this Python lacks, an error in its module) now says
   why in the Flet, ImGui, Blender and web editors, instead of creating nothing without a word.
   The log names the module too, where it said "Could not load module None".

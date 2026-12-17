@@ -1258,8 +1258,12 @@ def _diff_cooked(chunk, stage, ctx, execute, layer_of, cached, kept) -> set[Sdf.
     _keep_driven(chunk, ctx, scratch)
     _writes_to(chunk, ctx)
     _reconciling = True
+    # A `def` parent its cook now writes as an `over` stays a `def` where the cook sees it
+    # defined anyway: the network was wired after it last cooked (keeping_defs).
+    sight = skip_cook.defined_in_sight(chunk, stage, (scratch, ctx), layer_of, _tie_break)
     try:
-        return layer_reconcile.reconcile(scratch, ctx)
+        with layer_reconcile.keeping_defs(sight):
+            return layer_reconcile.reconcile(scratch, ctx)
     except Exception:  # noqa: BLE001 -- a field Sdf will not set where it is: the cook stands
         # The layer may be half changed: replaced whole with the cook's result, as clearing and
         # rewriting it would have, and everything handed down. The same field would be refused

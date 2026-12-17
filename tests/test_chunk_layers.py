@@ -144,6 +144,59 @@ over "World"
     assert _specifiers(layer, "/World", "/World{shot=sh010}cams") == [Sdf.SpecifierDef, Sdf.SpecifierDef]
 
 
+def test_only_the_parents_asked_for_with_a_def_under_them_are_defined() -> None:
+    layer = Sdf.Layer.CreateAnonymous(".usda")
+    layer.ImportFromString("""#usda 1.0
+over "World"
+{
+    over "rocks"
+    {
+        def Sphere "b"
+        {
+        }
+    }
+
+    over "moved"
+    {
+        over "a"
+        {
+            double3 xformOp:translate = (1, 0, 0)
+        }
+    }
+
+    over Xform "typed"
+    {
+        def Mesh "m"
+        {
+        }
+    }
+
+    over "classes"
+    {
+        class "_base"
+        {
+            def "part"
+            {
+            }
+        }
+    }
+}
+
+over "Other"
+{
+    def Cube "c"
+    {
+    }
+}
+""")
+    asked = ["/World", "/World/moved", "/World/typed", "/World/classes", "/World/missing"]
+
+    assert chunk_layers.define_parents(layer, map(Sdf.Path, asked)) == 1
+
+    assert _specifiers(layer, "/World", "/World/rocks", "/World/moved", "/World/typed", "/World/classes",
+                       "/Other") == [Sdf.SpecifierDef] + [Sdf.SpecifierOver] * 5
+
+
 # ---------------------------------------------------------------------------
 # the flatten rescue
 # ---------------------------------------------------------------------------
