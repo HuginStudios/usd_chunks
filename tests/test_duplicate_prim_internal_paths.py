@@ -69,3 +69,27 @@ def test_an_instance_inside_the_copy_references_the_copys_prototype() -> None:
         assert [c.GetName() for c in wheel.GetFilteredChildren(Usd.TraverseInstanceProxies())] == ["tyre"]
         refs = [r.primPath for spec in wheel.GetPrimStack() for r in spec.referenceList.prependedItems]
         assert refs == [Sdf.Path("/World/copy/protos/wheel")]
+
+
+def test_an_instance_in_a_referenced_asset_references_the_copys_prototype() -> None:
+    """The same machine as an asset the stage references: the wheel's reference names the
+    prototype's path in the asset's file (/Asset/protos/wheel), not on the stage. Copied as
+    written it resolved to nothing, and the copy's wheels were empty."""
+    asset = Sdf.Layer.CreateAnonymous("machine.usda")
+    source = Usd.Stage.Open(asset)
+    UsdGeom.Xform.Define(source, "/Asset")
+    UsdGeom.Cylinder.Define(source, "/Asset/protos/wheel/tyre")
+    wheel = source.DefinePrim("/Asset/wheel_l")
+    wheel.GetReferences().AddInternalReference("/Asset/protos/wheel")
+    wheel.SetInstanceable(True)
+    with Scene() as scene:
+        stage = scene.get_stage()
+        stage.DefinePrim("/World/machine").GetReferences().AddReference(asset.identifier, "/Asset")
+        dup = scene.create.duplicate_prim(source_prim="/World/machine", dest_path="/World/copy")
+        scene.create.prune_prim(dup, prim_path="/World/machine")
+        wheel = stage.GetPrimAtPath("/World/copy/wheel_l")
+        assert wheel.IsInstance()
+        assert [c.GetName() for c in wheel.GetFilteredChildren(Usd.TraverseInstanceProxies())] == ["tyre"]
+        refs = [(r.assetPath, r.primPath) for spec in wheel.GetPrimStack() if spec.path == wheel.GetPath()
+                for r in spec.referenceList.prependedItems]
+        assert refs == [("", Sdf.Path("/World/copy/protos/wheel"))]
