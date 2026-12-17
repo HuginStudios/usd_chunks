@@ -192,6 +192,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- Picking a chunk that can't load (a library this Python lacks, an error in its module) now says
+  why in the Flet, ImGui, Blender and web editors, instead of creating nothing without a word.
+  The log names the module too, where it said "Could not load module None".
 - An edit made after undoing a param back to its default is saved and can be undone. Change a
   param, Ctrl+Z, change it again: the view followed, but the file kept no value for it (lost on
   reopen), and Ctrl+Z skipped that edit and every later one to go further back.

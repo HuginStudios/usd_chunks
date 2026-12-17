@@ -2639,13 +2639,19 @@ def create_from_entry(scene, entry, usd_pos, nest=None) -> tuple[list, str]:
         nest: The context to create the chunks in, from `nest_target`.
 
     Returns:
-        (created chunks, error message); the message is "" on success.
+        (created chunks, error message); the message is "" on success, and says why when
+        the module could not load.
     """
     if scene is None:
         return [], "no chunk session; cannot create"
     try:
         with chunk_stage.creating_at(usd_pos, loft=False), scene.creating_in(nest):
             created = entry.create()
+            if not created:
+                # The module didn't load (a library this Python lacks, an error in it). It is
+                # listed all the same, from its config(): say why, or the pick does nothing.
+                why = getattr(getattr(entry, "module", None), "load_error", None) or "see the log"
+                return [], f"{getattr(entry, 'label', entry)} could not load: {why}"
             hold_until_wired(scene, nest, created)
             start_collapsed(created)
             for chunk in created:
