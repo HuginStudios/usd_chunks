@@ -341,7 +341,7 @@ def test_the_pivot_slider_callback_compensates() -> None:
     stage = _stage_with_cube()
     c = _transform_chunk()
     _set(c, tx=3, rx=10, ry=20, rz=30)
-    _authored_local(c, stage)          # first cook, which is what seeds the remembered pivot
+    transform_mod._pivot_given(c, None, None)      # joins the scene: what seeds the remembered pivot
     before = _authored_local(c, stage)
 
     c.get_param("py").value = 4.0
@@ -352,22 +352,22 @@ def test_the_pivot_slider_callback_compensates() -> None:
 
 def test_a_reloaded_scene_compensates_from_its_saved_pivot_not_from_zero() -> None:
     """Param restore on load deliberately does not fire callbacks, so the remembered pivot is
-    seeded by the first cook instead. Miss that and the first pivot edit after a reload
-    shunts the object by the whole saved pivot."""
+    seeded when the chunk joins the scene, which a load does once the saved values are back
+    (CHUNK_LOADED). Not by the first cook: with the open cache on, a reopened chunk reads its
+    result back and never cooks. Miss that and the first pivot edit after a reload shunts the
+    object by the whole saved pivot."""
     stage = _stage_with_cube()
     c = _transform_chunk()
+    # Load restores values in bulk and fires no callbacks. Not in the scene yet, the chunk
+    # takes these writes as given values too, so translate is left as it was saved.
     _set(c, tx=3, ty=-1, tz=2, rx=10, ry=20, rz=30, px=5, py=-3, pz=1)
-    # Load restores values in bulk and fires no callbacks, so a reloaded chunk holds its saved
-    # translate and remembers no pivot at all. Writing the params here does fire them, so put
-    # translate back and forget the pivot -- otherwise this tests the path it means to skip.
-    _set(c, tx=3, ty=-1, tz=2)
-    delattr(c, transform_mod._PIVOT_APPLIED)
     assert not hasattr(c, transform_mod._PIVOT_APPLIED)
-
     before = _authored_local(c, stage)
+
+    transform_mod._pivot_given(c, None, None)
     assert getattr(c, transform_mod._PIVOT_APPLIED) == pytest.approx((5.0, -3.0, 1.0))
 
-    transform_mod._set_pivot(c, (6, -3, 1))
+    c.get_param("px").value = 6.0       # the slider, the edit a user makes first
 
     assert _matrices_close(before, _authored_local(c, stage), tol=1e-6)
 

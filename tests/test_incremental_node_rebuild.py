@@ -106,6 +106,12 @@ def test_unrelated_chunk_create_does_not_recreate_existing_node_or_proxy(qapp) -
     stray_node = gv.scene()._nodes.get(stray_path)
     assert stray_node is not None, "the newly created chunk must still get its own node"
     _pump(qapp, 0.3)
+    if stray_node._proxy is None:
+        # Off screen in this small view, its body waits until the view shows it.
+        assert stray_node._body_deferred
+        gv.centerOn(stray_node)
+        gv._apply_lod()
+        _pump(qapp, 0.3)
     assert stray_node._proxy is not None, "the newly created node must still get a real proxy widget"
 
 

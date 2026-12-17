@@ -14,7 +14,9 @@ across the rows), a scale multiplier, and optionally a variant selection written
 into the path -- ``/asset/crayon{color=red}``. ``{color=*}`` expands to one prototype per
 variant in that set, which is the cheap way to scatter a whole colour range from one row.
 ``%trees`` takes every member of the collection named trees, one prototype per member (a
-member's own descendants are not prototypes of their own).
+member's own descendants are not prototypes of their own). Two rows that name the same prim
+-- the same tree near the path and further out, each with rules of its own -- share one
+prototype prim, so a renderer loads the asset once.
 
 Physical settling (apples coming to rest in a bowl) is still the RBD Solver's job -- scatter
 loosely, then settle. Stack mode is the deterministic alternative for when you want a tidy,
@@ -808,6 +810,46 @@ def _clashes(pts, rad, side, a, b):
     return (diff ** 2).sum(axis=1) < (rad[a] + rad[b]) ** 2
 
 
+class _Taken:
+    """The cells of a tile where no candidate can be kept any more: every point of one is closer
+    to a kept point than the two radii, however small the candidate. A fill looks there first,
+    so most of its candidates cost one lookup and never reach a tree."""
+
+    def __init__(self, side, r_lo):
+        # Cells half the smallest radius across: the part of a disc they miss is thin.
+        self._wide = int(np.clip(math.ceil(2.0 * side / max(r_lo, 1e-9)), 1, 2048))
+        self._cell = side / self._wide
+        self._r_lo = r_lo
+        self._grid = np.zeros(self._wide * self._wide, dtype=bool)
+
+    def cells(self, pts):
+        at = np.minimum((pts / self._cell).astype(np.int64), self._wide - 1)
+        return at[:, 0] * self._wide + at[:, 1]
+
+    def __getitem__(self, cells):
+        return self._grid[cells]
+
+    def add(self, pts, rad):
+        """Mark the cells wholly inside the discs (*rad* + the smallest radius) round *pts*,
+        across the tile's edges too."""
+        if not len(pts):
+            return
+        reach = (rad + self._r_lo) * (1.0 - 1e-9)
+        most = min(int(math.ceil(float(reach.max()) / self._cell)), self._wide // 2)
+        step = np.arange(-most, most + 1)
+        home = np.floor(pts / self._cell).astype(np.int64)
+        run = max(1, (1 << 21) // len(step) ** 2)
+        for start in range(0, len(pts), run):
+            sel = slice(start, start + run)
+            # Per axis, from the point to the far side of each cell round it.
+            near = (home[sel, :, None] + step) * self._cell - pts[sel, :, None]
+            far = np.maximum(np.abs(near), np.abs(near + self._cell)) ** 2
+            p, i, j = np.nonzero(far[:, 0, :, None] + far[:, 1, None, :] < reach[sel, None, None] ** 2)
+            ci = (home[sel][p, 0] + step[i]) % self._wide
+            cj = (home[sel][p, 1] + step[j]) % self._wide
+            self._grid[ci * self._wide + cj] = True
+
+
 def _darts_fill(pts, rad, side, reach, cKDTree):
     """Which candidates a darts fill keeps, taken in draw order: each is kept if it clears
     every one kept before it by both radii. *reach* is the farthest any two can clash.
@@ -819,14 +861,21 @@ def _darts_fill(pts, rad, side, reach, cKDTree):
     settled among themselves (_kept_in_draw_order). The rule and the clash test are the
     same, so the tile is the same.
 
+    A batch is the next candidates that don't already sit where the tile is full (_Taken):
+    the fuller it gets, the more of them one batch gets through.
+
     The trees are periodic (boxsize), so the copies laid side by side meet as cleanly as the
     inside.
     """
-    n = len(pts)
-    kept = np.zeros(n, dtype=bool)
+    kept = np.zeros(len(pts), dtype=bool)
+    if not len(pts):
+        return kept
     kept_idx = np.empty(0, dtype=np.intp)
-    for start in range(0, n, _DARTS_BATCH):
-        batch = np.arange(start, min(start + _DARTS_BATCH, n))
+    taken = _Taken(side, float(rad.min()))
+    cells = taken.cells(pts)
+    left = np.arange(len(pts))
+    while len(left):
+        batch, left = left[:_DARTS_BATCH], left[_DARTS_BATCH:]
         if len(kept_idx):
             near = cKDTree(pts[kept_idx], boxsize=side).sparse_distance_matrix(
                 cKDTree(pts[batch], boxsize=side), reach, output_type="ndarray")
@@ -842,11 +891,11 @@ def _darts_fill(pts, rad, side, reach, cKDTree):
             hit = _clashes(pts, rad, side, i, j)
             # Local indices, so the rounds work on this batch's survivors only.
             local = np.searchsorted(batch, np.stack([i[hit], j[hit]]))
-            keep = _kept_in_draw_order(len(batch), local[0], local[1])
-        else:
-            keep = np.ones(len(batch), dtype=bool)
-        kept[batch[keep]] = True
+            batch = batch[_kept_in_draw_order(len(batch), local[0], local[1])]
+        kept[batch] = True
         kept_idx = np.flatnonzero(kept)
+        taken.add(pts[batch], rad[batch])
+        left = left[~taken[cells[left]]]
     return kept
 
 
@@ -3070,7 +3119,12 @@ def _other_chunk_layers(own):
 
 def _author_prototypes(stage, inst_path, protos, scratch_stage, hide_sources=False, drop_purpose=None,
                        foreign_layers=()):
-    """Author one prototype prim per _Proto under <inst_path>/Prototypes.
+    """Author a prototype prim per source and variant selection under <inst_path>/Prototypes.
+
+    Rows that name the same prim with the same variants share one prototype prim (the entry's
+    path is the first one's): a renderer builds a prototype's meshes once per prim, so two rows
+    placing the same tree with different rules -- near the path and further out, say -- would
+    load it twice. The instancer lists each prim once; _slots maps the entries onto that list.
 
     Each is an internal reference to the source prim with its xformOpOrder cleared (the
     instancer supplies the transform) plus any variant selection for that entry -- the same
@@ -3093,11 +3147,17 @@ def _author_prototypes(stage, inst_path, protos, scratch_stage, hide_sources=Fal
     stage.DefinePrim(proto_scope, "Scope")
 
     resolved: list[_Proto] = []
-    for i, proto in enumerate(protos):
+    made: dict[tuple, _Proto] = {}  # (source, variants) -> the entry that authored its prim
+    for proto in protos:
+        first = made.get((proto.src_path, tuple(proto.variants)))
+        if first is not None:
+            proto.path, proto.bmin, proto.bmax, proto.scale = first.path, first.bmin, first.bmax, first.scale
+            resolved.append(proto)
+            continue
         src = scratch_stage.GetPrimAtPath(proto.src_path) if scratch_stage else None
         if not src or not src.IsValid():
             continue
-        path = f"{proto_scope}/proto_{len(resolved)}"
+        path = f"{proto_scope}/proto_{len(made)}"
         ref_prim = stage.DefinePrim(path)
         ref_prim.GetReferences().AddInternalReference(Sdf.Path(proto.src_path))
         ref_prim.SetInstanceable(False)
@@ -3127,11 +3187,12 @@ def _author_prototypes(stage, inst_path, protos, scratch_stage, hide_sources=Fal
         _measure_proto(proto, ref_prim, src, baked=turn is not None)
         if drop_purpose:
             _drop_purpose(ref_prim, drop_purpose)
+        made[(proto.src_path, tuple(proto.variants))] = proto
         resolved.append(proto)
 
     if hide_sources:
         inst = Sdf.Path(inst_path)
-        for proto in resolved:
+        for proto in made.values():
             src_path = Sdf.Path(proto.src_path)
             if inst.HasPrefix(src_path):
                 continue
@@ -3171,6 +3232,22 @@ def _drop_purpose(prim, purpose):
         p.SetActive(False)
 
 
+def _slots(protos) -> tuple[list[Sdf.Path], list[int]]:
+    """An instancer's prototype targets, each prim once, and each entry's index into them.
+
+    Entries that share a prototype prim (_author_prototypes) share its slot, so protoIndices
+    written through the slots point every instance at the one prim."""
+    targets: list[Sdf.Path] = []
+    where: dict[str, int] = {}
+    slot = []
+    for proto in protos:
+        if proto.path not in where:
+            where[proto.path] = len(targets)
+            targets.append(Sdf.Path(proto.path))
+        slot.append(where[proto.path])
+    return targets, slot
+
+
 def _author_proxy(stage, proxy_path, mode, protos, specs, scratch_stage, keep, arrays):
     """A purpose=proxy sibling instancer: a subset of the instances, optionally as boxes.
 
@@ -3188,7 +3265,8 @@ def _author_proxy(stage, proxy_path, mode, protos, specs, scratch_stage, keep, a
     if mode == "Bounds":
         stage.DefinePrim(f"{proxy_path}/Prototypes", "Scope")
         targets = []
-        for i, proto in enumerate(protos):
+        # One box per prototype prim of the render instancer (the indices are its slots).
+        for i, proto in enumerate({p.path: p for p in protos}.values()):
             path = f"{proxy_path}/Prototypes/proto_{i}"
             box = UsdGeom.Cube.Define(stage, path)
             box.GetSizeAttr().Set(1.0)
@@ -3205,7 +3283,7 @@ def _author_proxy(stage, proxy_path, mode, protos, specs, scratch_stage, keep, a
         # the render instancer's protos must keep theirs.
         proxies = _author_prototypes(stage, proxy_path, [replace(s) for s in specs], scratch_stage,
                                      drop_purpose=UsdGeom.Tokens.render)
-        targets = [Sdf.Path(p.path) for p in proxies]
+        targets, _slot = _slots(proxies)
     proxy.GetPrototypesRel().SetTargets(targets)
 
     positions, indices, scales, orients = arrays
@@ -3837,7 +3915,8 @@ def execute(node):
             drop_purpose=UsdGeom.Tokens.proxy if proxy_mode != "Off" else None,
             foreign_layers=_other_chunk_layers(layer),
         )
-        instancer.GetPrototypesRel().SetTargets([Sdf.Path(p.path) for p in protos])
+        targets, slot = _slots(protos)
+        instancer.GetPrototypesRel().SetTargets(targets)
 
         spins = rand_axis != "Off" and abs(rand_amount) > 1e-6
 
@@ -4050,7 +4129,7 @@ def execute(node):
             s_all = sizes if sizes else [_draw_scale(scale_rng, scale_min, scale_max, scale_bias)
                                          for _ in range(count)]
             out_positions = Vt.Vec3fArray.FromNumpy(np.asarray(positions, dtype=np.float32).reshape(-1, 3))
-            out_indices = Vt.IntArray.FromNumpy(np.asarray(assignment, dtype=np.int32))
+            out_indices = Vt.IntArray.FromNumpy(np.asarray(slot, dtype=np.int32)[np.asarray(assignment, dtype=np.int64)])
             out_orients = Vt.QuathArray.FromNumpy(
                 _spun_quats(count, rand_axis, rand_amount, orient_rng).astype(np.float16))
             mult = np.asarray([p.scale_mult for p in protos], dtype=np.float64)[assignment]
@@ -4077,7 +4156,7 @@ def execute(node):
                 # As the loop: the offset rounded to float32, then a float32 sum.
                 positions_np = positions_np + (normals_np * normal_offset).astype(np.float32)
             out_positions = Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(positions_np))
-            out_indices = Vt.IntArray.FromNumpy(np.asarray(assignment, dtype=np.int32))
+            out_indices = Vt.IntArray.FromNumpy(np.asarray(slot, dtype=np.int32)[np.asarray(assignment, dtype=np.int64)])
             quats = _orientations(count, orient_mode, normals_np, protos, assignment, world_up,
                                   rand_axis, rand_amount, orient_rng, align_up,
                                   placed_toward if placed else None)
@@ -4148,7 +4227,7 @@ def execute(node):
                 pos = pos + Gf.Vec3f(nrm[0] * normal_offset, nrm[1] * normal_offset, nrm[2] * normal_offset)
 
             out_positions[i] = pos
-            out_indices[i] = pidx
+            out_indices[i] = slot[pidx]
             out_orients[i] = _to_quath(quat)
             sm = s * proto.scale_mult
             out_scales[i] = Gf.Vec3f(sm * proto.scale[0], sm * proto.scale[1], sm * proto.scale[2])

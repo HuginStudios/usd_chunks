@@ -399,17 +399,25 @@ def _prune(folder: Path) -> None:
 
     Reading an entry touches it, so "least recently read" is oldest mtime. Both files of an
     entry go together, keyed by the name before the first dot.
+
+    Runs after every store, so it reads the folder in one listing: os.scandir hands back
+    each file's size and mtime with its name on Windows, where a stat per file cost ~0.7 s
+    on a full cache (17,000 files), most of a heavy edit.
     """
     entries: dict[str, list] = {}
-    for path in folder.iterdir():
-        try:
-            st = path.stat()
-        except OSError:
-            continue
-        entry = entries.setdefault(path.name.split(".", 1)[0], [0.0, 0, []])
-        entry[0] = max(entry[0], st.st_mtime)
-        entry[1] += st.st_size
-        entry[2].append(path)
+    try:
+        with os.scandir(folder) as listing:
+            for item in listing:
+                try:
+                    st = item.stat()
+                except OSError:
+                    continue
+                entry = entries.setdefault(item.name.split(".", 1)[0], [0.0, 0, []])
+                entry[0] = max(entry[0], st.st_mtime)
+                entry[1] += st.st_size
+                entry[2].append(item.path)  # a str: a Path per file costs more than the listing
+    except OSError:
+        return
     cutoff = time.time() - _MAX_AGE_S
     total = sum(size for _, size, _ in entries.values())
     cap = max_bytes()
@@ -420,10 +428,10 @@ def _prune(folder: Path) -> None:
         total -= size
 
 
-def _remove(*paths: Path) -> None:
+def _remove(*paths: str | os.PathLike) -> None:
     for path in paths:
         try:
-            path.unlink()
+            os.remove(path)
         except OSError:
             pass
 
@@ -619,20 +627,46 @@ def _packages(module) -> tuple:
     return packages
 
 
+#: Framework folders that can't change what a cook writes: the node graph and widgets of each
+#: UI toolkit, and the host applications. They decide when a chunk cooks, never what its layer
+#: holds, and they change more often than the rest: left in, every UI change cooked everything
+#: again on the next open.
+_NOT_COOK_CODE = frozenset({"frontends", "hosts"})
+
+
 @functools.cache
 def _code_fingerprint(module_dir: str) -> str:
-    """Sizes and mtimes of the framework's files and the module's siblings.
+    """What the framework's code and the module's siblings hold.
 
     A module's result also depends on the helpers it imports, which its own hash does not
     see. Once per directory per process: code edited mid-session needs a restart anyway.
+    Leaves out _NOT_COOK_CODE.
+
+    By content, under paths relative to their folder, not by path and mtime: another
+    worktree or a fresh checkout of the same code has other paths and mtimes, and would
+    otherwise cook everything again on its first open. ~10 ms for the framework, once.
     """
     h = hashlib.sha256()
-    framework = Path(__file__).parent
-    files = sorted(framework.rglob("*.py")) + sorted(Path(module_dir).glob("*.py"))
+    h.update(_framework_fingerprint(str(Path(__file__).parent)).encode())
+    _hash_files(h, Path(module_dir), sorted(Path(module_dir).glob("*.py")))
+    return h.hexdigest()
+
+
+@functools.cache
+def _framework_fingerprint(framework: str) -> str:
+    """_code_fingerprint's framework half: shared by every module folder, so read once."""
+    root = Path(framework)
+    cook_code = (p for p in root.rglob("*.py") if p.relative_to(root).parts[0] not in _NOT_COOK_CODE)
+    h = hashlib.sha256()
+    _hash_files(h, root, sorted(cook_code))
+    return h.hexdigest()
+
+
+def _hash_files(h, root: Path, files: list[Path]) -> None:
     for path in files:
         try:
-            st = path.stat()
+            data = path.read_bytes()
         except OSError:
             continue
-        h.update(f"{path}|{st.st_size}|{st.st_mtime_ns}\n".encode())
-    return h.hexdigest()
+        h.update(f"{path.relative_to(root).as_posix()}|{len(data)}\n".encode())
+        h.update(data)

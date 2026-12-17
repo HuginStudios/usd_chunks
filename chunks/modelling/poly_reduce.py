@@ -72,7 +72,11 @@ logger = logging.getLogger(__name__)
 MODE_PERCENT = "Percentage"
 MODE_COUNT = "Triangle Count"
 MODE_PLANAR = "Planar Only"
-_MODES = [MODE_PERCENT, MODE_COUNT, MODE_PLANAR]
+MODE_THIN = "Thin Pieces"
+_MODES = [MODE_PERCENT, MODE_COUNT, MODE_PLANAR, MODE_THIN]
+
+# Thin Pieces' default Foliage words: the names leaf, needle and twig materials and meshes go by.
+_FOLIAGE = "leaf leaves needle twig foliage frond"
 
 # The fewest triangles a closed surface can have. Asking for less is asking for nothing.
 _MIN_TRIANGLES = 4
@@ -402,11 +406,24 @@ def count_pieces(triangles) -> int:
     triangles = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
     if not len(triangles):
         return 0
+    return len(np.unique(_piece_roots(triangles, int(triangles.max()) + 1)[triangles[:, 0]]))
+
+
+def _piece_roots(triangles, n_points) -> np.ndarray:
+    """Each point's piece, named by its lowest point index: triangles that share a point are one piece.
+
+    Args:
+        triangles: (n, 3) point indices, each below n_points.
+        n_points: How many points there are.
+
+    Returns:
+        (n_points,) int64; a point no triangle uses is a piece of its own.
+    """
     # Union-find in whole-array passes: hook each root onto the lowest root across an edge,
     # then pointer-jump to the roots, until no edge joins two roots.
     start = triangles[:, :2].ravel()
     end = triangles[:, 1:].ravel()
-    parent = np.arange(int(triangles.max()) + 1, dtype=np.int64)
+    parent = np.arange(n_points, dtype=np.int64)
     while True:
         a, b = parent[start], parent[end]
         apart = a != b
@@ -415,12 +432,77 @@ def count_pieces(triangles) -> int:
         np.minimum.at(parent, np.maximum(a[apart], b[apart]), np.minimum(a[apart], b[apart]))
         while not np.array_equal(jumped := parent[parent], parent):
             parent = jumped
-    return len(np.unique(parent[triangles[:, 0]]))
+    return parent
+
+
+def thin_triangles(points, triangles, corners, thin, keep, split_columns=(), face_varying=()) -> ReducedMesh | None:
+    """Keep a random share of a mesh's loose pieces, each one kept grown to cover for the rest.
+
+    Stochastic simplification (Cook, Halstead, Planck and Ryu, SIGGRAPH 2007): a canopy of
+    needles or leaf cards seen from a distance is a crowd of small pieces, and quadric
+    decimation, which keeps each piece's own shape, can only melt them. Dropping whole pieces
+    keeps every survivor's shape, and growing each by 1 / sqrt(keep) about its centre keeps
+    the area the crowd covers.
+
+    Each piece draws its random number once, from where it starts in the point list, so the
+    same mesh thins the same way every cook and a higher share keeps a superset.
+
+    Args:
+        points: (p, 3) float64.
+        triangles: (n, 3) point indices (fan_triangulate's).
+        corners: (n, 3) face-corner indices, as fan_triangulate gives them.
+        thin: (n,) bool, the triangles whose pieces may be thinned. A piece with any of them is.
+        keep: The share of those pieces kept, 0..1.
+        split_columns: Per face-corner label arrays the weld keeps apart (subsets); see _weld.
+        face_varying: Per face-corner values (UVs), kept apart the same way.
+
+    Returns:
+        The kept triangles, welded and renumbered, or None when nothing would be dropped.
+    """
+    keep = min(1.0, max(0.0, float(keep)))
+    n_points = len(points)
+    roots = _piece_roots(triangles, n_points)
+    tri_root = roots[triangles[:, 0]]
+    thinned = np.zeros(n_points, dtype=bool)
+    thinned[tri_root[thin]] = True
+    draw = np.random.default_rng(0).random(n_points)
+    kept = ~thinned[tri_root] | (draw[tri_root] < keep)
+    if kept.all():
+        return None
+    # Labelled after the thinning, and only the corners still in use: labelling a whole
+    # tree's UVs cost more than the rest of the thinning together.
+    used_corner = np.zeros(int(corners.max()) + 1, dtype=bool)
+    used_corner[corners[kept].reshape(-1)] = True
+    pick = np.flatnonzero(used_corner)
+    columns = [np.asarray(c)[pick] for c in split_columns]
+    for values in face_varying:
+        columns.extend(component_codes(np.asarray(values)[pick]))
+    split_codes = None
+    if columns:
+        split_codes = np.zeros(len(used_corner), dtype=np.int64)
+        split_codes[pick] = combine_codes(*columns)
+    welded = _weld(points, triangles[kept], corners[kept], split_codes)
+    if welded is None:
+        return None
+    weld_points, weld_tris, source_point, source_corner = welded
+    if keep > 0.0:
+        # Grow each thinned piece about its centre, the mean of its points.
+        used = np.zeros(n_points, dtype=bool)
+        used[triangles.reshape(-1)] = True
+        used = np.flatnonzero(used)
+        size = np.bincount(roots[used], minlength=n_points).astype(np.float64)
+        centre = np.stack(
+            [np.bincount(roots[used], points[used, k], minlength=n_points) for k in range(3)], axis=1
+        ) / np.maximum(size, 1.0)[:, None]
+        piece = roots[source_point]
+        grow = np.where(thinned[piece], 1.0 / np.sqrt(keep), 1.0)[:, None]
+        weld_points = centre[piece] + (weld_points - centre[piece]) * grow
+    return ReducedMesh(np.asarray(weld_points, dtype=np.float64), weld_tris, source_point, source_corner)
 
 
 def target_triangle_count(mode, n_tris, keep_percent, target_tris) -> int | None:
     """How many triangles the user asked for, or None for the modes that don't ask."""
-    if mode == MODE_PLANAR:
+    if mode in (MODE_PLANAR, MODE_THIN):
         return None
     if mode == MODE_COUNT:
         return int(target_tris)
@@ -521,6 +603,7 @@ class _Settings(NamedTuple):
     lock_boundary: bool
     keep_uvs: bool
     recurse: bool
+    foliage: str = _FOLIAGE
 
 
 @dataclass
@@ -622,6 +705,7 @@ def _read_mesh(prim, settings: _Settings) -> _MeshRead | None:
         aggressiveness=settings.aggressiveness,
         lock_boundary=settings.lock_boundary,
         carry_attributes=bool(face_varying or vertex_varying or subsets),
+        thin_faces=_thin_faces(prim, subsets, n_faces, settings.foliage) if settings.mode == MODE_THIN else None,
     )
     scheme = mesh.GetSubdivisionSchemeAttr().Get()
     return _MeshRead(
@@ -637,6 +721,30 @@ def _read_mesh(prim, settings: _Settings) -> _MeshRead | None:
     )
 
 
+def _thin_faces(prim, subsets, n_faces, foliage) -> np.ndarray:
+    """Which faces Thin Pieces may thin: Foliage's words against the mesh's and its subsets' names.
+
+    Args:
+        prim: The mesh.
+        subsets: Its face subsets (_face_subsets).
+        n_faces: Its face count.
+        foliage: Foliage, as typed: words, split on spaces and commas.
+
+    Returns:
+        (n_faces,) bool. Every face when Foliage is empty or a word is in the mesh's name;
+        otherwise the faces of the subsets with one in theirs.
+    """
+    words = [w for w in foliage.lower().replace(",", " ").split() if w]
+    if not words or any(w in prim.GetName().lower() for w in words):
+        return np.ones(n_faces, dtype=bool)
+    faces = np.zeros(n_faces, dtype=bool)
+    for subset in subsets:
+        if any(w in subset.GetPrim().GetName().lower() for w in words):
+            idx = np.asarray(subset.GetIndicesAttr().Get() or [], dtype=np.int64)
+            faces[idx[(idx >= 0) & (idx < n_faces)]] = True
+    return faces
+
+
 def reduce_mesh(
     points,
     counts,
@@ -649,6 +757,7 @@ def reduce_mesh(
     aggressiveness,
     lock_boundary,
     carry_attributes,
+    thin_faces=None,
 ) -> dict | None:
     """Triangulate and decimate one mesh read by _read_mesh. No USD, so it runs in any process.
 
@@ -659,9 +768,22 @@ def reduce_mesh(
         plain arrays so it can come back from another process. None if there is nothing
         to reduce.
     """
-    triangles, corners, _ = fan_triangulate(counts, indices)
+    triangles, corners, face_of_tri = fan_triangulate(counts, indices)
     if len(triangles) <= _MIN_TRIANGLES:
         return None
+    if mode == MODE_THIN:
+        if thin_faces is None or not np.any(thin_faces):
+            return None
+        thinned = thin_triangles(
+            np.asarray(points, dtype=np.float64),
+            triangles,
+            corners,
+            np.asarray(thin_faces, dtype=bool)[face_of_tri],
+            float(keep_percent) / 100.0,
+            split_columns,
+            face_varying,
+        )
+        return None if thinned is None else dict(vars(thinned), before=len(triangles), asked=None, pieces=None)
     columns = list(split_columns)
     for values in face_varying:
         columns.extend(component_codes(values))
@@ -960,6 +1082,8 @@ def _report(node, plans, note=""):
             text += "\n" + short
     else:
         text = note or "nothing reduced — check the mesh path"
+        if not note and node.get_param("reduce_mode", chunk.is_param_t(str)).value == MODE_THIN:
+            text = "no loose pieces to thin — check Foliage"
     if readout := node.get_param("readout"):
         readout.value = text
     if out_tris := node.get_param("out_triangles"):
@@ -972,11 +1096,12 @@ def _sync_mode_params(node) -> None:
     while Write as Proxy is on."""
     mode = node.get_param("reduce_mode", chunk.is_param_t(str)).value
     visible = {
-        MODE_PERCENT: {"keep_percent"},
-        MODE_COUNT: {"target_tris"},
-        MODE_PLANAR: set(),
+        MODE_PERCENT: {"keep_percent", "aggressiveness", "lock_boundary"},
+        MODE_COUNT: {"target_tris", "aggressiveness", "lock_boundary"},
+        MODE_PLANAR: {"aggressiveness", "lock_boundary"},
+        MODE_THIN: {"keep_percent", "foliage"},
     }.get(mode, {"keep_percent"})
-    for name in ("keep_percent", "target_tris"):
+    for name in ("keep_percent", "target_tris", "foliage", "aggressiveness", "lock_boundary"):
         param = node.get_param(name)
         if param is None:
             continue
@@ -1009,6 +1134,7 @@ def _settings(node) -> _Settings:
         lock_boundary=node.get_param("lock_boundary", is_b).value,
         keep_uvs=node.get_param("preserve_uvs", is_b).value,
         recurse=node.get_param("recurse", is_b).value,
+        foliage=node.get_param("foliage", is_s).value,
     )
 
 
@@ -1035,9 +1161,11 @@ def cache_key(node):
     primvar and every subset, not just the point count.
     """
     paths = node.get_param("prim_path").resolve_paths()
-    if not paths or not _HAS_SIMPLIFY:
+    if not paths:
         return ()
     settings = _settings(node)
+    if not _HAS_SIMPLIFY and settings.mode != MODE_THIN:
+        return ()
     _upstream, targets = _targets(node, settings, paths)
     return _fingerprint(targets, settings, {}, {})
 
@@ -1055,11 +1183,11 @@ def execute(node: chunk.Chunk) -> None:
     if not layer:
         return
 
-    if not _HAS_SIMPLIFY:
+    settings = _settings(node)
+    # Thin Pieces only drops pieces and grows the rest: it needs no fast-simplification.
+    if not _HAS_SIMPLIFY and settings.mode != MODE_THIN:
         _report(node, [], "fast-simplification is not installed — pip install fast-simplification")
         return
-
-    settings = _settings(node)
 
     paths = node.get_param("prim_path").resolve_paths()
     if not paths:
@@ -1262,7 +1390,10 @@ def main():
         tooltip="Percentage: keep this share of the triangles.\n"
         "Triangle Count: reduce to roughly this many triangles, whatever the input size.\n"
         "Planar Only: collapse only what costs no error at all — thins out\n"
-        "over-tessellated flat areas and leaves every curved one untouched.",
+        "over-tessellated flat areas and leaves every curved one untouched.\n"
+        "Thin Pieces: keep this share of the loose pieces Foliage names (needles,\n"
+        "leaf cards), each one kept grown so the canopy covers as much as before.\n"
+        "Reduce shrinks each needle to nothing; this keeps their shape.",
     )
     chunk_api.add_param(mode)
 
@@ -1275,9 +1406,21 @@ def main():
             default_value=25,
             tooltip="Share of the original triangles to keep. Quadric decimation spends the\n"
             "budget where the shape needs it, so flat regions thin out first and\n"
-            "silhouettes hold on longest.",
+            "silhouettes hold on longest.\n"
+            "In Thin Pieces, the share of the loose foliage pieces kept.",
         )
     )
+    foliage = chunk.LineEdit(
+        "foliage",
+        "Foliage",
+        default_value=_FOLIAGE,
+        flags=_PF.LABELED,
+        tooltip="Thin Pieces thins the loose pieces of the meshes and material subsets\n"
+        "whose names hold one of these words; the trunk and branches stay whole.\n"
+        "Empty: every loose piece of every mesh.",
+    )
+    foliage.set_state(chunk.ChunkFlags.State.HIDDEN)  # shown in Thin Pieces
+    chunk_api.add_param(foliage)
     chunk_api.add_param(
         chunk.Spinbox(
             "target_tris",
@@ -1394,6 +1537,10 @@ def config():
         renders with the right materials. Vertex primvars — colours, skin weights —
         are carried across. Authored normals are dropped so the renderer computes them
         for the new surface.
+
+        Thin Pieces is for foliage made of many loose pieces (conifer needles, leaf
+        cards), which decimation melts away: it keeps a share of the pieces and grows
+        each one kept, so a far tree keeps its look with a fraction of the triangles.
         """
         ),
     )

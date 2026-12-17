@@ -208,6 +208,10 @@ def test_pasted_widget_shows_the_copied_value_even_when_blocked(graph) -> None:
         node = gv.scene()._nodes.get(new_path)
         if node is not None and getattr(node, "_chunk_widget", None) is not None:
             break
+        if node is not None and node._body_deferred:
+            # Pasted off screen: its body waits until the view shows it, so look at it.
+            gv.centerOn(node)
+            gv._apply_lod()
         qapp.processEvents()
     assert node is not None and node._chunk_widget is not None
 
