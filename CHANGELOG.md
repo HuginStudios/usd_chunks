@@ -187,6 +187,10 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A network opens when a file it names is missing (moved, or opened on another machine). One
+  missing file used to abort the whole open with "path for attribute value does not exist". Now
+  a warning names the chunk and the file, the path is kept, and only that chunk fails to cook.
+  Setting a missing file by hand is still refused, and that error now names the chunk and the file.
 - A chunk whose cook was read back from the cook cache no longer cooks again at every edit on
   another branch of the same Merge. Read back, what it reads was unknown, so it counted as
   reading everything, and each cook read it back again. Its next cook now runs the module once,

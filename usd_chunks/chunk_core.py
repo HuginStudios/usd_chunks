@@ -1843,10 +1843,18 @@ class ChunkCommon(AttributesBase):
         # (asset_paths), so checked against the working directory alone, a saved network
         # with portable paths was refused whenever it was run from anywhere else.
         if not os.path.exists(value):
+            loading = chunk_notice._loading_stage
             registry = chunk_registry.ChunkRegistry()
-            stage = registry.scene.get_stage() if registry.initialized and registry.scene else None
+            stage = loading or (registry.scene.get_stage() if registry.initialized and registry.scene else None)
             if not asset_paths.resolve(value, stage):
-                raise ValueError(f"path for attribute {attr.name} does not exist")
+                # A file saved in the network that isn't there now (moved, or the network was
+                # opened on another machine) leaves that one chunk to fail at its cook: refusing
+                # it here aborted the whole open, and nothing of the network could be seen or
+                # fixed. The path is kept, so a save doesn't lose it.
+                if loading is not None:
+                    logger.warning("%s: %s does not exist", self.get_identifier(), value)
+                    return True
+                raise ValueError(f"{self.get_identifier()}: {value} does not exist")
 
         return True
 
