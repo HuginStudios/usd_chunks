@@ -187,6 +187,8 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A new Light or Prim no longer logs "light_type: '' is not one of [...]": a Menu declared without
+  a default starts at its first item without a warning. A value that names no item still warns.
 - A chunk whose cook was read back from the cook cache no longer cooks again at every edit on
   another branch of the same Merge. Read back, what it reads was unknown, so it counted as
   reading everything, and each cook read it back again. Its next cook now runs the module once,
