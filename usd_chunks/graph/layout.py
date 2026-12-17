@@ -4,9 +4,14 @@ That keeps it unit-testable without a real scene or stage. The frontends supply 
 node sizes, position persistence, and the connection data (exec and typed alike), which
 `chunk_graph.layout_graph` assembles before calling in here.
 
-Topological depth assigns X-columns, and within a column each node's target Y is the
-average Y of its already-placed upstream and downstream neighbours, pushed down only on
-collision. Chunkgroups are subnets, not spatial containers, so the layout works on
+Columns come from depth: a node sits one column right of the deepest node wired into it,
+so every wire runs left to right and none goes backwards. A node nothing feeds sits just
+left of what it feeds, not at the far left. Rows come from the wiring read as trees: from
+each node nothing is wired below, its inputs are stacked top to bottom in port order, each
+with what feeds it, as tightly as the columns they share allow. A node fed by one input
+sits level with it, so a chain is one straight row; a node fed by several sits between the
+first and the last. A wire passing a column keeps that column clear at its height, so no
+node lands on it. Chunkgroups are subnets, not spatial containers, so the layout works on
 individual nodes with no grouping concept at all.
 """
 
@@ -18,10 +23,14 @@ from dataclasses import dataclass, field
 X_GAP = 65  # horizontal gap between depth columns
 Y_GAP = 55  # vertical gap between nodes in the same column (or around a locked obstacle)
 CHAIN_GAP = 60  # vertical gap between disconnected components
+ANCHOR = 24.0  # how far below a node's top its wires attach by default: the header's middle
+WIRE_CLEARANCE = 10.0  # half the height a wire keeps clear in the columns it passes
 
 SizeOf = Callable[[str], tuple[float, float]]
 PosOf = Callable[[str], tuple[float, float]]
 IsLocked = Callable[[str], bool]
+InputOrder = Callable[[str], list[str]]
+AnchorOf = Callable[[str], float]
 AdjacencyMap = dict[str, set[str]]
 
 
@@ -83,6 +92,148 @@ def _rects_overlap(
     return ax < bx + bw + gap and ax + aw + gap > bx and ay < by + bh + gap and ay + ah + gap > by
 
 
+def column_depths(ids: list[str], up_of: AdjacencyMap, down_of: AdjacencyMap) -> dict[str, int]:
+    """The column of each node: topo_depth, with a node nothing feeds moved up to just left
+    of the nearest node it feeds, so a short branch does not start at the far left.
+
+    Still strictly less than every node it feeds, so no wire goes backwards.
+    """
+    depth = topo_depth(ids, up_of)
+    id_set = set(ids)
+    for nid in ids:
+        if any(u in id_set for u in up_of.get(nid, ())):
+            continue
+        downs = [depth[d] for d in down_of.get(nid, ()) if d in id_set]
+        if downs:
+            depth[nid] = max(depth[nid], min(downs) - 1)
+    return depth
+
+
+Contour = dict[int, list[float]]  # column -> [top, bottom] of what a block holds there
+
+
+def _widen(contour: Contour, col: int, top: float, bottom: float) -> None:
+    span = contour.get(col)
+    if span is None:
+        contour[col] = [top, bottom]
+    else:
+        span[0] = min(span[0], top)
+        span[1] = max(span[1], bottom)
+
+
+def _below(upper: Contour, lower: Contour, lower_top: float, keep_order_after: float | None) -> float:
+    """How far to move a block (lower) down, in upper's frame, to sit clear below upper:
+    Y_GAP apart in every column they share, and never with its top above keep_order_after."""
+    shift = None
+    for col, (top, _bottom) in lower.items():
+        span = upper.get(col)
+        if span is not None:
+            need = span[1] + Y_GAP - top
+            shift = need if shift is None else max(shift, need)
+    if keep_order_after is not None:
+        need = keep_order_after - lower_top
+        shift = need if shift is None else max(shift, need)
+    return shift if shift is not None else 0.0
+
+
+def _trees(comp: list[str], inputs: InputOrder, roots: list[str]) -> tuple[dict[str, list[str]], list[str], list[str]]:
+    """Read a component as trees: each node is claimed by the first node that reaches it,
+    walking from the roots depth first through inputs in port order.
+
+    Returns:
+        (children of each node, the roots in order, every node in post-order).
+    """
+    comp_set = set(comp)
+    children: dict[str, list[str]] = {n: [] for n in comp}
+    seen: set[str] = set()
+    tree_roots: list[str] = []
+    post: list[str] = []
+    for root in roots + comp:  # comp catches what no root reaches: a loop
+        if root in seen:
+            continue
+        seen.add(root)
+        tree_roots.append(root)
+        stack = [(root, iter(inputs(root)))]
+        while stack:
+            node, it = stack[-1]
+            for up in it:
+                if up in comp_set and up not in seen:
+                    seen.add(up)
+                    children[node].append(up)
+                    stack.append((up, iter(inputs(up))))
+                    break
+            else:
+                stack.pop()
+                post.append(node)
+    return children, tree_roots, post
+
+
+def _pack_component(comp: list[str], depth: dict[str, int], size_of: SizeOf, anchor_of: AnchorOf,
+                    inputs: InputOrder, roots: list[str]) -> dict[str, float]:
+    """The top of every node of a component, relative to one another: tree packing.
+
+    Each node's block is its own rect and its inputs' blocks, stacked top to bottom in port
+    order as tightly as the columns they share allow. A block's contour (its extent in each
+    column) is kept in the frame of its first input's block and grown in place, so a long
+    chain costs one step per node rather than a copy per node.
+    """
+    children, tree_roots, post = _trees(comp, inputs, roots)
+    contour_of: dict[str, Contour] = {}
+    top_in_frame: dict[str, float] = {}
+    rel: dict[str, float] = {}  # a node's top minus its tree parent's
+
+    def place_kids(kids: list[str], until: int | None) -> tuple[Contour, list[float]]:
+        """Stack blocks top to bottom; with until (the parent's column), each kid's wire to
+        it keeps the columns between them clear at its height."""
+        contour = contour_of.pop(kids[0])
+        tops = [top_in_frame.pop(kids[0])]
+        if until is not None:
+            _corridor(contour, kids[0], tops[0], until)
+        for kid in kids[1:]:
+            kc, kt = contour_of.pop(kid), top_in_frame.pop(kid)
+            shift = _below(contour, kc, kt, tops[-1])
+            for col, (top, bottom) in kc.items():
+                _widen(contour, col, top + shift, bottom + shift)
+            tops.append(kt + shift)
+            if until is not None:
+                _corridor(contour, kid, tops[-1], until)
+        return contour, tops
+
+    def _corridor(contour: Contour, kid: str, kid_top: float, until: int) -> None:
+        y = kid_top + anchor_of(kid)
+        for col in range(depth[kid] + 1, until):
+            _widen(contour, col, y - WIRE_CLEARANCE, y + WIRE_CLEARANCE)
+
+    for node in post:
+        kids = children[node]
+        col = depth[node]
+        _, h = size_of(node)
+        if kids:
+            contour, tops = place_kids(kids, col)
+            first = tops[0] + anchor_of(kids[0])
+            last = tops[-1] + anchor_of(kids[-1])
+            top = (first + last) / 2 - anchor_of(node)
+            span = contour.get(col)
+            if span is not None and top < span[1] + Y_GAP and top + h > span[0] - Y_GAP:
+                top = span[1] + Y_GAP  # its own column is taken (a loop): go below
+            for kid, kid_top in zip(kids, tops):
+                rel[kid] = kid_top - top
+        else:
+            contour, top = {}, 0.0
+        _widen(contour, col, top, top + h)
+        contour_of[node] = contour
+        top_in_frame[node] = top
+
+    _, root_tops = place_kids(tree_roots, None)
+    tops: dict[str, float] = {}
+    stack = list(zip(tree_roots, root_tops))
+    while stack:
+        node, top = stack.pop()
+        tops[node] = top
+        stack.extend((kid, top + rel[kid]) for kid in children[node])
+    return tops
+
+
 def layout_positions(
     node_ids: list[str],
     size_of: SizeOf,
@@ -92,16 +243,16 @@ def layout_positions(
     down_of: AdjacencyMap,
     origin: tuple[float, float] | None = None,
     obstacles: Iterable[tuple[float, float, float, float]] = (),
+    input_order: InputOrder | None = None,
+    anchor_of: AnchorOf | None = None,
 ) -> dict[str, tuple[float, float]]:
     """Compute new positions for every node in `node_ids` that is not locked.
 
-    Locked nodes are never included in the result -- callers must leave them exactly where
-    they are -- but they still participate as fixed reference points for target-Y averaging
-    (so a movable neighbor visually gravitates toward a locked node it's wired to) and as
-    obstacles: a movable node is nudged down if its computed rect would overlap any locked
-    node's real (unchanged) rect, checked as an actual 2D bounding-box test rather than a
-    same-column-only approximation, since a locked node's real X may not line up with
-    whichever column is currently being placed.
+    Every wire runs left to right (column_depths); each node nothing is wired below roots a
+    tree of its inputs, stacked in port order (_pack_component). Locked nodes are never
+    included in the result -- callers must leave them exactly where they are -- and they
+    are obstacles: a connected group of movable nodes that would overlap a locked node's
+    real rect moves down, whole, until it is clear.
 
     Args:
         node_ids: The nodes to lay out.
@@ -117,6 +268,10 @@ def layout_positions(
             already are: the leftmost x and topmost y among them.
         obstacles: More (x, y, w, h) rects no node may land on, kept clear of the same way
             as a locked node's, without being anyone's neighbour.
+        input_order: Takes a node id and returns its upstream neighbours in the order their
+            ports run, top to bottom. None: in the order they are now, top to bottom.
+        anchor_of: Takes a node id and returns how far below its top its wires attach.
+            None: ANCHOR, or half the node's height if that is less.
 
     Returns:
         {node_id: (x, y)} for every movable node.
@@ -135,86 +290,56 @@ def layout_positions(
         start_x = min(current_pos(nid)[0] for nid in node_ids)
         start_y = min(current_pos(nid)[1] for nid in node_ids)
 
-    placed_cy: dict[str, float] = {}
-    locked_rects: list[tuple[float, float, float, float]] = []  # (x, y, w, h)
-    for nid in locked:
-        x, y = current_pos(nid)
-        w, h = size_of(nid)
-        placed_cy[nid] = y + h / 2
-        locked_rects.append((x, y, w, h))
-    locked_rects.extend(obstacles)
+    def where(nid: str) -> tuple[float, str]:
+        return current_pos(nid)[1], nid
+
+    if input_order is None:
+        def input_order(nid: str) -> list[str]:
+            return sorted(up_of.get(nid, ()), key=where)
+    if anchor_of is None:
+        def anchor_of(nid: str) -> float:
+            return min(ANCHOR, size_of(nid)[1] / 2)
+
+    keep_clear: list[tuple[float, float, float, float]] = [(*current_pos(nid), *size_of(nid)) for nid in locked]
+    keep_clear.extend(obstacles)
 
     components = find_connected_components(movable, up_of, down_of)
-    components.sort(key=len, reverse=True)  # largest first, anchors the top of the canvas
+    # Largest first, anchoring the top of the canvas; then top to bottom as they are now.
+    components.sort(key=lambda comp: (-len(comp), min(where(nid) for nid in comp)))
 
     result: dict[str, tuple[float, float]] = {}
     cursor_y = start_y
 
     for comp_ids in components:
-        depth = topo_depth(comp_ids, up_of)
-        columns: dict[int, list[str]] = {}
-        for nid in comp_ids:
-            columns.setdefault(depth[nid], []).append(nid)
-        sorted_cols = sorted(columns.keys())
-
-        cur_x = start_x
+        comp_set = set(comp_ids)
+        depth = column_depths(comp_ids, up_of, down_of)
+        cols = sorted(set(depth.values()))
         col_x: dict[int, float] = {}
-        for ci in sorted_cols:
+        cur_x = start_x
+        for ci in cols:
             col_x[ci] = cur_x
-            max_w = max(size_of(nid)[0] for nid in columns[ci])
-            cur_x += max_w + X_GAP
+            cur_x += max(size_of(nid)[0] for nid in comp_ids if depth[nid] == ci) + X_GAP
 
-        def _place_column(col_ids: list[str], cx: float, chain_top: float) -> None:
-            targets: list[tuple[float, str]] = []
-            for nid in col_ids:
-                ups = [placed_cy[u] for u in up_of.get(nid, ()) if u in placed_cy]
-                dws = [placed_cy[d] for d in down_of.get(nid, ()) if d in placed_cy]
-                if ups:
-                    ty = sum(ups) / len(ups)
-                elif dws:
-                    ty = sum(dws) / len(dws)
-                else:
-                    _, h = size_of(nid)
-                    ty = chain_top + h / 2
-                targets.append((ty, nid))
-            targets.sort(key=lambda t: t[0])
+        roots = sorted((nid for nid in comp_ids if not any(d in comp_set for d in down_of.get(nid, ()))), key=where)
+        tops = _pack_component(comp_ids, depth, size_of, anchor_of, input_order, roots)
+        dy = cursor_y - min(tops.values())
+        placed = {nid: (col_x[depth[nid]], tops[nid] + dy) for nid in comp_ids}
 
-            occupied: list[tuple[float, float]] = []
-            for ty, nid in targets:
+        # Clear of locked nodes and obstacles, as one block so its shape holds. Only ever
+        # down, so it ends: past the lowest of them at the latest.
+        for _ in range(len(keep_clear) + 1):
+            push = 0.0
+            for nid, (x, y) in placed.items():
                 w, h = size_of(nid)
-                y = ty - h / 2
-                y = max(y, chain_top)
-                for top, bot in occupied:
-                    if y < bot + Y_GAP and y + h > top - Y_GAP:
-                        y = bot + Y_GAP
-                moved = True
-                while moved:
-                    moved = False
-                    for lx, ly, lw, lh in locked_rects:
-                        if _rects_overlap(cx, y, w, h, lx, ly, lw, lh, Y_GAP):
-                            y = ly + lh + Y_GAP
-                            moved = True
-                occupied.append((y, y + h))
-                placed_cy[nid] = y + h / 2
-                result[nid] = (cx, y)
+                for lx, ly, lw, lh in keep_clear:
+                    if _rects_overlap(x, y, w, h, lx, ly, lw, lh, Y_GAP):
+                        push = max(push, ly + lh + Y_GAP - y)
+            if push <= 0:
+                break
+            placed = {nid: (x, y + push) for nid, (x, y) in placed.items()}
 
-        for ci in sorted_cols:
-            _place_column(columns[ci], col_x[ci], cursor_y)
-
-        # Re-place source nodes (no upstream at all, in the first column) toward their now-
-        # known downstream targets -- the concrete mechanism behind "source nodes pulled close
-        # to their targets".
-        source_col = sorted_cols[0]
-        src_ids = [nid for nid in columns[source_col] if not up_of.get(nid)]
-        if src_ids and len(sorted_cols) > 1:
-            for nid in src_ids:
-                placed_cy.pop(nid, None)
-                result.pop(nid, None)
-            _place_column(src_ids, col_x[source_col], cursor_y)
-
-        if comp_ids:
-            bottoms = [result[nid][1] + size_of(nid)[1] for nid in comp_ids if nid in result]
-            cursor_y = (max(bottoms) if bottoms else cursor_y) + CHAIN_GAP
+        result.update(placed)
+        cursor_y = max(y + size_of(nid)[1] for nid, (_x, y) in placed.items()) + CHAIN_GAP
 
     return result
 
@@ -251,6 +376,8 @@ def layout_nested(
     pad: float,
     inside: str | None = None,
     obstacles: Iterable[Rect] = (),
+    input_order: InputOrder | None = None,
+    anchor_of: AnchorOf | None = None,
 ) -> tuple[dict[str, tuple[float, float]], dict[str, Rect]]:
     """Lay out nodes that sit in boxes (backdrops), boxes inside boxes included, without
     pulling any box apart.
@@ -275,6 +402,8 @@ def layout_nested(
         inside: Lay out only what is in this box, from its top-left corner, and fit the box
             around it. None: node_ids and the boxes they are in, as a whole graph.
         obstacles: (x, y, w, h) rects nothing may land on.
+        input_order: As layout_positions takes it, for nodes; a box's inputs are its nodes'.
+        anchor_of: As layout_positions takes it, for nodes.
 
     Returns:
         ({node id: (x, y)} for every node that moves, {box id: (x, y, w, h)} for every box
@@ -334,8 +463,23 @@ def layout_nested(
                 if u in rep and rep[u] != r:
                     item_up.setdefault(r, set()).add(rep[u])
                     item_down.setdefault(rep[u], set()).add(r)
+        members: dict[str, list[str]] = {}
+        for n, r in rep.items():
+            members.setdefault(r, []).append(n)
+
+        def item_inputs(i):
+            if input_order is None:
+                return sorted(item_up.get(i, ()), key=lambda u: (pos(u)[1], u))
+            found = [rep[u] for n in members.get(i, ()) for u in input_order(n) if u in rep and rep[u] != i]
+            return list(dict.fromkeys(found))
+
+        def item_anchor(i):
+            if anchor_of is not None and i not in boxes:
+                return anchor_of(i)
+            return min(ANCHOR, size(i)[1] / 2)
+
         placed = layout_positions(items, size, locked, pos, item_up, item_down, origin=origin,
-                                  obstacles=keep_clear)
+                                  obstacles=keep_clear, input_order=item_inputs, anchor_of=item_anchor)
         positions: dict[str, tuple[float, float]] = {}
         rects: dict[str, Rect] = {}
         for i, (x, y) in placed.items():

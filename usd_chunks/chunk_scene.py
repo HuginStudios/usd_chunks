@@ -1805,7 +1805,13 @@ class SceneSender(chunk_notice.ChunkNoticePropagator):
             # the place it got when made -- before it was wired -- and an upstream chunk's
             # opinions would win over it. Once per solve: sorting ranks every chunk.
             def sort():
-                chunk_stage.sort_chunk_layers(layers, self.get_chunks())
+                chunks = self.get_chunks()
+                chunk_stage.sort_chunk_layers(layers, chunks)
+                # Depth mixes a Merge's branches by length; ranked again, each stays together.
+                stage = self.get_stage()
+                if any(chunk_stage.is_merge_prim(stage.GetPrimAtPath(chunk_stage.get_chunk_prim_path(c)))
+                       for c in chunks):
+                    chunk_stage.order_layers_like_the_views(stage, self, layers)
             if not chunk_cook.defer_to_batch_end(("sort_chunk_layers", id(self)), sort):
                 sort()
 

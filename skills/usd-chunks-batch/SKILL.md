@@ -44,14 +44,23 @@ Each override is `Name=value`, applied after the file loads:
   is `inputs:intensity`. (Only `send` also matches the end of a name.)
 - `param=value` with no chunk: the first chunk (ChunkGroup interfaces first) that has that
   param. Use it for a group's lofted params, as `usdchunks info` lists them.
+- `Chunk.list.<row>.param=value` sets one row of a list, rows counted from 0, the same
+  name a script gives `scene.set`: `Label.labels.0.label_values=chair`,
+  `Scatter.prototypes.1.proto_weight=50`. `usdchunks show <chunk>` lists a list's row
+  params. A row past the end grows the list. A list's param with no row
+  (`Label.labels.label_values=chair`) is an error: it would set no row.
 - `Chunk.active=false` leaves that chunk out of the run, as `D` does in the graph
   (`Chunk.active=true` brings back one saved disabled). Not with `send`.
 - Values are read as the param's type. Numbers as written; a checkbox takes
   `true/false/1/0/yes/no/on/off`; a vector or colour takes comma-separated numbers
   (`Color.color=0.1,0.6,0.9`); a string as is.
-- **A bad override doesn't stop the run.** It prints `Chunk not found`, `Param not found`
-  or `Cannot set` and the network cooks with its saved value. Make the job fail on those
-  lines, or check the output yourself.
+- **A bad override stops the run** with exit code 1, before anything is written. It prints
+  `Chunk not found`, `Param not found` or `Cannot set`, naming the chunk and the param, for
+  every bad one. `batch` and `sweep` stop the same way, since each run or variant applies
+  the overrides as `run` does.
+- `batch` puts a glob override (`Chunk.param='in/*.usdc'`) on the network before planning.
+  It can't go into a list row, and one naming a param the network never saved is created
+  as typed, unchecked: read the `Set:` lines of `--dry-run`.
 - Quote anything with `*`, spaces or `{}`: single quotes in bash and PowerShell, double
   quotes in cmd.
 
@@ -94,8 +103,7 @@ Give the user the exact command(s), with:
 - the environment it needs: a Python with `pxr` (the `standalone` extra or the host's
   Python), `USD_CHUNK_DIRS`, and `USD_CHUNK_AUTO_INSTALL` for CI;
 - the `--dry-run` output for a batch;
-- for a pipeline script, a wrapper that fails the job on a non-zero exit **and** on the
-  "not found" / "Cannot set" lines above.
+- for a pipeline script, a wrapper that fails the job on a non-zero exit.
 
 Try the command on one input first (a `run` with the same overrides, or a batch whose glob
 matches one file) before you suggest a farm-sized job.

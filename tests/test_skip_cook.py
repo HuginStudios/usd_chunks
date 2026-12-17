@@ -8,9 +8,12 @@ touch what it reads -- and must end up exactly as if it had cooked.
 
 from __future__ import annotations
 
+import sys
+import os
+import subprocess
 import pytest
 from chunk_stubs import register_stub_module
-from pxr import Sdf, UsdGeom
+from pxr import Sdf, Tf, Usd, UsdGeom
 
 from usd_chunks import Scene, chunk, chunk_cook, chunk_registry, skip_cook
 from usd_chunks.chunk_flags import ChunkFlags
@@ -340,6 +343,21 @@ def test_a_chunk_naming_a_prim_another_branch_makes_is_blocked(caplog):
         assert not reader.has_state(ChunkFlags.State.FAILED)
 
 
+def test_a_prim_that_is_nowhere_is_not_made_by_a_branch_that_defines_its_parent():
+    """Auto-layout put a chunk that defines /World on a branch beside a Terrain Material
+    listing a /World/roots nothing had made: the material was blocked and left the scene."""
+    cooks: list = []
+    with Scene() as scene:
+        gen = _add(scene, _generator(cooks, "Gen"))
+        _add(scene, _generator(cooks, "Sibling"))
+        reader = _add(scene, _reader(cooks, "Reader"))
+        _chain(scene, gen, reader)
+
+        reader.get_param("target").value = "/Sibling/nowhere"
+
+        assert not reader.has_state(ChunkFlags.State.FAILED), chunk_cook.cook_problem(reader)
+
+
 def test_a_sibling_that_starts_writing_what_a_cook_reads_is_seen():
     """What another branch writes is kept between cooks, until its layer changes: a sibling
     that moved its prim onto what a chunk reads, since that chunk last cooked, is a missing
@@ -561,3 +579,79 @@ def test_a_chunk_that_stops_writing_under_world_does_not_cook_everything_below()
         assert "Other" not in cooks
         assert _size(scene, "/World/Gen/leaf") == 3.0
         assert _size(scene, "/World/Other") == 1.0
+
+
+_FRESH_PROCESS = """
+import sys
+from usd_chunks import Scene, skip_cook
+with Scene.open(sys.argv[1]) as scene:
+    bind = next(c for c in scene.get_chunks() if c.name == "Bind")
+    print("looked up", sorted(map(str, skip_cook.record(bind).looked_up or ())))
+"""
+
+
+def test_the_cooks_of_the_first_file_opened_are_watched_too(tmp_path) -> None:
+    """Only a masked cook installed the watching, and opening a file runs none: what its
+    chunks looked up went unseen. A process of its own: any masked cook before hides that."""
+    path = str(tmp_path / "bind.usda")
+    with Scene.new() as scene:
+        box = scene.create.cube(name="Box", prim_path="/geo/box")
+        bind = scene.create.bind_material(
+            box, name="Bind", material_path="/looks/red", primpath_location="/geo/box")
+        scene.set_output(bind)
+        scene.save(path)
+    env = {**os.environ, "USD_CHUNKS_COOK_CACHE": "0"}
+    done = subprocess.run(
+        [sys.executable, "-c", _FRESH_PROCESS, path], capture_output=True, text=True, check=True, env=env)
+    assert "looked up ['/looks/red']" in done.stdout
+
+
+def test_finding_what_is_downstream_is_not_a_read_by_the_chunk(tmp_path) -> None:
+    """get_upstream_stage walks the scene for the wires below the chunk, and opening a file
+    cooks on the scene's own stage: the chunk was said to read everything."""
+    path = str(tmp_path / "scatter.usda")
+    with Scene.new() as scene:
+        ground = scene.create.grid(name="Ground", prim_path="/geo/ground")
+        stone = scene.create.cube(ground, name="Stone", prim_path="/geo/stone")
+        scatter = scene.create.scatter_points(
+            stone, name="Scatter", surface_prim="/geo/ground", prototypes=[{"proto_path": "/geo/stone"}], max_count=5)
+        scene.set_output(scatter)
+        scene.save(path)
+    with Scene.open(path) as scene:
+        scatter = next(c for c in scene.get_chunks() if c.name == "Scatter")
+        assert skip_cook.record(scatter).looked_up is not None
+
+
+_USDVIEW_LISTENER = """
+def on_change(notice, stage):
+    stage.GetPrimAtPath("/")
+    stage.GetPseudoRoot()
+"""
+
+
+def test_what_the_host_looks_up_during_a_cook_is_not_a_read_by_the_chunk(tmp_path) -> None:
+    """usdview looks the root prim up at every change of the stage, and opening a file cooks
+    on that stage: in usdview each chunk was said to read the whole scene."""
+    path = str(tmp_path / "boxes.usda")
+    with Scene.new() as scene:
+        box = scene.create.cube(name="Box", prim_path="/geo/box")
+        ball = scene.create.sphere(box, name="Ball", prim_path="/geo/ball")
+        scene.set_output(ball)
+        scene.save(path)
+    usdview = {"__name__": "pxr.Usdviewq.rootDataModel"}
+    exec(_USDVIEW_LISTENER, usdview)
+    heard = []
+
+    def listen(notice, stage):
+        heard.append(stage)
+        usdview["on_change"](notice, stage)
+
+    key = Tf.Notice.RegisterGlobally(Usd.Notice.ObjectsChanged, listen)
+    try:
+        with Scene.open(path) as scene:
+            assert heard
+            for chunk in scene.get_chunks():
+                if chunk.name in ("Box", "Ball"):
+                    assert skip_cook.record(chunk).looked_up is not None, chunk.name
+    finally:
+        key.Revoke()

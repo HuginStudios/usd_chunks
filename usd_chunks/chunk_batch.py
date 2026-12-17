@@ -252,6 +252,16 @@ def apply_overrides(stage: Usd.Stage, overrides: list[str]) -> list[str]:
                     continue
                 named = [a.GetName() for a in _input_attrs(prim) if names_param(a.GetName(), want_param)]
                 hits += [(prim, name) for name in named]
+            # One row (list.<row>.param), or a list's column, which it keeps in one array: a
+            # string attribute made here for either is read by no param, and every run would
+            # cook the saved rows.
+            if any(part.isdigit() for part in want_param.split(".")) or any(
+                prim.GetAttribute(name).GetTypeName().isArray for prim, name in hits
+            ):
+                raise BatchError(
+                    f"batch cannot fill a pattern inside a list param yet: {label} -- "
+                    f"move it to a plain path param"
+                )
             if not hits:
                 if want_chunk is None:
                     raise BatchError(
