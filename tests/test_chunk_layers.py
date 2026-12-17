@@ -63,6 +63,88 @@ def test_a_prim_defined_inside_a_variant_defines_the_ancestors_outside_it() -> N
 
 
 # ---------------------------------------------------------------------------
+# settling a layer read back (the cook cache)
+# ---------------------------------------------------------------------------
+
+def _specifiers(layer: Sdf.Layer, *paths: str) -> list:
+    return [layer.GetPrimAtPath(path).specifier for path in paths]
+
+
+def test_settled_parents_are_what_a_define_writes_where_the_layer_is_put_back() -> None:
+    """Made where another layer defines /World as an Xform, put back with nothing there."""
+    stage, first, second = _stage_with_two_layers()
+    with Usd.EditContext(stage, first):
+        stage.DefinePrim("/World", "Xform")
+    with Usd.EditContext(stage, second):
+        stage.DefinePrim("/World/rocks/a", "Mesh")
+    kept = Sdf.Layer.CreateAnonymous()
+    kept.TransferContent(second)
+    assert _specifiers(kept, "/World", "/World/rocks") == [Sdf.SpecifierOver, Sdf.SpecifierDef]
+
+    assert chunk_layers.settle_ancestors(kept, lambda path: False) == 1
+    assert _specifiers(kept, "/World", "/World/rocks") == [Sdf.SpecifierDef, Sdf.SpecifierDef]
+
+    # Put back beside first again: what DefinePrim wrote there, and /World stays first's Xform.
+    def defined_by_first(path):
+        spec = first.GetPrimAtPath(path)
+        return spec is not None and spec.specifier == Sdf.SpecifierDef
+
+    assert chunk_layers.settle_ancestors(kept, defined_by_first) == 1
+    assert _specifiers(kept, "/World", "/World/rocks") == _specifiers(second, "/World", "/World/rocks")
+
+
+def test_settling_leaves_overrides_classes_and_typed_prims_as_they_are() -> None:
+    layer = Sdf.Layer.CreateAnonymous(".usda")
+    layer.ImportFromString("""#usda 1.0
+over "Kitchen"
+{
+    over "Cup" (
+        active = false
+    )
+    {
+    }
+}
+
+class "_base"
+{
+    def "part"
+    {
+    }
+}
+
+def Xform "Set"
+{
+    over "geo"
+    {
+        def Mesh "m"
+        {
+        }
+    }
+}
+
+over "World"
+{
+    variantSet "shot" = {
+        "sh010" {
+            over "cams"
+            {
+                def Camera "cam"
+                {
+                }
+            }
+        }
+    }
+}
+""")
+
+    assert chunk_layers.settle_ancestors(layer, lambda path: False) == 2
+
+    assert _specifiers(layer, "/Kitchen", "/Kitchen/Cup", "/_base", "/Set/geo") == [
+        Sdf.SpecifierOver, Sdf.SpecifierOver, Sdf.SpecifierClass, Sdf.SpecifierOver]
+    assert _specifiers(layer, "/World", "/World{shot=sh010}cams") == [Sdf.SpecifierDef, Sdf.SpecifierDef]
+
+
+# ---------------------------------------------------------------------------
 # the flatten rescue
 # ---------------------------------------------------------------------------
 

@@ -1158,6 +1158,10 @@ def _cook_into(chunk, stage, ctx, scratch, execute, layer_of, cached, skipping) 
     target = scratch if scratch is not None else ctx
     # Read back last time, its next cook runs the module: see skip_cook.learns_reads.
     read_back = cached is not None and skipping and skip_cook.learns_reads(chunk)
+    if cached is not None and not read_back:
+        # Read back, its parent prims are given `def` or `over` by what this cook sees, as a
+        # Define in it would: the entry has them as they were where it was cooked.
+        cached.defined_elsewhere = skip_cook.defined_in_sight(chunk, stage, (target, ctx), layer_of, _tie_break)
     with _cooking_into(chunk, scratch, ctx):
         if cached is None or read_back or not cached.restore(chunk, target):
             if cached is not None:
