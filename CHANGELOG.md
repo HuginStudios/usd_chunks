@@ -123,6 +123,10 @@ This file starts with the first release; development before that is in the commi
   checks its size. It read each file's size one by one (17,000 files in a full 2 GB cache)
   and now reads the folder in one listing (~35 ms). In usdview the stall came half a second
   after the last edit, so right after a slider drag stopped.
+- Checking whether a chunk's packages are installed no longer runs pip. When one was not in
+  the saved package list (a package that is not installed, say), the check ran `pip list`
+  twice, about 1 s, on top of reading what Python can import; now it only reads. A package
+  that only pip could see, and this Python cannot import, no longer counts as installed.
 - The node graph no longer rebuilds every wire after each cook, or when a number changes. In
   usdview a keyed turntable plays at about 47 ms a frame instead of 80, and a single edit
   takes about half as long. Wires are still redrawn when one is made or cut.

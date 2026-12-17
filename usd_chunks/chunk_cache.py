@@ -1,9 +1,9 @@
 """On-disk cache of which pip packages are already installed.
 
-This is a pure optimisation: it saves a `pip list` on startup, and nothing else depends
-on it being right. `ChunkDependencyManager.update_cache` rebuilds it from the environment
-whenever a lookup misses, so the correct response to a cache we cannot read is to throw it
-away, not to try harder.
+This is a pure optimisation: it saves a scan of the installed packages on startup, and
+nothing else depends on it being right. `ChunkDependencyManager.update_cache` rebuilds it
+from the environment whenever a lookup misses, so the correct response to a cache we
+cannot read is to throw it away, not to try harder.
 
 The file is plain JSON: each package name maps to a list of installed versions.
 """
@@ -59,8 +59,8 @@ def read_package_cache(file: str | Path) -> dict[str, set[str]]:
     """Read a cache file, or return an empty cache if it cannot be read.
 
     Anything unexpected -- missing, truncated, or not the expected shape -- is treated as
-    "no cache". The caller rebuilds from `pip list`, so a bad file costs one subprocess call
-    and nothing else.
+    "no cache". The caller rebuilds it from the installed packages, so a bad file costs one
+    scan and nothing else.
 
     Args:
         file: The cache file.

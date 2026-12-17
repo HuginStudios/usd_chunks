@@ -44,3 +44,17 @@ def test_importable_packages_count_as_installed_without_pip(pipless) -> None:
     assert pipless.package_in_cache("pytest>=1"), "pytest is importable, so it is installed"
     assert not pipless.package_in_cache("pytest<1"), "the version still has to match"
     assert not pipless.package_in_cache("surely-not-a-real-package-name")
+
+
+def test_listing_starts_no_subprocess(pipless, monkeypatch) -> None:
+    """What is installed is read in this process: no interpreter start per listing, and an
+    answer even where no subprocess can be started at all."""
+
+    def no_processes(*args, **kwargs):
+        raise OSError("cannot start a process here")
+
+    monkeypatch.setattr(subprocess, "run", no_processes)
+    monkeypatch.setattr(subprocess, "Popen", no_processes)
+    pipless.update_cache()
+
+    assert pipless.package_in_cache("pytest>=1"), "pytest is importable, so it is installed"
