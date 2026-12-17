@@ -38,11 +38,13 @@ read their sliders, and it reads their keys (chunk.value_at).
 A chunk can react to a simulation below it:
 its module declares `reacts_to_solver=True`, and reads `chunk.solver_stage(node)` at the frame
 before `chunk.cooking_frame(node)` -- where a box was, a joint's angle. A solver that can step frame
-by frame says so with a `steps_frames(node)` hook. When a reacting chunk is above it, the
-chunks above it are not sampled over the range before it cooks: it steps, and after each
-frame it writes that frame's result into its layer and asks for the next frame of the chunks
-above (stepper), whose values it then reads for the next step. The samples they hold
-afterwards are the same as a sampling pass would leave.
+by frame says so with a `steps_frames(node)` hook, True when its solve will step. When a
+reacting chunk is above it, the chunks the loop reaches (a reacting chunk and those below it)
+are not sampled over the range before it cooks: it steps, and after each frame it writes that
+frame's result into its layer and asks for the next frame of the chunks above (stepper), whose
+values it then reads for the next step. The animated chunks above that no reacting chunk is
+above are sampled first, as without one. The samples they all hold afterwards are the same as
+a sampling pass would leave.
 
 Not sampled: what a chunk writes outside its own layer, a chunk with a file layer of its
 own (interactive), relationships and metadata. An attribute that exists at only some frames
@@ -167,7 +169,7 @@ def stepped(node) -> bool:
 
 
 def stepper(node) -> Callable[[int], None] | None:
-    """For a solver while it cooks (its steps_frames hook said it can step): a function that
+    """For a solver while it cooks (its steps_frames hook said it steps): a function that
     cooks the chunks above it at a frame, once it has written the frame before into its
     layer; None when nothing above reacts, so they were sampled over the range already.
 
@@ -263,17 +265,19 @@ def _is_above(c, node) -> bool:
 
 
 def _can_step(node) -> bool:
-    """Whether node is a solver that can step frame by frame: its steps_frames hook says so."""
+    """Whether node is a solver whose solve steps frame by frame, as it is set now: its
+    steps_frames hook says so."""
     hook = node._module_hook("steps_frames")
     return hook is not None and bool(hook(node))
 
 
 def _reacting_above(node) -> list:
-    """The chunks above node that react to it, when node is a solver that steps (its
-    steps_frames hook); empty otherwise."""
-    if not _can_step(node) or (scene := node.get_scene()) is None:
+    """The chunks above node that react to it, when node is a solver whose solve steps (its
+    steps_frames hook); empty otherwise. The hook is asked last: it may read the stage."""
+    if node._module_hook("steps_frames") is None or (scene := node.get_scene()) is None:
         return []
-    return [c for c in scene.get_chunks() if _reacts(c) and _is_above(c, node)]
+    reacting = [c for c in scene.get_chunks() if _reacts(c) and _is_above(c, node)]
+    return reacting if reacting and _can_step(node) else []
 
 
 def _clear_solver_stage() -> None:
@@ -332,7 +336,9 @@ def inputs_sampled(node) -> Iterator[None]:
         chunks = list({c.get_dag_node(): c for c in [*above, *reacting,
                                           *(c for c in scene.get_chunks()
                                             if c.get_dag_node() in between and _is_above(c, node))]}.values())
-        with _stepped(node, scene, _in_order(chunks), int(frames[0]), int(frames[1])):
+        # The animated chunks no reacting chunk is above: what they do does not depend on the solve.
+        ahead = [c for c in above if c.get_dag_node() not in between]
+        with _stepped(node, scene, _in_order(chunks), int(frames[0]), int(frames[1]), ahead):
             yield
         return
     with _sampled(scene, above, int(frames[0]), int(frames[1])):
@@ -469,12 +475,17 @@ class _Pass:
     a file layer.
     """
 
-    def __init__(self, scene, chunks: list, first: int, last: int, step: bool = False) -> None:
+    def __init__(self, scene, chunks: list, first: int, last: int, step: bool = False,
+                 ahead: list | None = None) -> None:
         self.scene, self.chunks, self.first, self.last = scene, chunks, first, last
         self.step = step
         self.tracks = {c: _Track(float(first)) for c in chunks}
         self.holding: list = []  # the chunks whose layers hold samples (finish)
         self.done = first - 1
+        # Stepping: the animated chunks above that no reacting chunk is above (start). They
+        # hold the range as samples before the solver starts, as a sampled range leaves them,
+        # so what it reads of the range up front moves (where a keyed collider is each frame).
+        self.ahead = _Pass(scene, ahead, first, last, step=True) if ahead else None
 
     def _at(self, frame: float | None) -> None:
         """Put the chunks at frame (None: the sliders): a frame change, or, stepping, each
@@ -501,6 +512,18 @@ class _Pass:
                 _cooking = None
             self.done = f
 
+    def start(self) -> None:
+        """Before a solver steps: each chunk with its sliders, and the chunks ahead of the loop
+        holding the range as samples over them. They are cooked over it once; a solve started
+        over (rewind) gets back the samples they recorded."""
+        self.sliders()
+        if self.ahead is None:
+            return
+        if self.ahead.done < self.ahead.last:
+            self.ahead.finish()
+        else:
+            self.ahead.sliders(apply=True)
+
     def rewind(self) -> None:
         """Start the frames over from the sliders' cook, if any were cooked: what they
         recorded belonged to a solve that was thrown away."""
@@ -509,7 +532,7 @@ class _Pass:
         for c in self.chunks:
             self.tracks[c] = _Track(float(self.first))
         self.done = self.first - 1
-        self.sliders()
+        self.start()
 
     def sliders(self, apply: bool = False) -> None:
         """Cook the chunks with their sliders (cooking_frame None), adding the frames recorded
@@ -574,21 +597,22 @@ def _sampled(scene, chunks: list, first: int, last: int) -> Iterator[None]:
 
 
 @contextmanager
-def _stepped(solver, scene, chunks: list, first: int, last: int) -> Iterator[None]:
+def _stepped(solver, scene, chunks: list, first: int, last: int, ahead: list) -> Iterator[None]:
     """While inside, solver steps chunks frame by frame (stepper), from the sliders' cook a
-    sampled range would leave them in. Then, as _sampled leaves them, they hold the range as
+    sampled range would leave them in; those of them in ahead (no reacting chunk above them)
+    hold the range as samples first. Then, as _sampled leaves them, they hold the range as
     samples and cook at the current frame again."""
     global _sampling
     if _sampling is not None or not chunks or last < first:
         yield
         return
-    run = _Pass(scene, chunks, first, last, step=True)
+    run = _Pass(scene, chunks, first, last, step=True, ahead=ahead)
     _sampling = run.tracks
     ids = {id(c.get_dag_node()) for c in chunks}
     _stepped_chunks.update(ids)
     try:
         try:
-            run.sliders()
+            run.start()
             _stepping[solver] = run
             try:
                 yield

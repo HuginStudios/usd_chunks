@@ -47,10 +47,15 @@ def _turned(stage, frame) -> float:
     return m.ExtractRotation().Decompose((1, 0, 0), (0, 1, 0), (0, 0, 1))[1]
 
 
-def _network(tmp_path, reacts: bool, by_hook: bool = False, stepped: list | None = None):
+def _network(tmp_path, reacts: bool, by_hook: bool = False, stepped: list | None = None,
+             watch=None, drive: bool = True, above=None, **solver_params):
     """URDF Import -> Pose Articulation -> controller -> RBD Solver; the controller's reads.
     by_hook: the controller says it reacts with a reacts_to_solver(node) hook, not its config.
-    stepped: gets chunk.stepped(node) at each of its frames."""
+    stepped: gets chunk.stepped(node) at each of its frames.
+    watch: called with (node, frame) at each of its frames.
+    drive: False, the controller authors no target: the keys above drive the arm.
+    above: (scene, pose) -> the chunk the controller is wired below, for chunks between it and
+    Pose Articulation. solver_params: more of the RBD Solver's params."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     urdf = tmp_path / "arm.urdf"
     urdf.write_text(URDF, encoding="utf-8")
@@ -60,11 +65,19 @@ def _network(tmp_path, reacts: bool, by_hook: bool = False, stepped: list | None
     def execute(node):
         stage = node.get_stage()
         frame = chunk.cooking_frame(node)
+        if not drive:
+            # Reads the target the keys above set: a frame that changes it cooks this chunk.
+            stage.GetPrimAtPath(JOINT).GetAttribute("drive:angular:physics:targetPosition").Get()
         if frame is None:
             seen.append((None, None))
             return
         if stepped is not None:
             stepped.append(chunk.stepped(node))
+        if watch is not None:
+            watch(node, frame)
+        if not drive:
+            seen.append((frame, None))
+            return
         joint = stage.GetPrimAtPath(JOINT)
         state = chunk.solver_stage(node).GetPrimAtPath(JOINT).GetAttribute("state:angular:physics:position")
         was = state.Get(Usd.TimeCode(frame - 1)) if state and frame > FIRST else None
@@ -79,7 +92,7 @@ def _network(tmp_path, reacts: bool, by_hook: bool = False, stepped: list | None
     UsdGeom.SetStageUpAxis(scene.get_stage(), UsdGeom.Tokens.z)
     robot = scene.create.urdf_import(primpath_location="/World/robot", file_path=str(urdf))
     pose = scene.create.pose_articulation(robot, prim_path="/World/robot", max_force=50.0)
-    control = scene.create.inline_usd(pose, name="Control", code="#usda 1.0\n")
+    control = scene.create.inline_usd(above(scene, pose) if above else pose, name="Control", code="#usda 1.0\n")
     if by_hook:
         stub = register_stub_module(execute=execute, reacts_to_solver=lambda node: reacts)
     else:
@@ -87,7 +100,8 @@ def _network(tmp_path, reacts: bool, by_hook: bool = False, stepped: list | None
     # A config of its own: a module's config is shared by every chunk of it.
     control._config = attrs.evolve(control.get_config(), module=stub.module_name,
                                    reacts_to_solver=reacts and not by_hook)
-    solver = scene.create.rbd_solver(control, prim_path="/World/robot", frame_count=COUNT, start_frame=FIRST)
+    solver = scene.create.rbd_solver(control, prim_path="/World/robot", frame_count=COUNT, start_frame=FIRST,
+                                     **solver_params)
     return scene, solver, seen
 
 
@@ -200,3 +214,93 @@ def test_a_keyed_chunk_above_is_divided_out_at_each_frame(tmp_path) -> None:
         # What the controller read while stepping: the simulated angle at the frame before.
         read = {f - 1: was for f, was in seen if f is not None and was is not None}
         assert _turned(scene.get_stage(), mid) == pytest.approx(read[mid], abs=0.5)
+
+
+@needs_mujoco
+def test_the_timeline_keeps_its_range_while_stepping(tmp_path) -> None:
+    """Each frame written as it is stepped is not a bake of one frame: the stage's range is the
+    solve's throughout, not that one frame (the timeline jumped from frame to frame)."""
+    ranges = set()
+
+    def watch(node, frame):
+        stage = node.get_scene_stage()
+        ranges.add((stage.GetStartTimeCode(), stage.GetEndTimeCode()))
+
+    scene, solver, seen = _network(tmp_path, reacts=True, watch=watch)
+    with scene:
+        scene.set_output(solver)
+        assert ranges == {(FIRST, FIRST + COUNT - 1)}
+
+
+@needs_mujoco
+def test_the_joint_state_is_kept_after_the_solve(tmp_path) -> None:
+    """The joint's simulated angle stays beside the bodies' transforms once the solve ends, at
+    every frame; it was in the solver's layer only for the frame being stepped."""
+    scene, solver, seen = _network(tmp_path, reacts=True)
+    with scene:
+        scene.set_output(solver)
+        stage = scene.get_stage()
+        state = stage.GetPrimAtPath(JOINT).GetAttribute("state:angular:physics:position")
+        for frame in (FIRST, FIRST + COUNT // 2, FIRST + COUNT - 1):
+            assert state.Get(Usd.TimeCode(frame)) == pytest.approx(_turned(stage, frame), abs=0.5), f"frame {frame}"
+
+
+@needs_mujoco
+def test_settling_samples_the_range_first(tmp_path) -> None:
+    """Settle To Rest does not step: the chunks above, the reacting one too, are sampled over the
+    range before the solve, so the arm settles where the keys leave it. It settled at the
+    sliders' pose: nothing was sampled until the solve was over."""
+    stepped: list[bool] = []
+    scene, solver, seen = _network(tmp_path, reacts=True, drive=False, stepped=stepped, settle_to_rest=True)
+    with scene:
+        pose = next(c for c in scene.get_chunks() if c.get_param("max_force") is not None)
+        stepped.clear()
+        chunk.set_key(pose.get_param("upper"), FIRST, 0.0)
+        chunk.set_key(pose.get_param("upper"), FIRST + COUNT - 1, 40.0)
+        scene.set_output(solver)
+        assert _turned(scene.get_stage(), FIRST + COUNT - 1) == pytest.approx(40.0, abs=5.0)
+        assert stepped and not any(stepped), "sampled, not stepped"
+        assert not key_bake.steps(solver)
+
+
+PLATFORM = """#usda 1.0
+over "World" {
+    def Cube "platform" {
+        double size = 0.4
+        double3 xformOp:translate = (0.8, 0, -0.25)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Cube "box" (prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsCollisionAPI"]) {
+        double size = 0.1
+        double3 xformOp:translate = (0.8, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+}
+"""
+
+
+@needs_mujoco
+def test_a_collider_keyed_above_moves_while_stepping(tmp_path) -> None:
+    """A box on a platform the arm can't reach, raised by keys on a Transform above the
+    controller: the solve reads where the platform is at each frame before it steps, so the box
+    rides up on it. Its keys were not sampled yet when the solve read the colliders, and the
+    platform stood still."""
+    def platform(scene, pose):
+        made = scene.create.inline_usd(pose, name="Platform", code=PLATFORM)
+        lift = scene.create.transform(made, primpath_location="/World/platform")
+        chunk.set_key(lift.get_param("tz"), FIRST, 0.0)
+        chunk.set_key(lift.get_param("tz"), FIRST + COUNT - 1, 0.5)
+        return lift
+
+    scene, solver, seen = _network(tmp_path, reacts=True, above=platform, collision_path="/World/platform")
+    with scene:
+        seen.clear()
+        solver.get_param("prim_path").value = "/World/robot /World/box"
+        scene.set_output(solver)
+        stage = scene.get_stage()
+        assert key_bake.steps(solver)
+        assert [f for f, _ in seen if f is not None and f > FIRST] == [float(f) for f in range(FIRST + 1, FIRST + COUNT)], \
+            "the controller cooked once a frame: not while the platform's keys were sampled"
+        box = UsdGeom.Xformable(stage.GetPrimAtPath("/World/box"))
+        z = box.ComputeLocalToWorldTransform(Usd.TimeCode(FIRST + COUNT - 1)).ExtractTranslation()[2]
+        assert z > 0.3, f"the box ended at z {z:.3f}: the platform did not rise"

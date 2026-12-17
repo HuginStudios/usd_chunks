@@ -1319,6 +1319,7 @@ def _write_prim_results(
     node=None,
     settle_only: bool = False,
     seen: dict | None = None,
+    set_range: bool = True,
 ) -> None:
     """Write single-prim simulation results to USD (main-thread only).
 
@@ -1326,6 +1327,9 @@ def _write_prim_results(
     for the same reason the articulated path does (see _write_articulated_results): a prim
     carrying PhysicsRigidBodyAPI *and* animated transforms is contradictory, and a
     downstream simulator ends up fighting the keyframes.
+
+    set_range False leaves the stage's start and end alone: a frame written as it is stepped
+    is not the bake, whose range is set once it is written.
     """
     if scale_xyz and any(abs(s - 1.0) > 1e-6 for s in scale_xyz):
         sx, sy, sz = scale_xyz
@@ -1394,9 +1398,10 @@ def _write_prim_results(
     if settle_only:
         logger.debug("Settled %s", prim.GetPath())
         return
-    with Usd.EditContext(stage, stage.GetSessionLayer()):
-        stage.SetStartTimeCode(start_frame)
-        stage.SetEndTimeCode(start_frame + len(all_mats) - 1)
+    if set_range:
+        with Usd.EditContext(stage, stage.GetSessionLayer()):
+            stage.SetStartTimeCode(start_frame)
+            stage.SetEndTimeCode(start_frame + len(all_mats) - 1)
     logger.debug("Baked %d frames on %s", len(all_mats), prim.GetPath())
 
 
@@ -1552,19 +1557,20 @@ def _prims_steps(
         logger.debug("Baked %d frames on %d prims", frame_count, len(targets))
     return results
 
-def _write_joint_state(stage, layer, joints, frame) -> None:
-    """Each joint's simulated angle (or offset) at frame, as UsdPhysics' joint state
+def _write_joint_state(stage, layer, joints) -> None:
+    """Each joint's simulated angle (or offset), as UsdPhysics' joint state
     (state:angular:physics:position, or linear for a prismatic joint), in drive units: what a
-    chunk reacting to the solver reads at the frame before the one it cooks."""
+    chunk reacting to the solver reads at the frame before the one it cooks. joints:
+    (joint prim, [(frame, value)]) each."""
     with Usd.EditContext(stage, chunk_utils.edit_target(stage, layer)):
-        for prim, value in joints:
+        for prim, samples in joints:
             if not prim or not prim.IsValid():
                 continue
             kind = "linear" if prim.IsA(UsdPhysics.PrismaticJoint) else "angular"
             attr = prim.GetAttribute(f"state:{kind}:physics:position")
             if not attr:
                 attr = prim.CreateAttribute(f"state:{kind}:physics:position", Sdf.ValueTypeNames.Float)
-            sim_bake.write_samples(attr, [(float(frame), float(value))])
+            sim_bake.write_samples(attr, [(float(frame), float(value)) for frame, value in samples])
 
 
 def simulate_mujoco_articulated(*args, **kwargs) -> dict | None:
@@ -1639,9 +1645,16 @@ def _articulated_steps(
     step = key_bake.stepper(node) if node is not None and not settle_only else None
     on_frame = None
     seen = None
+    # Each joint's simulated position per frame, by joint path: written with the bake, for every
+    # frame. The layer is cleared before each step, so as it steps it holds only the last one.
+    states: dict[str, list] = {}
     if step is not None:
         seen = {}
         op_name = chunk_utils.xform_op_name(node)
+        # The stage's range is the bake's from the start; a frame written as it steps leaves it.
+        with Usd.EditContext(stage, stage.GetSessionLayer()):
+            stage.SetStartTimeCode(start_frame)
+            stage.SetEndTimeCode(start_frame + frame_count - 1)
 
         def on_frame(index, mats, joints):
             """A frame simulated: written into the layer as it will be baked, where the chunks
@@ -1659,13 +1672,15 @@ def _articulated_steps(
                     seen[(str(prim.GetPath()), frame)] = _upstream_xform(prim, op_name, Usd.TimeCode(frame))
             _write_articulated_results(stage, roots, layer, {n: [m] for n, m in mats.items()
                                                               if not n.startswith("__free_")},
-                                       frame, False, node)
+                                       frame, False, node, set_range=False)
             for i, t in enumerate(free):
                 prim = stage.GetPrimAtPath(t["path"])
                 if prim and prim.IsValid() and f"__free_{i}" in mats:
                     _write_prim_results(stage, prim, layer, t["parent_world_inv"], [mats[f"__free_{i}"]],
-                                        frame, t["scale_xyz"], node, False)
-            _write_joint_state(stage, layer, joints, frame)
+                                        frame, t["scale_xyz"], node, False, set_range=False)
+            for prim, value in joints:
+                states.setdefault(str(prim.GetPath()), []).append((frame, value))
+            _write_joint_state(stage, layer, [(prim, [(frame, value)]) for prim, value in joints])
             step(frame + 1)
     gen = _sim_articulated_gen_mj(
         roots,
@@ -1710,6 +1725,7 @@ def _articulated_steps(
         return None
 
     _write_articulated_results(stage, roots, layer, results, start_frame, settle_only, node, seen)
+    _write_joint_state(stage, layer, [(stage.GetPrimAtPath(path), samples) for path, samples in states.items()])
     for i, t in enumerate(free):
         # Looked up again: the stage may have changed while the solve ran on a worker.
         prim = stage.GetPrimAtPath(t["path"])
@@ -3924,7 +3940,7 @@ def _parent_world(prim, sim_worlds, xform_cache, i):
 
 
 def _write_articulated_results(stage, roots, layer, results, start_frame,
-                               settle_only=False, node=None, seen=None):
+                               settle_only=False, node=None, seen=None, set_range=True):
     """Author each link's simulated transform back onto its own prim.
 
     Follows _write_prim_results rather than authoring a plain transform op, for the two
@@ -3941,6 +3957,8 @@ def _write_articulated_results(stage, roots, layer, results, start_frame,
     settle_only writes the resting pose as the attribute's default with no time samples: a
     prim carrying PhysicsRigidBodyAPI *and* animated transforms is contradictory, and a
     downstream simulator would fight the animation.
+
+    set_range False leaves the stage's start and end alone, as _write_prim_results does.
     """
     if not results:
         return
@@ -4009,7 +4027,7 @@ def _write_articulated_results(stage, roots, layer, results, start_frame,
                 )
             written += 1
 
-    if not settle_only and written:
+    if not settle_only and written and set_range:
         frames = len(next(iter(results.values())))
         with Usd.EditContext(stage, stage.GetSessionLayer()):
             stage.SetStartTimeCode(start_frame)
@@ -5199,10 +5217,26 @@ def main() -> chunk.Chunk:
 
 
 def steps_frames(node) -> bool:
-    """It can step frame by frame: with a chunk above it that reacts to the solver, each frame
-    is written out and the chunks above cook the next before it is simulated (key_bake). The
-    articulated path does; the others bake as before, with the range sampled first."""
-    return True
+    """Whether its solve steps frame by frame: with a chunk above it that reacts to the solver,
+    each frame is written out and the chunks above cook the next before it is simulated
+    (key_bake). Only an articulation with a motor is solved that way, and not to settle (Settle
+    To Rest, Live Settle). The others bake as before, with the range sampled first."""
+    is_b = chunk.is_param_t(bool)
+    for name in ("settle_to_rest", "live_settle"):
+        param = node.get_param(name, is_b)
+        if param is not None and param.value:
+            return False
+    # Read off the scene's stage: asked for in another chunk's cook too (chunk.stepped_below),
+    # where get_stage() is that chunk's inputs.
+    target = node.get_param("prim_path")
+    stage = node.get_scene_stage()
+    if target is None or not target.value or stage is None:
+        return False
+    for path in chunk_utils.resolve_prim_paths(stage, target.value):
+        roots = read_articulations(stage.GetPrimAtPath(path))
+        if any(link.joint is not None and link.joint.motor for root in roots for link in _iter_links(root)):
+            return True
+    return False
 
 
 def baked_frames(node):
@@ -5229,10 +5263,10 @@ def config() -> chunk.DefaultConfig:
         selected prims are solved together and collide with each other. Add colliders
         for objects to rest on or in (a heightfield is built for concave shapes like
         bowls). A chunk above that reacts to the solver (key_bake) is cooked each frame
-        of an articulation's solve and sets the next frame's drive targets: a controller
-        in the loop. It honours UsdPhysics collision filtering: collisionEnabled on
-        colliders and joints, filtered pairs and collision groups. Requires the 'mujoco'
-        package.
+        of an articulation's solve (one with a motor, not a settle) and sets the next
+        frame's drive targets: a controller in the loop. It honours UsdPhysics collision
+        filtering: collisionEnabled on colliders and joints, filtered pairs and collision
+        groups. Requires the 'mujoco' package.
         """
         ),
         # Declared, not just described. Saying it in the description tells a person
