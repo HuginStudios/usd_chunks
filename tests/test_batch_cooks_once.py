@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import collections
 
+from pxr import Gf, Usd, UsdGeom
+
 from usd_chunks import Scene, chunk, chunk_cook, chunk_registry
+from usd_chunks.gizmo import runtime as chunk_gizmo
 
 
 def _count_cooks(module_name, counts):
@@ -105,10 +108,6 @@ def test_a_handle_move_cooks_once():
     """A handle write sets several params -- a translate handle's x, y and z, or a solve
     hook's whole set (the Transform handle sets nine) -- and each set solved everything below
     on its own: one handle move cooked the chunk once per param it wrote."""
-    from pxr import Gf
-
-    from usd_chunks.gizmo import runtime as chunk_gizmo
-
     with Scene() as scene:
         cube = scene.create.cube(prim_path="/box")
         place = scene.create.transform(cube, primpath_location="/box")
@@ -123,3 +122,26 @@ def test_a_handle_move_cooks_once():
 
         assert counts[place.name] == 1, f"cooked {counts[place.name]} times for one handle move"
         assert tuple(place.get_param(n).value for n in ("tx", "ty", "tz")) == (4.0, 5.0, 6.0)
+
+
+def test_a_pivot_drag_cooks_once():
+    """Dragging the pivot handle sets the three pivot params, and translate as well to hold
+    the object still, and each set solved everything below on its own: one pivot move on a
+    turned Transform cooked it five times."""
+    with Scene() as scene:
+        cube = scene.create.cube(prim_path="/box")
+        place = scene.create.transform(cube, primpath_location="/box", rz=30.0)
+        box = UsdGeom.Xformable(scene.get_stage().GetPrimAtPath("/box"))
+        before = box.ComputeLocalToWorldTransform(Usd.TimeCode.Default())
+
+        counts = collections.Counter()
+        restore = _count_cooks("transform", counts)
+        try:
+            assert chunk_gizmo.apply_offset(place, "transform", (1.0, 2.0, 3.0))
+        finally:
+            restore()
+
+        assert counts[place.name] == 1, f"cooked {counts[place.name]} times for one pivot move"
+        assert any(place.get_param(n).value for n in ("px", "py", "pz")), "the pivot moved"
+        after = box.ComputeLocalToWorldTransform(Usd.TimeCode.Default())
+        assert Gf.IsClose(after, before, 1e-6), "and the box stayed where it was"

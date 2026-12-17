@@ -1375,14 +1375,17 @@ def apply_offset(chunk: core.ChunkBase, name: str, world_point: Any) -> bool:
     to_world = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
     point = to_world.GetInverse().Transform(Gf.Vec3d(*world_point))
 
-    try:
-        handled = bool(hook(chunk, name, point))
-    except Exception:
-        # Treated as handled, for the same reason as gizmo_changed: falling through after a
-        # half-finished write would combine two intents in one frame, and the next tick of
-        # the drag retries anyway.
-        logger.exception("gizmo_offset_changed hook failed for gizmo %r on chunk %r", name, chunk.name)
-        return True
+    # One cook, as in _write: moving the pivot sets three pivot params and translate to hold
+    # the object still, and each set on its own solves everything downstream.
+    with chunk_cook.batched_solve():
+        try:
+            handled = bool(hook(chunk, name, point))
+        except Exception:
+            # Treated as handled, for the same reason as gizmo_changed: falling through after a
+            # half-finished write would combine two intents in one frame, and the next tick of
+            # the drag retries anyway.
+            logger.exception("gizmo_offset_changed hook failed for gizmo %r on chunk %r", name, chunk.name)
+            return True
 
     if handled:
         chunk.send_self(chunk_notice.ChunkNoticeAlias.GIZMO_CHANGED, gizmo.name)
