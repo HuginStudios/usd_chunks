@@ -331,6 +331,9 @@ This file starts with the first release; development before that is in the commi
 - Mesh writes normals on the cube, grid, tube and sphere, as it did on the torus and cone.
   Without them a MaterialX material that reads the normal (`triplanarprojection`) failed to
   compile in usdview's Storm and the shape drew grey. The cube and the tube's caps shade flat.
+- UV Unwrap carries a polygon mesh's normals onto the triangles it makes, as it did its
+  primvars. Normals per face corner or per face were left as they were, too few for the
+  triangles: a Mesh cube ended with 24 normals for 36 corners.
 - A chunk that bakes a frame range (a solver) follows the keys of the chunks above it when an
   edit in a change block cooks it: a script's `chunk.change_block()`, or the full cook a chunk
   that previews a drag gets once the handle is let go. Every frame was baked from the same
