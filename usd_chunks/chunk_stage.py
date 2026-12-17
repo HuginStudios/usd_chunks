@@ -7310,7 +7310,7 @@ def exec_tails(
     scene: chunk_scene.SceneSender,
     context: core.ChunkBase | None = None,
 ) -> list[core.ChunkBase]:
-    """Non-view chunks in context whose exec output nothing takes: the ends of the chains.
+    """Non-view chunks in context whose exec output nothing in it takes: the ends of the chains.
 
     Wiring a view to a tail makes the view cook that tail's whole upstream chain. Used to
     auto-wire a default view.
@@ -7324,10 +7324,18 @@ def exec_tails(
         The tail chunks.
     """
     consumed = _exec_consumers(stage)
+
+    def taken_here(c) -> bool:
+        # Only a taker in this graph (a sibling prim) makes c a middle link. One outside it, a
+        # wire across a group's edge, still leaves c the group's end: counted, a group whose
+        # last chunk was also wired out had no end, handed on nothing, and stayed held.
+        path = Sdf.Path(str(get_chunk_prim_path(c)))
+        return any(Sdf.Path(t).GetParentPath() == path.GetParentPath()
+                   for t in consumed.get(str(path), ()))
+
     return [
         c for c in scene.get_chunks()
-        if not is_terminal_chunk(c) and is_node_in_context(c, context)
-        and get_chunk_prim_path(c) not in consumed
+        if not is_terminal_chunk(c) and is_node_in_context(c, context) and not taken_here(c)
     ]
 
 
