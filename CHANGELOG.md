@@ -307,6 +307,10 @@ This file starts with the first release; development before that is in the commi
 - A keyed network opens as it was saved: a chunk baking from keys, or wired to a param
   another chunk makes on load, cooks again once its wire resolves, and a param a chunk makes
   in its own cook gets its saved value, wire included, before the network is shown.
+- Keys are set and cleared at the frame they show at when the layer holding them counts time
+  differently from the stage: a Stage Settings chunk taking the rate from 24 to 25 fps, or a
+  sublayer with a time offset. A key set at frame 10 showed at 10.42, and Clear Key and Clear
+  All Keys left the keys they were asked to clear.
 - Pose Articulation's joint handles sit on the joints as the arm is drawn, at any frame,
   instead of at the pose of the default time.
 - Curves to Mesh's tubes face outward. They were built inside out: they shaded dark in a
