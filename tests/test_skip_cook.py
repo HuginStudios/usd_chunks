@@ -606,6 +606,7 @@ def test_the_cooks_of_the_first_file_opened_are_watched_too(tmp_path) -> None:
     assert "looked up ['/looks/red']" in done.stdout
 
 
+@pytest.mark.usefixtures("cooks_not_read_back")
 def test_finding_what_is_downstream_is_not_a_read_by_the_chunk(tmp_path) -> None:
     """get_upstream_stage walks the scene for the wires below the chunk, and opening a file
     cooks on the scene's own stage: the chunk was said to read everything."""
@@ -629,6 +630,7 @@ def on_change(notice, stage):
 """
 
 
+@pytest.mark.usefixtures("cooks_not_read_back")
 def test_what_the_host_looks_up_during_a_cook_is_not_a_read_by_the_chunk(tmp_path) -> None:
     """usdview looks the root prim up at every change of the stage, and opening a file cooks
     on that stage: in usdview each chunk was said to read the whole scene."""
