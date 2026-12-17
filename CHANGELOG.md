@@ -11,6 +11,20 @@ This file starts with the first release; development before that is in the commi
 
 ### Added
 
+- A chunk can react to a simulation below it, frame by frame: a module with
+  `reacts_to_solver=True` in its config, or a `reacts_to_solver(node)` hook, is cooked at each
+  frame as the RBD Solver steps an articulation with a motor (not when it settles), and reads
+  where the solver had a body or a joint at the frame before through
+  `chunk.cooking_frame(node)` and `chunk.solver_stage(node)`. What it writes (a drive target)
+  drives the next step: a controller in the loop. The RBD Solver then writes each driven
+  joint's simulated position as `state:angular:physics:position` (or `linear`), kept at every
+  frame of the bake. The animated chunks above that no reacting chunk is above are sampled
+  before the solve, as without one, so a collider they move moves in it. A solver opts in with
+  a `steps_frames(node)` hook (True when its solve steps) and `key_bake.stepper(node)`;
+  `chunk.stepped(node)` tells a chunk whether a solver is stepping it or a range is only
+  sampled (an export), and `chunk.stepped_below(node)` whether a solver below will step it at
+  all. A stepping solve is never read back from the cook cache. See "Reacting to a solver
+  below" in `docs/writing-a-chunk.md`.
 - Poly Reduce: Thin Pieces mode, for foliage made of loose pieces (conifer needles, leaf
   cards). It keeps Keep % of the pieces and grows each one kept, so a far tree looks the same
   with a fraction of the triangles; the trunk and branches stay whole. Reduce, which shrinks
@@ -193,6 +207,14 @@ This file starts with the first release; development before that is in the commi
 - A chunk wired below many others (the end of a long chain, or below a Merge of many branches)
   cooks faster: each cook looked up the parents of every chunk wired to it, one by one. With 300
   chunks wired to it, that took 7.5 ms a cook and now takes 0.35 ms.
+
+### Removed
+
+- **Breaking:** RBD Solver's set-down goal (`setDown:*`, added in 1.0.0-rc.3). The RBD Solver
+  now ignores a `setDown:*` goal on a robot, so a network that wrote one for it (Robot Policy's
+  Set-Down Aim) solves without the correction. A chunk above the solver that reacts to it does
+  the same, frame by frame, from what it reads of the simulation (see "Reacting to a solver
+  below" in `docs/writing-a-chunk.md`), and works under any solver that steps.
 
 ### Fixed
 

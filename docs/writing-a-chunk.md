@@ -407,6 +407,61 @@ def baked_frames(node):
 The RBD Solver and the Particle Solver do this, so a robot posed with keyed joints in Pose
 Articulation is followed through the solve.
 
+### Reacting to a solver below
+
+A sampled range is cooked before the solver runs, so the chunks above it can't see what it
+simulates. A chunk that should (a controller that reads where the arm got to, and sets the
+next target) says so in its config with `reacts_to_solver=True`, or, when it reacts only
+with some params set, with a `reacts_to_solver(node)` hook in its module that returns
+whether it does. A solver that steps one frame at a time (the RBD Solver, for an
+articulation with a motor, unless it settles) then runs the loop. It writes each frame as it
+simulates it, then cooks the reacting chunk, and every chunk between it and the solver, at the
+next frame. It reads what they wrote for its next step.
+
+In the chunk, `chunk.cooking_frame(node)` gives the frame it is cooking for. Read the
+simulation at the frame before from `chunk.solver_stage(node)`: the stage a chunk cooks on
+holds only what is above it, and the solver is below.
+
+``` py
+def execute(node):
+    frame = chunk.cooking_frame(node)
+    if frame is None:
+        return  # the rest pose the solver measures from: author the sliders' values
+    joint = chunk.solver_stage(node).GetPrimAtPath(JOINT)
+    angle = joint.GetAttribute("state:angular:physics:position").Get(frame - 1)
+    ...  # author the next target from angle
+```
+
+`cooking_frame` is None for the cook with the sliders the solver starts from. At the first
+frame, nothing is simulated yet, so the read gives the attribute's default or None. The RBD
+Solver, when it steps, writes each driven joint's simulated angle as
+`state:angular:physics:position` (or `state:linear:physics:position`) beside the bodies'
+transforms, and keeps it at every frame of the bake. When it ends, the chunks above hold the
+frames as samples, as a sampled range leaves them. Without `reacts_to_solver` they are
+sampled before the solve, as above, and play blind.
+
+The animated chunks above that no reacting chunk is above don't depend on the loop, so they
+are sampled before the solve too: a collider they move moves in the solve. A collider moved
+by a chunk in the loop (the reacting chunk, or one below it) stays where its sliders put it.
+
+A range can also be sampled with no solver stepping it: an export, or a solver that doesn't
+step (the RBD Solver settling, or with no articulation with a motor to solve).
+`cooking_frame` is still the frame then, but there is no simulation to read.
+`chunk.stepped(node)` tells the two apart: True only while a solver steps the chunk, so it
+can fall back to playing open loop. `chunk.stepped_below(node)` says whether a solver below
+will step it at all, in its other cooks too: the one with the sliders before the solve, and
+those at the current frame after it. A chunk in the loop can author its rest pose there,
+rather than a whole animation that the frames it cooks would have to replace.
+
+A solver says it steps with a `steps_frames(node)` hook: True when its solve, as it is set
+now, steps frame by frame. When it returns False, the chunks above are sampled over the range
+before it cooks, as for any solver. While it cooks, `key_bake.stepper(node)` gives it a
+function to call with each frame in order, the first included, once the frame before is
+written into its layer. Ask for it once per solve,
+before reading the chunks above: a second solve in the same cook starts the frames over. A
+solve that steps is never read back from the cook cache: its result is the loop's, not its
+inputs' alone.
+
 Sampling a range doesn't sample what a cook writes outside the chunk's own layer, a chunk with
 a file layer of its own (`interactive=True`), relationships or metadata. Prims can't come and
 go with the frame: an attribute that exists at only some frames takes the value of the layers
