@@ -2769,12 +2769,18 @@ class ChunkStageSync(metaclass=RegistrySingleton):
 
     def _write_keys(self, chunk, attr, write) -> None:
         """Run write in the attr's home layer, as the framework's own write: the param
-        listening to the attr must not take a key for a change of its value."""
+        listening to the attr must not take a key for a change of its value.
+
+        Through the layer's own offset in the stage: keys are given in stage time, as
+        get_keys reports them, and a layer whose time codes per second differ from the
+        stage's counts its samples on another scale. Usd.EditContext(stage, layer) maps
+        nothing, so a key set or cleared at stage time landed on, or missed, the layer's.
+        """
         home = chunk_utils.get_attr_home_layer(attr) or chunk_utils.get_bookkeeping_layer(self._stage, chunk)
         prev_write = chunk_notice._usd_write_active
         chunk_notice._usd_write_active = True
         try:
-            with Usd.EditContext(self._stage, home):
+            with Usd.EditContext(self._stage, self._stage.GetEditTargetForLocalLayer(home)):
                 write()
         finally:
             chunk_notice._usd_write_active = prev_write
