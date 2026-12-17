@@ -95,6 +95,17 @@ def test_a_rebuild_mid_batch_does_not_permanently_orphan_a_proxy(graph) -> None:
     while time.monotonic() < end:
         qapp.processEvents()
 
+    # A body the view would not show yet waits for it (create_proxy): bring each such node
+    # into view, which must then build it.
+    for c in chunks:
+        node = gscene._nodes.get(get_chunk_prim_path(c))
+        if node is not None and node._proxy is None and node._body_deferred:
+            gv.centerOn(node)
+            gv._apply_lod()
+            end = time.monotonic() + 1.0
+            while node._proxy is None and time.monotonic() < end:
+                qapp.processEvents()
+
     orphaned = [
         c for c in chunks
         if (node := gscene._nodes.get(get_chunk_prim_path(c))) is not None and node._proxy is None

@@ -48,6 +48,8 @@ def test_active_true_brings_back_a_chunk_saved_disabled(monkeypatch, network):
     assert _run(monkeypatch, network, "Lift.active=true") == pytest.approx(5.0)
 
 
-def test_a_word_that_isnt_true_or_false_says_so(monkeypatch, network, capsys):
-    assert _run(monkeypatch, network, "Lift.active=maybe") == pytest.approx(5.0)
-    assert "expected true or false" in capsys.readouterr().out
+def test_a_word_that_isnt_true_or_false_stops_the_run(monkeypatch, network, capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        _run(monkeypatch, network, "Lift.active=maybe")
+    assert exit_info.value.code == 1
+    assert "expected true or false" in capsys.readouterr().err

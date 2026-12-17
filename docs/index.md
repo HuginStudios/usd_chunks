@@ -64,6 +64,18 @@ usdchunks run layout.usda --procedural -o network.usda
 The first command flattens the result and removes the Chunk prims. The second keeps them,
 so the network can be opened again and re-cooked.
 
+`Transform.tx=5` is an override: the chunk's node name, then the param. One row of a list
+is named as a script names it, `Chunk.list.<row>.param`, with rows counted from 0:
+
+```
+usdchunks run scene.usda Label.labels.0.label_values=chair Scatter.prototypes.1.proto_path=/bush
+```
+
+An override that sets nothing stops the run with exit code 1 before anything is written,
+and says which chunk and param it named: a misspelt name, a value the param can't read, or
+a list's param with no row. `batch` and `sweep` take the same overrides and stop the same
+way.
+
 Procedural chunks rebuild their output when the file loads, so a saved network stores the
 steps, not a baked result. Chunks that write files to disk do it in a separate `commit`
 function. `usdchunks run` calls it once, after every chunk has cooked. See
