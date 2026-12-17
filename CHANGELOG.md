@@ -113,6 +113,16 @@ This file starts with the first release; development before that is in the commi
   `Chunk.list.<row>.param=value`, rows counted from 0
   (`Label.labels.0.label_values=chair`, `Scatter.prototypes.1.proto_path=/bush`). A row past
   the end grows the list, as `scene.set` does.
+- Modelling chunks, to model a mesh step by step in the network: Select, Group Edit and
+  Delete pick and combine groups of faces, points or edges; Move Points, Nudge, Edit Mesh,
+  Extrude, Inset, Knife Cut, Loop Cut, Boolean, Bevel, Deform, Displace, Subdivide, Mirror,
+  Bridge, Solidify, Separate, Normals and UV Project edit it; Profile Solid, Revolve, Sweep,
+  Loft, Rounded Box, Superellipsoid and Boxes make solids; Copy to Points, Snap to Surface,
+  Rest On, Rest On Surface, Rope, Cable, Lattice Cage, Lattice and Rock place, hang and shape
+  things. Groups follow the edits below them, and every box that takes a group takes
+  selection text too (`faces 0-11`, `* ^top`). See `docs/modelling.md`, with its known gaps,
+  and `examples/scripts/mug_door_table.py` and `jar_bowl_panel.py`. Boolean and the outline
+  language's shapes need manifold3d, and Rock scikit-image; each chunk asks for what it needs.
 
 ### Changed
 
