@@ -218,6 +218,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A reopened Mesh (Cube, Sphere, Torus, Cone, Tube, Grid, Ground, Plane) shows its shape's
+  params again. One whose cook took 50 ms or more (a dense torus, or any shape on a busy
+  machine) was read back from the cook cache on reopen and showed none of them.
 - Picking a chunk that can't load (a library this Python lacks, an error in its module) now says
   why in the Flet, ImGui, Blender and web editors, instead of creating nothing without a word.
   The log names the module too, where it said "Could not load module None".
