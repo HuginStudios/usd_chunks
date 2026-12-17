@@ -4,7 +4,7 @@ Each lock (a clump, from a Groom Clump above) winds round its own centre line as
 Curl wide (a fraction of its length) with Curl Turns turns, so it stays a ringlet rather than
 splaying; Wave flattens the helix into a wave across the surface. Per Lock off curls each strand
 on its own. Curl Breakaway lets that share of strands leave their lock's curl part way along
-and curl on their own (period skipping, from the 2024 Curly-Cue paper). Curls need points: give
+and curl on their own (Curly-Cue's period skipping, Wu et al. 2024). Curls need points: give
 Groom Hair Segments, about six a turn.
 """
 

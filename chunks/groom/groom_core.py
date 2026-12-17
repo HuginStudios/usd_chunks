@@ -752,14 +752,13 @@ def write_curves(stage, path, strands, widths, sides=4, colors=None):
     return c
 
 
-#: MaterialX's deon_hair_absorption_from_melanin defaults, as colours.
+#: MaterialX's deon_hair_absorption_from_melanin defaults (d'Eon et al. 2011, as colours).
 _EUMELANIN = np.array([0.657704, 0.498077, 0.254107])
 _PHEOMELANIN = np.array([0.829444, 0.67032, 0.349938])
 
 
 def _chiang_scale(azimuthal):
-    """The factor between a colour's log and the root of its absorption: the 2016 fit from the
-    paper behind chiang_hair_bsdf."""
+    """Chiang et al. 2016's factor between a colour's log and the root of its absorption."""
     b = azimuthal
     return 5.969 - 0.215 * b + 2.532 * b**2 - 10.73 * b**3 + 5.574 * b**4 + 0.245 * b**5
 
