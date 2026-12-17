@@ -35,7 +35,7 @@ where the timeline was. Afterwards the chunks cook at the current frame again.
 A module that bakes its keys itself declares `reads_keys=True` in its config: its params
 read their sliders, and it reads their keys (chunk.value_at).
 
-A chunk can react to a simulation below it, as Houdini's Solver SOP reads the previous frame:
+A chunk can react to a simulation below it:
 its module declares `reacts_to_solver=True`, and reads `chunk.solver_stage(node)` at the frame
 before `chunk.cooking_frame(node)` -- where a box was, a joint's angle. A solver that can step frame
 by frame says so with a `steps_frames(node)` hook. When a reacting chunk is above it, the
