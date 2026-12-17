@@ -74,6 +74,25 @@ def test_the_batched_fill_keeps_what_one_at_a_time_did(lo, hi):
     assert 0 < fast.sum() < n
 
 
+def test_a_full_tile_does_not_test_the_candidates_it_has_no_room_for():
+    """Most of a tile's candidates land where it is already full, and each went through a tree
+    of the kept points to find that out: nearly all of a Tiles scatter's cook."""
+    gen = np.random.default_rng(4)
+    side, n = 60.0, 12 * sp._DARTS_BATCH
+    pts = gen.random((n, 2)) * side
+    rad = 0.6 + 1.2 * gen.random(n)
+    seen = []
+
+    def tree(points, **kwargs):
+        seen.append(len(points))
+        return cKDTree(points, **kwargs)
+
+    reach = 2.0 * 1.8 * (1.0 + 1e-9)
+    kept = sp._darts_fill(pts, rad, side, reach, tree)
+    assert np.array_equal(kept, _kept_one_at_a_time(pts, rad, side, reach))
+    assert sum(seen) < 0.5 * n
+
+
 def test_kept_in_draw_order_follows_a_chain():
     """0 clashes 1 clashes 2: 0 kept, so 1 is not, so 2 is."""
     keep = sp._kept_in_draw_order(3, np.array([0, 1]), np.array([1, 2]))

@@ -146,7 +146,9 @@ scene.set(rocks, **{"prototypes.1.proto_weight": 50.0})
 scene.set(sets, **{"imports.2.sublayer_path": "props.usda"})   # adds row 2
 ```
 
-`usdchunks show <chunk>` lists each row's params.
+`usdchunks show <chunk>` lists each row's params. The command line names a row the same
+way, after the chunk's node name: `usdchunks run net.usda Scatter.prototypes.1.proto_weight=50`
+for a Scatter Points named Scatter.
 
 Each value you set cooks what it affects straight away, so setting several cooks several
 times. Set them inside `chunk.change_block()` and they count as one change: what they

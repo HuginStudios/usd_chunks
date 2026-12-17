@@ -311,8 +311,7 @@ def apply_chunk_stylesheet(widget: QtWidgets.QWidget) -> bool:
     while parent is not None:
         if getattr(parent, _SHEET_FLAG, False) or getattr(parent, _SELF_STYLING, False):
             # Deliberately not flagged on widget itself: it may be reparented out from
-            # under this ancestor later (the node graph builds under a sink, then
-            # detaches), and would need a sheet of its own at that point.
+            # under this ancestor later, and would need a sheet of its own at that point.
             return False
         parent = parent.parentWidget()
 
@@ -628,6 +627,14 @@ class ChunkSliderWidget(ChunkParamWidgetBase[chunk.Slider], SpinSlider):
         super().__init__(param, is_float=is_float)
 
         self._apply_range()
+        if param.has_flag(ChunkFlags.ParamFlags.OUTPUT):
+            # A result shows as its number alone. The greyed track read as a broken control:
+            # with a range up to millions (a triangle count) its handle sat stuck near 0. The
+            # field takes the row, so a long number fits.
+            self.slider.hide()
+            self.spin_box.setReadOnly(True)
+            self.spin_box.setMinimumWidth(0)
+            self.spin_box.setMaximumWidth(16777215)
 
         self.setup_chunk_widget()
         self.slider.valueChanged.connect(self.value_changed)
@@ -742,6 +749,13 @@ class ChunkSliderWidget(ChunkParamWidgetBase[chunk.Slider], SpinSlider):
         self.setEnabled(val and not chunk_utils.is_wire_locked(self.param))
 
 
+def _show_output_as_number(spin: QtWidgets.QAbstractSpinBox, param: chunk.Spinbox) -> None:
+    """Show an OUTPUT param's spin box as its number alone, with no arrows to step it."""
+    if param.has_flag(ChunkFlags.ParamFlags.OUTPUT):
+        spin.setReadOnly(True)
+        spin.setButtonSymbols(QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons)
+
+
 class ChunkFloatSpinboxWidget(ChunkParamWidgetBase[chunk.Spinbox], QtWidgets.QDoubleSpinBox):
     def __init__(self, param: chunk.Spinbox):
         super().__init__(param)
@@ -767,6 +781,7 @@ class ChunkFloatSpinboxWidget(ChunkParamWidgetBase[chunk.Spinbox], QtWidgets.QDo
         # A typed number is a change on Enter or on leaving the box, as in the slider's
         # field (NumberField); the arrows still change it at once.
         self.setKeyboardTracking(False)
+        _show_output_as_number(self, param)
         self.setup_chunk_widget()
         self.valueChanged.connect(self.value_changed)
 
@@ -813,6 +828,7 @@ class ChunkIntSpinboxWidget(ChunkParamWidgetBase[chunk.Spinbox], QtWidgets.QSpin
         # A typed number is a change on Enter or on leaving the box, as in the slider's
         # field (NumberField); the arrows still change it at once.
         self.setKeyboardTracking(False)
+        _show_output_as_number(self, param)
         self.setup_chunk_widget()
         self.valueChanged.connect(self.value_changed)
 
@@ -841,6 +857,8 @@ class ChunkLabelWidget(ChunkParamWidgetBase[chunk.Label], QtWidgets.QLabel):
     def __init__(self, param: chunk.Label):
         super().__init__(param)
         self._shown = ""
+        # The width, text and font the minimum height was last fitted to (see _fit_height).
+        self._fitted: tuple | None = None
         # A readout can be long -- a solver's summary, or an error naming a file -- and a row
         # is as wide as the panel, so an unwrapped label was cut off at its edge. Wrapped, and
         # never read as rich text.
@@ -882,9 +900,25 @@ class ChunkLabelWidget(ChunkParamWidgetBase[chunk.Label], QtWidgets.QLabel):
         Height-for-width alone was not enough: a node graph's panel sits in a graphics proxy
         whose layouts go by minimum sizes, so the row stayed one height and the text spilled
         over its neighbours. A minimum height travels up every layout to the panel.
+
+        Measured with the minimum cleared: QLabel.heightForWidth never answers less than the
+        minimum height, so a readout first laid out narrow kept that height when it got wider
+        or shorter -- a tall empty block round a few lines of text. So the label owns its
+        minimum height: one set from outside (setMinimumHeight, a min-height in a style
+        sheet) is replaced at the next fit.
+
+        Only when the width, text or font changed since the last fit. Clearing the minimum
+        asks for a new layout, and a node in the graph rebuilds its ports on each one: a
+        resize that only changed the height, or the same text set again, did that for nothing.
         """
-        if self.wordWrap() and self.width() > 0:
-            self.setMinimumHeight(self.heightForWidth(self.width()))
+        if not (self.wordWrap() and self.width() > 0):
+            return
+        fit = (self.width(), self.text(), self.font().key())
+        if fit == self._fitted:
+            return
+        self._fitted = fit
+        self.setMinimumHeight(0)
+        self.setMinimumHeight(self.heightForWidth(self.width()))
 
     def resizeEvent(self, event):  # noqa: N802 - Qt's name
         super().resizeEvent(event)
@@ -1994,7 +2028,11 @@ class LabeledWidget(QtWidgets.QWidget):
         # makes at construction does the full attribute-and-event work to arrive at the
         # state the widget was already in. Every one of these rows starts visible, so on
         # a load that was one wasted call per param.
-        if hidden != self.isHidden():
+        # Only that show is skipped, never a hide. A row built while its container is on
+        # screen -- a folded group builds its rows when it is first opened -- reports
+        # isHidden() until its layout shows it, so comparing alone skipped the hide and the
+        # layout then showed a hidden param. Hiding a row already hidden returns at once.
+        if hidden or self.isHidden():
             self.setHidden(hidden)
         # A field that hides itself when built (a LineEdit applies its state then) may never
         # hear that it was shown again: a list row's own param, hidden after the rows were
@@ -3436,7 +3474,6 @@ class ChunkWidget(ContainerWidget[chunk.ChunkBase]):
 
     # Overridden per-instance in __init__; here so any path that reads it before
     # construction finishes finds a value rather than an AttributeError.
-    _defer_stylesheet = False
     _node_body = False
 
     # Params pages and the ChunkGroup sections on them, told when a chunk is lofted or
@@ -3466,8 +3503,6 @@ class ChunkWidget(ContainerWidget[chunk.ChunkBase]):
     ):
         # Must be set before super().__init__ so build_collapsable sees the correct role.
         self._is_tab_context_widget = is_tab_context
-        # Node bodies style themselves after their reparent, not during construction.
-        self._defer_stylesheet = for_proxy
         # A node's body in the graph, rather than a Params page. Set before super().__init__,
         # which builds the contents.
         self._node_body = for_proxy
@@ -3721,12 +3756,14 @@ class ChunkWidget(ContainerWidget[chunk.ChunkBase]):
         # the base __init__ -- by which point _build_param_widgets has filled the subtree
         # that setStyleSheet then has to re-polish. At this point the tree is still empty.
         #
-        # Skipped for a node body: that one is reparented to None on its way into a
-        # QGraphicsProxyWidget, and reparenting a *styled* tree costs ~22ms against ~2.5ms
-        # unstyled -- more than the full-tree sheet it was meant to save. create_proxy
-        # applies it once the reparent is done instead. Measured, both orderings.
-        if not self._defer_stylesheet:
-            apply_chunk_stylesheet(self)
+        # A node body is built with no parent, for a QGraphicsProxyWidget, and is never a
+        # window of its own: without these, the show() at the end of construction
+        # (update_from_state) would open one, and it would count as an open window that
+        # keeps the host running after its main window closes.
+        if self._node_body and self.parentWidget() is None:
+            self.setAttribute(QtCore.Qt.WidgetAttribute.WA_DontShowOnScreen)
+            self.setAttribute(QtCore.Qt.WidgetAttribute.WA_QuitOnClose, False)
+        apply_chunk_stylesheet(self)
 
         if not isinstance(self.group, chunk.ChunkBase):
             return
@@ -4072,10 +4109,8 @@ class ChunkWidget(ContainerWidget[chunk.ChunkBase]):
         # the selection border rides a dynamic property resolved by that one sheet.
         # build_collapsable now does this while the subtree is still empty, so this is
         # normally its no-op guard path; it still matters for a widget reparented out from
-        # under whatever was covering it. Deferred for a proxy-bound body -- see
-        # build_collapsable.
-        if not self._defer_stylesheet:
-            apply_chunk_stylesheet(self)
+        # under whatever was covering it.
+        apply_chunk_stylesheet(self)
 
         if self.property("chunkSelected") != selected:
             self.setProperty("chunkSelected", selected)

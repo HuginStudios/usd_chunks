@@ -14,7 +14,7 @@ import pytest
 from chunk_stubs import register_stub_module
 from pxr import Sdf
 
-from usd_chunks import Scene, chunk, chunk_registry, cook_cache
+from usd_chunks import Scene, chunk, chunk_registry, cook_cache, cook_timings
 
 
 @pytest.fixture(autouse=True)
@@ -507,3 +507,150 @@ def test_a_waiting_write_is_dropped_once_the_params_move_on(monkeypatch):
         loop.run()
 
         assert len(_entries()) == 1
+
+
+def _fake_entry(folder, name: str, age_s: float, size: int = 1000) -> None:
+    then = time.time() - age_s
+    for suffix in (".params", ".usdc"):
+        path = folder / f"{name}{suffix}"
+        path.write_bytes(b"x" * size)
+        os.utime(path, (then, then))
+
+
+def test_the_cap_drops_by_last_read_not_by_name(monkeypatch):
+    folder = cook_cache.cache_dir()
+    folder.mkdir(parents=True)
+    # Names in the opposite order to their ages: the folder lists them by name.
+    _fake_entry(folder, "a", age_s=60)
+    _fake_entry(folder, "b", age_s=3600)
+    _fake_entry(folder, "c", age_s=7200)
+    monkeypatch.setenv(cook_cache.ENV_MAX_GB, str(4500 / 1024**3))  # room for two entries
+
+    cook_cache.prune()
+
+    assert sorted(p.name for p in folder.iterdir()) == ["a.params", "a.usdc", "b.params", "b.usdc"]
+
+
+def test_pruning_reads_the_folder_in_one_listing(monkeypatch):
+    # It runs after every store: a stat per file was ~0.7 s on a full cache.
+    folder = cook_cache.cache_dir()
+    folder.mkdir(parents=True)
+    for i in range(20):
+        _fake_entry(folder, f"e{i:02}", age_s=60 + i)
+    stats = []
+    real_stat = type(folder).stat
+
+    def counting_stat(self, *args, **kwargs):
+        stats.append(self)
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(folder), "stat", counting_stat)
+    monkeypatch.setenv(cook_cache.ENV_MAX_GB, str(30_000 / 1024**3))  # room for 15
+
+    cook_cache.prune()
+
+    assert [p for p in stats if p.parent == folder] == []
+    assert len(list(folder.iterdir())) == 30
+    assert not (folder / "e19.usdc").exists()  # the oldest went
+
+
+def _fake_framework(root):
+    """A usd_chunks-shaped folder: a core module, the UI toolkits, the hosts, a core subpackage."""
+    files = {
+        "chunk_core.py": "x = 1\n",
+        "frontends/qt/nodegraph.py": "x = 1\n",
+        "hosts/usdview/__init__.py": "x = 1\n",
+        "gizmo/schema.py": "x = 1\n",
+    }
+    for rel, text in files.items():
+        path = root / "usd_chunks" / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    module_dir = root / "chunks"
+    module_dir.mkdir()
+    (module_dir / "box.py").write_text("x = 1\n")
+    return root / "usd_chunks", module_dir
+
+
+def _fingerprint(monkeypatch, framework, module_dir) -> str:
+    """The fingerprint a new process would take: its once-per-process caches start empty."""
+    monkeypatch.setattr(cook_cache, "__file__", str(framework / "cook_cache.py"))
+    cook_cache._framework_fingerprint.cache_clear()
+    return cook_cache._code_fingerprint.__wrapped__(str(module_dir))
+
+
+def _edit(path) -> None:
+    path.write_text(path.read_text() + "y = 2\n")
+    later = time.time() + 10
+    os.utime(path, (later, later))
+
+
+@pytest.mark.parametrize("rel", ["frontends/qt/nodegraph.py", "hosts/usdview/__init__.py"])
+def test_a_ui_edit_keeps_cached_results(tmp_path, monkeypatch, rel):
+    # The node graph, the widgets and the host apps can't change what a cook writes: a change
+    # there mustn't make the next open cook everything again.
+    framework, module_dir = _fake_framework(tmp_path)
+    before = _fingerprint(monkeypatch, framework, module_dir)
+
+    _edit(framework / rel)
+
+    assert _fingerprint(monkeypatch, framework, module_dir) == before
+
+
+@pytest.mark.parametrize("rel", ["chunk_core.py", "gizmo/schema.py", "../chunks/box.py"])
+def test_a_framework_or_module_edit_cooks_again(tmp_path, monkeypatch, rel):
+    framework, module_dir = _fake_framework(tmp_path)
+    before = _fingerprint(monkeypatch, framework, module_dir)
+
+    _edit(framework / rel)
+
+    assert _fingerprint(monkeypatch, framework, module_dir) != before
+
+
+def test_a_chunk_read_back_on_another_branch_stops_cooking_with_each_edit(tmp_path):
+    # Read back, a chunk's reads are unknown, so it counted as reading what an edit on an
+    # earlier branch of the Merge changed: cooked -- read back again, reads still unknown --
+    # at every edit there, for good. It cooks for real once now, and is skipped after.
+    path = str(tmp_path / "fan.usda")
+    with Scene.new() as scene:
+        moved = []
+        for i in range(2):
+            cube = scene.create.cube(name=f"Box{i}", prim_path=f"/World/box{i}")
+            moved.append(scene.create.transform(cube, name=f"T{i}", primpath_location=f"/World/box{i}"))
+        scene.set_output(scene.create.merge(*moved, name="Merge"))
+        scene.save(path)
+    scene = Scene.open(path)  # the cubes read back from the cook cache (the open cache is off)
+    try:
+        t0 = scene.get_chunk("T0")
+        cook_timings.enabled = True
+        cooked = []
+        for ty in (1.0, 2.0, 3.0):
+            cook_timings.clear()
+            scene.set(t0, ty=ty)
+            cooked.append([c[0] for c in cook_timings._cooks])
+    finally:
+        cook_timings.enabled = False
+        cook_timings.clear()
+        scene.close()
+
+    assert cooked[1:] == [["T0"], ["T0"]], cooked
+
+
+def test_another_checkout_of_the_same_code_keeps_cached_results(tmp_path, monkeypatch):
+    # A second worktree, or a fresh clone: other paths, other mtimes, the same code.
+    first = _fake_framework(tmp_path / "a")
+    second = _fake_framework(tmp_path / "b")
+    later = time.time() + 100
+    for path in (tmp_path / "b").rglob("*.py"):
+        os.utime(path, (later, later))
+
+    assert _fingerprint(monkeypatch, *first) == _fingerprint(monkeypatch, *second)
+
+
+def test_a_file_saved_unchanged_keeps_cached_results(tmp_path, monkeypatch):
+    framework, module_dir = _fake_framework(tmp_path)
+    before = _fingerprint(monkeypatch, framework, module_dir)
+    later = time.time() + 10
+    os.utime(framework / "chunk_core.py", (later, later))  # a checkout that rewrote it as it was
+
+    assert _fingerprint(monkeypatch, framework, module_dir) == before

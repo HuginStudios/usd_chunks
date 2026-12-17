@@ -20,17 +20,26 @@ def _cache_in_tmp(tmp_path, monkeypatch):
 
 @pytest.fixture
 def restores(monkeypatch):
-    """Each restore the cache attempts, as True (read back) or False (cooked)."""
+    """Each of Forest's cooks the cache saw, as True (read back) or False (cooked)."""
     seen = []
     real = cook_cache.CookEntry.restore
+    real_before = cook_cache.CookEntry.before_cook
 
     def spy(self, chunk, layer):
         result = real(self, chunk, layer)
-        if chunk.name == "Forest":
-            seen.append(result)
+        if chunk.name == "Forest" and result:
+            seen.append(True)
         return result
 
+    def spy_before(self, chunk):
+        # A cook that runs the module: also one never tried from the cache, as a chunk
+        # read back last time cooks (skip_cook.learns_reads).
+        if chunk.name == "Forest":
+            seen.append(False)
+        return real_before(self, chunk)
+
     monkeypatch.setattr(cook_cache.CookEntry, "restore", spy)
+    monkeypatch.setattr(cook_cache.CookEntry, "before_cook", spy_before)
     return seen
 
 

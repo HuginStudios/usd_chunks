@@ -11,6 +11,31 @@ This file starts with the first release; development before that is in the commi
 
 ### Added
 
+- Poly Reduce: Thin Pieces mode, for foliage made of loose pieces (conifer needles, leaf
+  cards). It keeps Keep % of the pieces and grows each one kept, so a far tree looks the same
+  with a fraction of the triangles; the trunk and branches stay whole. Reduce, which shrinks
+  each needle, left conifers bald. Foliage picks the pieces by mesh or material subset name
+  (leaf, needle, twig, ... by default). In a forest scene, 25% took the trees from 19.2M
+  triangles to 5.3M, and a rendered frame from 18.8 GB of RAM to 9.4 GB and from 7.6 GB of GPU
+  memory to 4.6 GB.
+- Auto-layout (`L`) shortens long chains: chunks that don't build on each other go onto
+  short branches joined by a Merge, and a chunk moves up beside the branch it reads from.
+  The scene cooks the same. Which chunks build on which comes from what each one's last
+  cook read and wrote. Chunks that pass one param value along a chain (a Prim Path) are
+  wired to where it comes from, and fan out from that chunk side by side. A chunk with param
+  wires and no exec wire gets one from the chunk they read. See
+  [Auto-layout](docs/node-graph-basics.md#auto-layout).
+- CAD Import: Origin. Bottom Middle moves the assembly so the middle of its base sits on the
+  location's origin (along the stage's up axis), as a SimReady asset has it; Centre uses the
+  middle of its bounds. As In File, the default, keeps the CAD file's origin as before. A part
+  drawn metres from its file's origin made a rigid body Newton's MuJoCo Warp could not step.
+- RBD Solver honours UsdPhysics collision filtering: `physics:collisionEnabled` on a collider
+  (it touches nothing and adds no mass) and on a joint between two links,
+  `PhysicsFilteredPairsAPI`, and `PhysicsCollisionGroup` with its filtered, inverted and
+  merged groups. The same USD now collides the same way here as in PhysX and Newton. Up to
+  30 collision groups among the colliders of one solve. A collision prim is built as one
+  body, so a filtered pair or a group naming only some of the colliders under it is ignored,
+  with a warning.
 - Scatter Points: Rules Per Row. Turn it on and each Prototypes row gets Fields, a slope band,
   its own Spacing, and Keep Away From / Stay Near the rows above it. A row with a rule is
   placed in a pass of its own, so one Scatter Points can lay out every layer of an island.
@@ -70,9 +95,65 @@ This file starts with the first release; development before that is in the commi
 - Pose Articulation's Max Force caps each joint motor it targets
   (`drive:<axis>:physics:maxForce`): how hard a gripper squeezes. 0, the default, keeps what
   is authored upstream.
+- `usdchunks run`, `batch` and `sweep` set one row of a list the way a script does:
+  `Chunk.list.<row>.param=value`, rows counted from 0
+  (`Label.labels.0.label_values=chair`, `Scatter.prototypes.1.proto_path=/bush`). A row past
+  the end grows the list, as `scene.set` does.
 
 ### Changed
 
+- The node graph builds a node's params panel when the view first gets close enough to show
+  it, not all at once when the graph opens. In usdview a 300-chunk network opened with none of
+  its nodes on screen spent 31 s building panels it then didn't show, and now builds none. Until
+  then a node is drawn at the height of a built node like it, or an estimate from its params,
+  and auto-layout (`L`) spaces it at that height.
+- A node's params panel in the graph takes about a third less time to build. In usdview the
+  first dive into a group of 14 open nodes builds their panels in about 3.1 s of CPU instead of
+  4.3-5.3 s. The panels look the same.
+- The open and cook caches recognise the same `usd_chunks` code by what its files hold, not
+  by where they are and when they were written: a second worktree, a fresh clone or a
+  checkout that rewrote unchanged files reads cached results back instead of cooking every
+  chunk again.
+- An update to the node graph, the widgets or a host app (usdview, Houdini, Blender) no longer
+  empties the open and cook caches: the next open reads cached results back instead of cooking
+  every chunk again. Only changes to the rest of `usd_chunks` or to a chunk's own folder do.
+- Editing a chunk whose cook is cached no longer stalls for about 0.7 s while the cook cache
+  checks its size. It read each file's size one by one (17,000 files in a full 2 GB cache)
+  and now reads the folder in one listing (~35 ms). In usdview the stall came half a second
+  after the last edit, so right after a slider drag stopped.
+- The node graph no longer rebuilds every wire after each cook, or when a number changes. In
+  usdview a keyed turntable plays at about 47 ms a frame instead of 80, and a single edit
+  takes about half as long. Wires are still redrawn when one is made or cut.
+- A folded node builds its params panel the first time it is opened, not when the graph is
+  drawn. In usdview the first dive into a group of folded nodes takes about 0.3 s instead
+  of 1.5-4.7 s; opening a node for the first time takes a moment longer (0.2-0.7 s).
+- **Breaking:** Scatter Points: Prototypes rows that name the same prim (and the same variants)
+  share one prototype prim, so a renderer loads that asset once. Before, each row made its own
+  copy: a forest with the same firs in two rows used 2.7 GB more RAM and 1.5 GB more GPU memory
+  in Storm. The prototype prims are numbered once per prim, so in a scatter with such rows a
+  later row's `Prototypes/proto_N` path changes; a chunk that named one by path should name
+  the first row's.
+- In usdview, dragging a slider or a gizmo refreshes usdview's prim tree and property view
+  when you let go (and once a second during a long drag), not after every step. The viewport
+  still shows each step. See
+  [usdview's panels during a drag](docs/node-graph-basics.md#usdviews-panels-during-a-drag).
+- **Breaking:** Auto-layout (`L`) collapses the nodes it lays out first, so each takes only its
+  header's height. Press `C` or double-click a header to open one again.
+- Auto-layout (`L`) never draws a wire backwards: each node sits right of everything wired
+  into it. A chain is one straight row, the branches into a Merge stack in slot order and
+  pack as tightly as their columns allow, and a branch nothing feeds starts just left of what
+  it feeds instead of at the far left. A wire keeps its row clear of nodes.
+- A chunk no longer warns that it "reads prims that ... edit, but isn't wired above it" about
+  a branch after its own in a Merge it feeds. A Merge reads like a chain, so that branch is
+  below it, the way a chunk after it in a chain is.
+- Scatter Points: Sampling Tiles fills its tile about four times faster, with the same
+  points. Changing the seed, spacing or scales of a Tiles scatter spent most of its time there.
+- **Breaking:** RBD Solver: two links joined by a joint no longer collide with each other
+  where the base is fixed to the world (a motorised robot anchored on its mount) or the joint
+  is kept out of the tree (`physics:excludeFromArticulation`), as UsdPhysics says unless the
+  joint's `physics:collisionEnabled` is true. MuJoCo already parted a body from its parent
+  everywhere else. To keep a pair colliding, set `physics:collisionEnabled = true` on their
+  joint.
 - Scatter Points: below a drag (a handle, or a slider once sliders drag), each step keeps the
   last layout and drops it onto the ground as it is now, instead of scattering again; the
   release scatters in full. A drag on the scatter's own params still scatters on every step.
@@ -106,9 +187,94 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A chunk whose cook was read back from the cook cache no longer cooks again at every edit on
+  another branch of the same Merge. Read back, what it reads was unknown, so it counted as
+  reading everything, and each cook read it back again. Its next cook now runs the module once,
+  and after that it is skipped as usual.
+- A list row taken away (Scatter Points' Prototypes, a Wedge range) stays gone after a save:
+  the file kept it and it came back on reopen. Undo of a row added (a click in Edit Instances)
+  takes the row away again, and undo of a row deleted brings it back; before, the list kept
+  the rows it had.
+- Opening a network cooks a chunk below a chunkgroup once, after the group's inside. It
+  cooked first without the group's result and again for each group above it: a turntable
+  below two groups cooked three times on every open.
+- A Light opened with a network cooks once, with its saved values, and so do the chunks
+  below it. Its first cook used its defaults and it cooked again once the values were
+  restored.
+- An edit above a chunkgroup reaches the chunks inside it that read what changed, right
+  away. Before, a Scatter inside a group kept scattering on the ground as it was before the
+  ground grew, until the next dive in or out of a group, wire or view switch, which then
+  cooked every chunk in the group. An edit inside a group no longer has that next view
+  switch cook the whole group again either.
+- A group on a Merge's branch no longer cooks again, every chunk inside it, when a chunk on
+  another branch cooks. With two groups on one Merge, every dive out of a group, wire or
+  view switch after an edit cooked the whole network.
+- A Merge's branches cook one after the other, top input first, whatever their lengths. A
+  chunk that reads what an earlier branch makes cooks again when that branch changes, or when
+  a chunk on it is disabled. Before, an edit on one branch left such a chunk with its old
+  result, and a file opened again could cook it before the branch it reads was done.
+- In a graph with no View and no Output, a Merge's bottom input stays the strongest when the
+  file is opened again, or another chunk is made. The longest branch used to win.
+- A chunk that names a prim nothing has made is no longer blocked by a chunk on another
+  branch that only makes the prim's parent (`/World` for `/World/roots`).
+- In the first file a program opens, a chunk that reads a prim from a branch it is not wired
+  to says so right away, as in every file opened after it. It used to say so only at the
+  first edit.
+- Undoing a change that takes a node out of the graph also moves the other nodes back to
+  where they were. They stayed put until the graph was opened again.
+- A chunk wired to another only by a param wire is below it in a file opened again, as it
+  was before saving: it sees what that chunk made. It used to lose it on reopening, and
+  was blocked ("isn't wired above") if it read a prim that chunk made.
+- A node whose cook failed says why when you hover over it. It only said that the cook had failed
+  or been cancelled, and the reason went to the console. A node blocked by a missing wire could
+  also keep the text of an earlier failure.
+- **Breaking:** `usdchunks run`, `batch` and `sweep` stop with exit code 1, before writing
+  anything, when an override sets nothing: a misspelt chunk or param, a value the param can't
+  read, or a list's param named without a row. The error names the chunk and the param. Before,
+  the run printed `Param not found` and cooked the saved value, and
+  `Label.labels.label_values=x` set no row and printed nothing at all. A job that passed an
+  override its network doesn't have now fails: fix or drop the override the error names.
+- A network saved with an older version of a chunk opens when a param of that chunk has since
+  become a list or a group (a text box turned into rows). The saved value is skipped with a
+  warning; before, the open stopped with an AttributeError and every chunk in the file was lost.
+- A script setting one row of a list that sits inside a group (`scene.set(node, **{"rows.1.value":
+  2.5})`) no longer hangs. Finding a param by a dotted path looped forever when the path started at
+  a group below the chunk's own level.
+- RBD Solver: a flat collider (a CAD glass pane, a label, a leaf card, one flat piece of a
+  convex decomposition) no longer stops the solve. MuJoCo refused the whole model ("mesh has
+  coplanar vertices"); such a collider now collides as a slab of the same outline, a hundredth
+  of its size thick. This holds for jointed links, single bodies and instances.
+- CAD Import leaves out the mesh points no triangle uses and closes up the triangles with no area
+  (a sphere's pole, a cone's tip), also those that would have none once scaled to the stage's
+  units. NVIDIA's asset validator failed a mesh with such points and warned on such triangles.
+  A part with a pole now gets its `st` per face corner (`faceVarying`), so the texture round the
+  pole stays as it was. A flat sliver with no two corners on one spot is dropped, not closed up.
+- A Transform made by a script with a pivot and a rotation turns about that pivot. Before, the
+  pivot was taken as a move and translate shifted to make up for it: inside `chunk.change_block()`
+  always, and outside it whenever a translate axis was left out. A part drawn 7.7 m from its
+  origin landed 10 m away.
+- Moving a Transform's pivot right after reopening a saved scene, or after Reload Chunks, keeps
+  the prim in place, with the pivot slider, the pivot handle or Center Pivot. Before, with the
+  open cache on (the default), the move started from a zero pivot instead of the saved one and
+  the prim jumped.
+- A readout in a graph node fits its text. One already set when the node was built (a chunk
+  that cooked while the network opened) kept the height its text needed at the narrow width it
+  was first laid out at: a tall empty block round a few lines. It now shrinks when it gets
+  wider or its text shorter.
+- A param hidden on its own inside an open group (a box a menu shows only for some choices)
+  has no port on its graph node unless it is wired. It had one parked at the middle of the
+  group: a stray dot beside whichever row sat there. A wired one sits on its group's header,
+  or at the top of the body when it is in no group. It, and a param in a folded group, now
+  gets its port however it was wired (a script, an expression, a paste); before, such a wire
+  could go undrawn.
+- A node's ports rebuilt while the graph is zoomed far out (a menu showing a box, a wire made
+  from a script) are no longer lost. Before, they stayed gone after zooming back in.
 - Scatter Points places nothing on a surface with no face to place on (a mesh emptied upstream,
   or every face past Max Slope) and says why. Before, it put down the preview grid, or filled
   the emptied mesh's old bounds.
+- A hidden param in a folded group stays hidden when the group is first opened. Before,
+  opening it showed every param hidden in it, such as Scatter Points' Proxy Share under
+  Viewport Proxy while Proxy is Off.
 - Noise Field, Proximity Field and Height Field say when their Primvar is not a name USD can
   use (a space, a slash, a leading digit). The cook raised a USD error instead.
 - Scatter Points cooks again when a prototype built in the same network changes, such as a
@@ -116,6 +282,10 @@ This file starts with the first release; development before that is in the commi
   prototype: spacing for the wrong size, and a stale triangle count.
 - Scatter Points labels the two numbers it reports, Instances Made and Prototypes Used. Its
   node ended in two bare sliders, and nothing said what they were.
+- Every output param (`ParamFlags.OUTPUT`) shows its label on the Params tab and on its node,
+  and a number output shows as just the number. Most outputs, such as CAD Import's Parts Out
+  and Poly Reduce's Triangles Out, came with no label and showed as a greyed slider stuck
+  near 0, which read like a broken control.
 - A network cooks the same after you save and open it again. A float param is saved at
   32 bits, so 0.47 came back from the file as 0.4699999988, and noise, cliffs and scatters
   moved after a reopen. A value read back is now the shortest decimal that is the same
@@ -144,6 +314,9 @@ This file starts with the first release; development before that is in the commi
   their normals pushed them inward. Ribbons are unchanged.
 - Pose Articulation no longer treats URDF Import's world anchor (Fixed Base) as a joint to
   pose: no drive target or state is written on it.
+- A graph node is only as tall as its rows when a readout in it wraps over several lines.
+  Before, a readout that got long text after the node was built (a cook's report) left a
+  tall blank block under the node's last row.
 
 ## [1.0.0-rc.3] - 2026-12-01
 
