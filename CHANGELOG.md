@@ -334,6 +334,9 @@ This file starts with the first release; development before that is in the commi
   keyed values, so an arm posed with keys in Pose Articulation was solved as if they never
   changed, and an arm baked to follow a keyed path kept joint angles up to 15 degrees off a
   fresh bake after one of the keys was dragged.
+- Dragging a Transform's pivot handle cooks it, and every chunk below it, once per move. Each
+  pivot and translate param the drag set cooked them on its own: five cooks per mouse move on
+  a rotated Transform.
 
 ## [1.0.0-rc.3] - 2026-12-01
 
