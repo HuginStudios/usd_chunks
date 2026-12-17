@@ -175,6 +175,10 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A chunk whose cook was read back from the cook cache no longer cooks again at every edit on
+  another branch of the same Merge. Read back, what it reads was unknown, so it counted as
+  reading everything, and each cook read it back again. Its next cook now runs the module once,
+  and after that it is skipped as usual.
 - A list row taken away (Scatter Points' Prototypes, a Wedge range) stays gone after a save:
   the file kept it and it came back on reopen. Undo of a row added (a click in Edit Instances)
   takes the row away again, and undo of a row deleted brings it back; before, the list kept

@@ -14,7 +14,7 @@ import pytest
 from chunk_stubs import register_stub_module
 from pxr import Sdf
 
-from usd_chunks import Scene, chunk, chunk_registry, cook_cache
+from usd_chunks import Scene, chunk, chunk_registry, cook_cache, cook_timings
 
 
 @pytest.fixture(autouse=True)
@@ -603,3 +603,32 @@ def test_a_framework_or_module_edit_cooks_again(tmp_path, monkeypatch, rel):
     _edit(framework / rel)
 
     assert _fingerprint(monkeypatch, framework, module_dir) != before
+
+
+def test_a_chunk_read_back_on_another_branch_stops_cooking_with_each_edit(tmp_path):
+    # Read back, a chunk's reads are unknown, so it counted as reading what an edit on an
+    # earlier branch of the Merge changed: cooked -- read back again, reads still unknown --
+    # at every edit there, for good. It cooks for real once now, and is skipped after.
+    path = str(tmp_path / "fan.usda")
+    with Scene.new() as scene:
+        moved = []
+        for i in range(2):
+            cube = scene.create.cube(name=f"Box{i}", prim_path=f"/World/box{i}")
+            moved.append(scene.create.transform(cube, name=f"T{i}", primpath_location=f"/World/box{i}"))
+        scene.set_output(scene.create.merge(*moved, name="Merge"))
+        scene.save(path)
+    scene = Scene.open(path)  # the cubes read back from the cook cache (the open cache is off)
+    try:
+        t0 = scene.get_chunk("T0")
+        cook_timings.enabled = True
+        cooked = []
+        for ty in (1.0, 2.0, 3.0):
+            cook_timings.clear()
+            scene.set(t0, ty=ty)
+            cooked.append([c[0] for c in cook_timings._cooks])
+    finally:
+        cook_timings.enabled = False
+        cook_timings.clear()
+        scene.close()
+
+    assert cooked[1:] == [["T0"], ["T0"]], cooked
