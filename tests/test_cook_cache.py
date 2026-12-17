@@ -573,7 +573,9 @@ def _fake_framework(root):
 
 
 def _fingerprint(monkeypatch, framework, module_dir) -> str:
+    """The fingerprint a new process would take: its once-per-process caches start empty."""
     monkeypatch.setattr(cook_cache, "__file__", str(framework / "cook_cache.py"))
+    cook_cache._framework_fingerprint.cache_clear()
     return cook_cache._code_fingerprint.__wrapped__(str(module_dir))
 
 
@@ -632,3 +634,23 @@ def test_a_chunk_read_back_on_another_branch_stops_cooking_with_each_edit(tmp_pa
         scene.close()
 
     assert cooked[1:] == [["T0"], ["T0"]], cooked
+
+
+def test_another_checkout_of_the_same_code_keeps_cached_results(tmp_path, monkeypatch):
+    # A second worktree, or a fresh clone: other paths, other mtimes, the same code.
+    first = _fake_framework(tmp_path / "a")
+    second = _fake_framework(tmp_path / "b")
+    later = time.time() + 100
+    for path in (tmp_path / "b").rglob("*.py"):
+        os.utime(path, (later, later))
+
+    assert _fingerprint(monkeypatch, *first) == _fingerprint(monkeypatch, *second)
+
+
+def test_a_file_saved_unchanged_keeps_cached_results(tmp_path, monkeypatch):
+    framework, module_dir = _fake_framework(tmp_path)
+    before = _fingerprint(monkeypatch, framework, module_dir)
+    later = time.time() + 10
+    os.utime(framework / "chunk_core.py", (later, later))  # a checkout that rewrote it as it was
+
+    assert _fingerprint(monkeypatch, framework, module_dir) == before
