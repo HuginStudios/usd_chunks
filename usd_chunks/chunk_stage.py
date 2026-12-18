@@ -28,6 +28,7 @@ from usd_chunks import chunk_scheduler
 from usd_chunks import chunk_utils
 from usd_chunks import open_cache
 from usd_chunks import sdf_authoring
+from usd_chunks import sim_bake
 from usd_chunks import skip_cook
 from usd_chunks.chunk_flags import ChunkFlags
 from usd_chunks.chunk_notice import ChunkNoticeAlias, NoticeConnection, RegistrySingleton
@@ -9255,7 +9256,8 @@ def export_chunks(
     Only chunk prims themselves are copied -- reopening regenerates everything a chunk
     drives by re-running load_chunks' cook pass, not by replaying a content snapshot.
     Content that isn't reproduced by re-execution (an RBD Solver's bake) or that never
-    went through a chunk at all does not round-trip through this.
+    went through a chunk at all does not round-trip through this -- except a solver's bake
+    with Write To Disk on, which is written beside the file (sim_bake.write_bakes).
 
     The stage's up-axis and units are stamped onto the file as well. Sdf.CopySpec copies
     prim specs and nothing else, and those two are not prim data: they are stage
@@ -9289,6 +9291,8 @@ def export_chunks(
     dst = saved_layer(scene, path, relative_paths)
     dst.Export(str(path))
     _reload_cached_layer(path)
+    # A simulation's bake, for a solver with Write To Disk on: beside the file, with it.
+    sim_bake.write_bakes(scene.get_chunks(), os.path.dirname(os.path.abspath(str(path))))
     # Each chunk's result, kept for the next open of this file (open_cache).
     saved = Sdf.Layer.FindOrOpen(str(path))
     if saved is not None:

@@ -496,6 +496,20 @@ a thread. Call the solve through `sim_bake.in_subprocess(ctx, solve, **job)` to 
 separate Python process. `promote`, `keep` and `restore` handle the bake's layer: put it in
 front of the layers it animates, and put it back after the next cook rewrites it.
 
+To let a bake travel with the scene, as the RBD Solver and the Particle Solver do (see
+[Keeping a bake on disk](breakage.md#keeping-a-bake-on-disk)):
+
+- `sim_bake.add_disk_params(chunk_api)` in `main()` adds **Write To Disk** and **Bake File**.
+  Leave `sim_bake.DISK_PARAMS` out of what marks the chunk stale.
+- When a bake lands and is kept, `sim_bake.landed(node, key)` writes it to the file, or,
+  inside the chunk's own cook, when the scene is saved. It returns a line for the readout.
+  `key` is `sim_bake.disk_key(node, upstream_stage, prim_paths)`: the params and the prims
+  the bake reads.
+- In `execute()`, `sim_bake.load(node, node.get_edit_context(), key)` fills the layer from
+  the file, keeps and promotes it, and says whether the key still matches. Call it before
+  anything that needs the engine, and guard the engine's import with `try`/`except
+  ImportError`, so a host without it still loads the chunk and plays the file.
+
 For smaller work of your own -- a download, a wait before re-running -- get back to the main
 thread with `node.get_scene().call_later(fn, delay=0.0)`. It works in every host (usdview,
 Blender) and from any thread, and returns a function that cancels the call, which is all a

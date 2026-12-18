@@ -63,6 +63,27 @@ as it moved. Material is conserved: the pieces of a break tile their parent exac
   the cache once, so it comes back simulated. A new chunk downstream changes nothing
   upstream. Untick **Cache Result** to always simulate.
 
+## Keeping a bake on disk
+
+The cook cache is on one computer. To take a bake with the scene, tick **Write To Disk** on
+the RBD Solver or the Particle Solver. Its bake then goes into a file beside the scene,
+`bakes/<chunk name>.usdc` unless **Bake File** names another (a relative path is from the
+scene's folder). When the scene opens, the solver plays that file instead of simulating.
+This works where the solver can't run at all: a computer without MuJoCo or taichi, or the
+browser editor.
+
+1. Open the scene in usdview, tick **Write To Disk** and press **Run Simulation**. The file
+   is written when the bake lands. In a scene not saved yet, it's written when you save.
+2. Save the scene. Saving it to another folder writes the bake there too.
+3. Open the scene somewhere else, with its `bakes` folder beside it. The readout says
+   **playing the bake in bakes/...** and the animation plays.
+
+The file keeps a key of what the bake was made from: the solver's params and the target
+and collider prims. When they have changed since, the readout says so and the node shows
+it needs simulating, but the file still plays. Run Simulation replaces it. Headless
+(`usdchunks run`, a script) with Auto Simulate on, a solver that can run simulates again
+instead, and saving the scene writes the new bake.
+
 ## Worked examples
 
 - `cone_crusher_v2.usda` -- a gyrating mantle in a conical bowl (the mantle is modelled a
