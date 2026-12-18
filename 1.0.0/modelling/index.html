@@ -1,0 +1,2353 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+      
+      
+        <link rel="canonical" href="https://huginstudios.github.io/usd_chunks/1.0.0/modelling/">
+      
+      
+        <link rel="prev" href="../install/">
+      
+      
+        <link rel="next" href="../node-graph-basics/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/images/favicon.png">
+      <meta name="generator" content="mkdocs-ProperDocs 1.6.7, mkdocs-material-9.8.3">
+    
+    
+      
+        <title>Modelling chunks - USD Chunks</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/_mkdocstrings.css">
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="teal" data-md-color-accent="purple">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#modelling-chunks" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+      <div data-md-color-scheme="default" data-md-component="outdated" hidden>
+        
+      </div>
+    
+    
+      
+
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="USD Chunks" class="md-header__button md-logo" aria-label="USD Chunks" data-md-component="logo">
+      
+  <img src="../assets/icon.png" alt="logo">
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            USD Chunks
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Modelling chunks
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="" data-md-color-scheme="default" data-md-color-primary="teal" data-md-color-accent="purple"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M17 6H7c-3.31 0-6 2.69-6 6s2.69 6 6 6h10c3.31 0 6-2.69 6-6s-2.69-6-6-6m0 10H7c-2.21 0-4-1.79-4-4s1.79-4 4-4h10c2.21 0 4 1.79 4 4s-1.79 4-4 4M7 9c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="" data-md-color-scheme="slate" data-md-color-primary="teal" data-md-color-accent="lime"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M17 7H7a5 5 0 0 0-5 5 5 5 0 0 0 5 5h10a5 5 0 0 0 5-5 5 5 0 0 0-5-5m0 8a3 3 0 0 1-3-3 3 3 0 0 1 3-3 3 3 0 0 1 3 3 3 3 0 0 1-3 3"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+        <div class="md-search__suggest" data-md-component="search-suggest"></div>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+            
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href=".." class="md-tabs__link">
+        
+  
+  
+    
+  
+  USD Chunks
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../blender/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Blender
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../breakage/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Breakage: fracture, emit, simulate
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../chunk-basics/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Chunks, params and groups
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../chunk-requirements/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Chunks that need pip packages
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../core-chunks/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Output, View and ChunkGroup
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../edit-instances/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Edit Instances: fix single instances of a scatter by hand
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../example/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Example
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../expressions/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Expressions
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../fast-chunks/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Making a chunk fast
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../gizmo-host-contract/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Chunk gizmos: the host contract
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../graph-frontends/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Writing a graph frontend
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../groom/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Hair and fur: guides, hair, shape, look
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../houdini/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Houdini
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../install/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Install
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    <li class="md-tabs__item md-tabs__item--active">
+      <a href="./" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Modelling chunks
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../node-graph-basics/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Using the node graph
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../pipeline-examples/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Pipeline examples
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../plugins/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Plugins
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../runtime-chunks/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Building a chunk at runtime
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../scripting/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Scripting
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../surface_flow/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Liquid on surfaces: condensation, runs, drips
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../undo/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Undo and redo
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../vines/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Vines: paint, grow, sweep, shade
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href="../writing-a-chunk/" class="md-tabs__link">
+        
+  
+  
+    
+  
+  Writing a chunk module
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../reference/" class="md-tabs__link">
+          
+  
+  
+  Reference
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ul>
+  </div>
+</nav>
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+  
+
+<nav class="md-nav md-nav--primary md-nav--lifted md-nav--integrated" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="USD Chunks" class="md-nav__button md-logo" aria-label="USD Chunks" data-md-component="logo">
+      
+  <img src="../assets/icon.png" alt="logo">
+
+    </a>
+    USD Chunks
+  </label>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    USD Chunks
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../blender/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Blender
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../breakage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Breakage: fracture, emit, simulate
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../chunk-basics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Chunks, params and groups
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../chunk-requirements/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Chunks that need pip packages
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../core-chunks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Output, View and ChunkGroup
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../edit-instances/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Edit Instances: fix single instances of a scatter by hand
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../example/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Example
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../expressions/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Expressions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../fast-chunks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Making a chunk fast
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../gizmo-host-contract/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Chunk gizmos: the host contract
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../graph-frontends/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Writing a graph frontend
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../groom/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Hair and fur: guides, hair, shape, look
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../houdini/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Houdini
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../install/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Install
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Modelling chunks
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Modelling chunks
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#groups" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Groups
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#shared-code" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Shared code
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#packages-they-need" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Packages they need
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#the-chunks" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The chunks
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#melt" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Melt
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#examples" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Examples
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#in-the-viewport" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        In the viewport
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#known-gaps" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Known gaps
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../node-graph-basics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Using the node graph
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pipeline-examples/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Pipeline examples
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../plugins/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Plugins
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../runtime-chunks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Building a chunk at runtime
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../scripting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Scripting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../surface_flow/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Liquid on surfaces: condensation, runs, drips
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../undo/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Undo and redo
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../vines/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Vines: paint, grow, sweep, shade
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../writing-a-chunk/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Writing a chunk module
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+          
+        
+        <input class="md-nav__toggle md-toggle md-toggle--indeterminate" type="checkbox" id="__nav_26" >
+        
+          
+          <label class="md-nav__link" for="__nav_26" id="__nav_26_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reference
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_26_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_26">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Reference
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../reference/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    usd_chunks
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../reference/SUMMARY/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    SUMMARY
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../reference/chunk/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    usd_chunks.chunk
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../reference/chunk_core/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    usd_chunks.chunk_core
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../reference/chunk_flags/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    usd_chunks.chunk_flags
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../reference/chunk_notice/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    usd_chunks.chunk_notice
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../reference/chunk_registry/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    usd_chunks.chunk_registry
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../reference/chunk_resources/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    usd_chunks.chunk_resources
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../reference/chunk_stage/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    usd_chunks.chunk_stage
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+                
+
+
+
+  
+
+
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+
+<h1 id="modelling-chunks">Modelling chunks<a class="headerlink" href="#modelling-chunks" title="Permanent link">⚓︎</a></h1>
+<p>Chunks for a person to model with: pick parts of a mesh, then cut, extrude and push them
+around. Each step is a chunk in the network, so it stays editable, saves in the <code>.usda</code>
+and works with undo and redo. They are in <a href="https://github.com/HuginStudios/usd_chunks/tree/main/chunks/modelling"><code>chunks/modelling/</code></a>.</p>
+<h2 id="groups">Groups<a class="headerlink" href="#groups" title="Permanent link">⚓︎</a></h2>
+<p>A pick is a <strong>group</strong> of faces, points or edges. Face and point groups are <code>UsdGeom.Subset</code>s
+under the mesh. Edge groups are int arrays on the mesh, <code>modelling:edges:&lt;name&gt;</code>, as point
+pairs: usdview's renderer warns about edge GeomSubsets on every redraw.
+Select writes one, and so do the chunks that make new faces (Extrude writes <code>extruded</code>).
+The chunks after them take a group by name.</p>
+<p>Every box that takes a group also takes <strong>selection text</strong>:</p>
+<table>
+<thead>
+<tr>
+<th>Text</th>
+<th>Means</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>top</code></td>
+<td>the group called <code>top</code></td>
+</tr>
+<tr>
+<td><code>top sides</code></td>
+<td>both groups</td>
+</tr>
+<tr>
+<td><code>faces 0-11 14</code></td>
+<td>faces 0 to 11, and 14</td>
+</tr>
+<tr>
+<td><code>points 3 4</code></td>
+<td>points 3 and 4</td>
+</tr>
+<tr>
+<td><code>edges 3/7 7/8</code></td>
+<td>the edge from point 3 to 7, and from 7 to 8</td>
+</tr>
+<tr>
+<td><code>*</code></td>
+<td>everything</td>
+</tr>
+<tr>
+<td><code>* ^top</code></td>
+<td>everything except <code>top</code> (<code>^</code> takes a word away)</td>
+</tr>
+</tbody>
+</table>
+<p>A group may be called <code>face</code>, <code>points</code> or <code>all</code>: on its own the word is the group, and with
+numbers after it (<code>faces 3</code>) it is the word.</p>
+<p>Picked numbers only fit the mesh they were picked on. Select notes the face and point
+counts when you pick, and warns when the mesh above it changes. Groups follow the edits
+below them, so prefer a group name over numbers where you can. This holds in a script
+too: face numbers worked out once go stale after the first chunk that adds faces, so pick
+by Box, Sphere or Facing (measured at rest) or by group.</p>
+<p>A chunk that finds nothing to work on (a group that matched nothing, a name the mesh
+doesn't have) leaves the mesh as it was, says so in its readout and logs a warning.</p>
+<h2 id="shared-code">Shared code<a class="headerlink" href="#shared-code" title="Permanent link">⚓︎</a></h2>
+<p>Three files in <code>chunks/modelling/</code> are not chunks (they have no <code>main()</code>):</p>
+<ul>
+<li><code>mesh_edit.py</code> holds the code every modelling chunk shares: reading and writing the mesh,
+  the topology tables (faces, corners, edges, twins), the maps that carry UVs, primvars,
+  groups and holes through an edit, and the selection text above.</li>
+<li><code>shapes.py</code> is the outline language Profile Solid, Revolve, Sweep and Loft read
+  (<code>rect(0.4, 0.3, r=0.02) - circle(0.05)</code>).</li>
+<li><code>solid_field.py</code> is the signed distance fields and surface rebuild Rock and Melt share.</li>
+</ul>
+<p>Each chunk loads them by path, because only the top <code>chunks</code> folder is on <code>sys.path</code>.</p>
+<h2 id="packages-they-need">Packages they need<a class="headerlink" href="#packages-they-need" title="Permanent link">⚓︎</a></h2>
+<p>Most of them need only numpy, and some scipy. Boolean, and the outline language's shapes
+(<code>rect(...)</code>, <code>circle(...)</code>, joined with <code>+</code>, <code>-</code> and <code>&amp;</code>) in Profile Solid, Sweep and Loft,
+need <a href="https://pypi.org/project/manifold3d/">manifold3d</a>; a plain corner list does not. Rock
+and Melt need <a href="https://pypi.org/project/scikit-image/">scikit-image</a>. Each chunk lists what it
+needs in its <code>requirements</code>, and usdview asks before installing it (see
+<a href="../chunk-requirements/">Chunk requirements</a>).</p>
+<h2 id="the-chunks">The chunks<a class="headerlink" href="#the-chunks" title="Permanent link">⚓︎</a></h2>
+<table>
+<thead>
+<tr>
+<th>Chunk</th>
+<th>What it does</th>
+<th>Writes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Profile Solid</td>
+<td>A closed solid from a 2D outline pushed Depth thick (a prism): a boom's bent side, a bucket's side, a cab's side view; concave outlines are fine</td>
+<td><code>front</code>, <code>back</code>, <code>sides</code></td>
+</tr>
+<tr>
+<td>Revolve</td>
+<td>A 2D profile turned about the Y axis, like a lathe: a spindle, a bowl, a knob; Flats cut flat faces round it (a hex nut)</td>
+<td><code>outside</code>, <code>flats</code>, <code>start</code>, <code>end</code></td>
+</tr>
+<tr>
+<td>Sweep</td>
+<td>A section (circle, rectangle or an outline of your own) swept along a path into a solid: a handle, a bent pipe, a frame's moulding, a spring; the path is points, an arc, a helix or the curves of a BasisCurves prim</td>
+<td><code>sides</code>, <code>start</code>, <code>end</code></td>
+</tr>
+<tr>
+<td>Loft</td>
+<td>A solid through cross-sections along a spine: a knife blade, a guitar neck, a boat hull; Match Points or Corners keeps the sections in step</td>
+<td><code>sides</code>, <code>start</code>, <code>end</code></td>
+</tr>
+<tr>
+<td>Rounded Box</td>
+<td>A box with evenly rounded edges and corners, each face bulged out or in by Pillow: a phone, a remote, a cushion</td>
+<td><code>top</code>, <code>bottom</code>, <code>front</code>, <code>back</code>, <code>left</code>, <code>right</code></td>
+</tr>
+<tr>
+<td>Superellipsoid</td>
+<td>One mesh, shaped by two exponents, that is a sphere, a cube, a cylinder, a pillow, an octahedron or a star (presets name them); poles on Y, smooth normals</td>
+<td><code>st</code> (UVs)</td>
+</tr>
+<tr>
+<td>Boxes</td>
+<td>Many boxes in one chunk, a row each (two corners, a name, a Repeat, a Mirror twin): a cabinet's boards, a shelf unit, a staircase's treads</td>
+<td>a group per box, or a prim per box</td>
+</tr>
+<tr>
+<td>Select</td>
+<td>Picks faces, points or edges by click, numbers, box, sphere, facing or field</td>
+<td>the group you name</td>
+</tr>
+<tr>
+<td>Group Edit</td>
+<td>Adds, subtracts, intersects, inverts, grows or shrinks groups</td>
+<td>the group you name</td>
+</tr>
+<tr>
+<td>Delete</td>
+<td>Removes a group of faces, keeps only it, or hides it as holes</td>
+<td></td>
+</tr>
+<tr>
+<td>Move Points</td>
+<td>Moves, rotates, scales or pushes a group along its normals, about a pivot you pick, with a soft falloff measured to its points, its surface or along one axis; one handle</td>
+<td></td>
+</tr>
+<tr>
+<td>Nudge</td>
+<td>Sculpt brush: push, pull, smooth; strokes kept by position</td>
+<td></td>
+</tr>
+<tr>
+<td>Edit Mesh</td>
+<td>Hand edits on one mesh as a stack of steps (move, extrude, delete, loop cut), each picked in the viewport</td>
+<td><code>extruded</code>, <code>extrude_sides</code></td>
+</tr>
+<tr>
+<td>Extrude</td>
+<td>Pushes faces out along their normals, with inset, end scale (an even taper) and divisions, spaced evenly or at the rows of the mesh round them (a lining inside planking)</td>
+<td><code>extruded</code>, <code>extrude_sides</code></td>
+</tr>
+<tr>
+<td>Inset</td>
+<td>Shrinks faces inward with a border ring</td>
+<td><code>inset</code>, <code>inset_border</code></td>
+</tr>
+<tr>
+<td>Knife Cut</td>
+<td>Slices the faces under a line drawn in the viewport</td>
+<td><code>cut_edges</code></td>
+</tr>
+<tr>
+<td>Loop Cut</td>
+<td>Edge loops round a ring of quads from a clicked edge, by share or by distance, from one end or both</td>
+<td><code>loop_edges</code></td>
+</tr>
+<tr>
+<td>Boolean</td>
+<td>Union, difference or intersect with another mesh, or several at once (a list, a pattern, a group) as their union (manifold3d); faces it didn't cut keep their shape</td>
+<td><code>cut_faces</code></td>
+</tr>
+<tr>
+<td>Bevel</td>
+<td>Rounds or chamfers edges, with width and segments</td>
+<td><code>bevel_faces</code></td>
+</tr>
+<tr>
+<td>Deform</td>
+<td>Bends, twists or tapers along an axis, within a range, from either end or from the middle; a taper can narrow one way only (a V)</td>
+<td></td>
+</tr>
+<tr>
+<td>Displace</td>
+<td>Pushes points by noise or a wave, along their normals or an axis: a boulder's lumps, bark, fabric creases (the mesh needs points across its faces)</td>
+<td></td>
+</tr>
+<tr>
+<td>UV Project</td>
+<td>Box, planar, cylinder or sphere UVs on a group, projected at rest (so a bend below keeps them straight) or on the current shape</td>
+<td><code>st</code></td>
+</tr>
+<tr>
+<td>Subdivide</td>
+<td>Splits faces into quads at their centres and edge middles; keeps the shape, or Smooth rounds it</td>
+<td></td>
+</tr>
+<tr>
+<td>Mirror</td>
+<td>Cuts the mesh at a plane, keeps one side and mirrors it across, welded down the middle</td>
+<td><code>mirrored</code></td>
+</tr>
+<tr>
+<td>Bridge</td>
+<td>Joins two patches of faces with a tube of quads, straight or curved: a handle, a strut, a tunnel; ends with different numbers of edges are lofted (a square to a circle)</td>
+<td><code>bridge</code></td>
+</tr>
+<tr>
+<td>Solidify</td>
+<td>Gives a surface thickness: a sheet becomes a closed plate, a closed mesh a hollow shell</td>
+<td><code>solidify_back</code>, <code>solidify_rim</code></td>
+</tr>
+<tr>
+<td>Separate</td>
+<td>Splits a group of faces off into its own mesh prim, or each connected piece into one (36 planks off one hull)</td>
+<td>the new prims</td>
+</tr>
+<tr>
+<td>Normals</td>
+<td>Writes normals, smooth across soft edges and split at hard ones (by angle or an edge group), area-weighted; put it last</td>
+<td><code>normals</code></td>
+</tr>
+<tr>
+<td>Copy to Points</td>
+<td>Copies a prim onto every face or point of a group, turned along the normal (shields along a strake); a PointInstancer that follows the mesh</td>
+<td>the instancer</td>
+</tr>
+<tr>
+<td>Snap to Surface</td>
+<td>Moves points onto another mesh, to the nearest point or along a ray; each point (a plank laid on a deck) or the group as one (a rudder against a hull)</td>
+<td></td>
+</tr>
+<tr>
+<td>Rest On</td>
+<td>Moves prims up or down until their bounds' bottom rests on another prim's top (on 0 with no Onto): a prop on a table</td>
+<td>its own transform op on each prim</td>
+</tr>
+<tr>
+<td>Rest On Surface</td>
+<td>Sets prims down on the surface under them, not on its bounding box: a book on a rumpled sofa seat</td>
+<td>its own transform op on each prim</td>
+</tr>
+<tr>
+<td>Rope</td>
+<td>Hangs ropes between points on other prims as curves that sag like a chain (shrouds from a masthead to the sheer); one end to many, or pairs; follows its ends live. Curves to Mesh sweeps them into tubes</td>
+<td>the curves (Ropes)</td>
+</tr>
+<tr>
+<td>Cable</td>
+<td>Runs an electrical cable between two parts, through clips, at a fixed length: hangs and bows as a real one does and follows the parts frame by frame (a camera's USB lead down a robot arm). Round, Flat (servo lead) or Twisted wires, USB-C, Servo or Round plugs, MaterialX looks; bit-for-bit repeatable</td>
+<td>the cable's Xform (Cable)</td>
+</tr>
+<tr>
+<td>Lattice Cage</td>
+<td>A box of control points (inside ones too) fitted round a mesh or group along its own axes; its sides are point groups, so Move Points, Nudge or Deform can shape it</td>
+<td>the cage, <code>min_x</code> ... <code>max_z</code></td>
+</tr>
+<tr>
+<td>Lattice</td>
+<td>Deforms a mesh as its cage moved: Smooth (free-form, every control point blended) or Linear (each cell); live as the mesh or the cage's moves change</td>
+<td></td>
+</tr>
+<tr>
+<td>Rock</td>
+<td>Rocks, boulders, sea stacks and arches: pushes a closed mesh's surface by a 0..1 field, as a solid, so bulges merge and nothing folds through itself</td>
+<td></td>
+</tr>
+<tr>
+<td>Melt</td>
+<td>Melts scattered rocks into each other and into the ground with soft fillets; Keep Parts leaves the parts (trees) as they are and raises the ground round them; Draft melts at half the Resolution while you lay a scene out</td>
+<td>a mesh per group of touching parts, with blend weights (<code>melt</code>)</td>
+</tr>
+</tbody>
+</table>
+<p>Subdivide is for what needs points across a face: a per-point field (Edge Field, Noise
+Field) or a Scatter Points density read from one. On a model made of a few big faces every
+point is on an edge, so an Edge Field marks everything. Smooth rounds the mesh off
+(Catmull-Clark) as real points, so a scatter or a field below sees the smooth surface;
+setting the mesh's <code>subdivisionScheme</code> to <code>catmullClark</code> only smooths it when USD draws
+it, and the chunks below still see the coarse mesh.</p>
+<h2 id="melt">Melt<a class="headerlink" href="#melt" title="Permanent link">⚓︎</a></h2>
+<p>Melt joins rocks to each other and to the ground the way a signed distance field does: each
+part (a mesh, or one instance of a scatter) becomes a distance field, parts closer than Blend
+are joined by a smooth minimum, and the result is joined to the Ground over Ground Blend. The
+rocks keep their detail; only where two things meet does the shape change, and the seam gets
+a fillet.</p>
+<ul>
+<li><strong>Parts</strong> is the rock instancer (or meshes), <strong>Ground</strong> the terrain. Give the rocks an
+  instancer of their own, so plants stay out of it.</li>
+<li>Each group of touching rocks becomes one mesh under <strong>Output</strong>, with the ground's material
+  bound to it. Its parts leave the scene: an instance is dropped from its PointInstancer, a
+  mesh is hidden. The ground itself is not changed; the new mesh's edge sinks just under it.</li>
+<li><strong>Blend Primvar</strong> (<code>melt</code>) is 1 on the rock and 0 on the ground, for a material to mix rock
+  into ground by. Melted meshes have no UVs: shade them by position (triplanar).</li>
+<li><strong>Keep Parts</strong> is for trees and scanned rocks: they stay as they are, with their own
+  materials, and only the ground rises round the foot of each. Set them down on the ground
+  first.</li>
+<li><strong>Draft</strong> melts at half the Resolution, much faster, while the layout changes. Turn it off
+  for the final meshes.</li>
+<li>Moving one rock melts again only the part of its clump it reaches.</li>
+</ul>
+<h2 id="examples">Examples<a class="headerlink" href="#examples" title="Permanent link">⚓︎</a></h2>
+<p>Two example scripts build small networks to open in usdview:</p>
+<ul>
+<li><code>examples/scripts/mug_door_table.py</code>: a mug, a door with a window and a table (Select,
+  Inset, Extrude, Bevel, Boolean, Loop Cut, Group Edit).</li>
+<li><code>examples/scripts/jar_bowl_panel.py</code>: a two-handled jar, a bowl and a panel (Bridge,
+  Mirror, Solidify, Loop Cut by distance, Subdivide with Smooth).</li>
+</ul>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>USD_CHUNK_DIRS=chunks python examples/scripts/mug_door_table.py
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>usdview examples/scripts/out/showcase.usda
+</span></code></pre></div>
+<p>Each writes its networks to <code>examples/scripts/out/</code>, or to a folder you give as the first
+argument, and prints whether each mesh came out closed.</p>
+<h2 id="in-the-viewport">In the viewport<a class="headerlink" href="#in-the-viewport" title="Permanent link">⚓︎</a></h2>
+<p>The viewport tools (picking in Select and Loop Cut, the Knife Cut line, the Nudge brush) use
+the brush handle, which comes with the usdview handles (see
+<a href="../install/#gizmos-viewport-handles">Gizmos</a>). Press B in usdview with the chunk's mesh
+selected. A click, drag or stroke changes one param when you let go, so it is one undo step.</p>
+<h2 id="known-gaps">Known gaps<a class="headerlink" href="#known-gaps" title="Permanent link">⚓︎</a></h2>
+<p>Found by modelling a mug, a door with a window and a table with only these chunks
+(<code>examples/scripts/mug_door_table.py</code>), by modelling a clinker-built ship, and by using the
+tools in usdview:</p>
+<ul>
+<li><strong>Bridge and Loft work inside one mesh.</strong> Two parts in separate prims (a stem and a hull) are
+  joined by first making them one mesh (Boolean, Union).</li>
+<li><strong>Boolean leaves some triangles round a round hole.</strong> Faces it didn't touch keep their
+  shape, and so does a cut face that is still one convex piece, so Loop Cut still walks the
+  rings of quads the cut didn't reach. A face with a hole through it is split into convex
+  pieces from the Boolean's own triangles: a square hole leaves four quads, a round one
+  quads and triangles mixed (a 16-sided hole through a cube: 52 faces, 24 of them triangles).</li>
+<li><strong>Loop Cut is slow on dense meshes when Along cuts many rings.</strong> On a sphere of 51,000 faces,
+  Along Y with 2 cuts (11,776 new edges) took about 7 s; one picked ring took about 1.3 s.</li>
+<li><strong>Which end Loop Cut measures from</strong> is the picked edge's lower-numbered point, which a
+  click doesn't show; Flip turns it round. (Offset places loops by distance, and Mirrored
+  puts the same loops in from the far end, so a support loop near both ends is one chunk.)</li>
+<li><strong>Picking four corner faces by params</strong> took two Box selects and two Group Edits. In the
+  viewport it is four clicks.</li>
+<li><strong>Several brush chunks on one mesh:</strong> B uses the one nearest the view unless you select the
+  chunk in the graph first.</li>
+<li><strong>A Transform on a parent Mesh made</strong> does nothing: the parents Mesh adds have no type.
+  Move the mesh itself.</li>
+<li><strong>Lattice has no handle on each cage point.</strong> Move cage points with a Move Points on one of
+  the cage's side groups (<code>max_y</code> is the top), or pick them with Select first. Each set of
+  points moved is its own Move Points.</li>
+<li><strong>Mirror with a large Weld can double edges</strong> where the mesh runs along the mirror plane: a
+  tube cut lengthwise with Weld 0.05 keeps faces from both sides there. Keep Weld small.</li>
+<li><strong>Bevel can fold where it ends at a point with four faces</strong>, when the two edges it slides
+  along are nearly opposite (a torus 6 x 12 at angle 55 shows it): the end is a sliver
+  triangle turned over.</li>
+<li><strong>A Bridge between two patches facing odd ways can twist through itself.</strong> Patches that face
+  each other bridge cleanly.</li>
+<li><strong>A Select Box edge exactly on a face</strong> can pick that face or not after the file is reopened
+  (sliders save as 32-bit floats). Keep box edges a little off the faces.</li>
+<li><strong>Melt after a reopen:</strong> when a network opens from the cook cache, the first edit melts every
+  group once. What Melt keeps between cooks is not saved; the edits after that melt only what
+  they reach.</li>
+<li><strong>Melt can't melt a tree made of loose pieces</strong> (needle or leaf cards): it has no inside.
+  Melt leaves such a part as it is and names it in its readout. Its trunk alone melts, or use
+  Keep Parts.</li>
+</ul>
+
+
+
+
+
+
+
+  
+    
+  
+  
+    
+  
+
+
+  <aside class="md-source-file">
+    
+      
+  <span class="md-source-file__fact">
+    <span class="md-icon" title="Last update">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 13.1c-.1 0-.3.1-.4.2l-1 1 2.1 2.1 1-1c.2-.2.2-.6 0-.8l-1.3-1.3c-.1-.1-.2-.2-.4-.2m-1.9 1.8-6.1 6V23h2.1l6.1-6.1zM12.5 7v5.2l4 2.4-1 1L11 13V7zM11 21.9c-5.1-.5-9-4.8-9-9.9C2 6.5 6.5 2 12 2c5.3 0 9.6 4.1 10 9.3-.3-.1-.6-.2-1-.2s-.7.1-1 .2C19.6 7.2 16.2 4 12 4c-4.4 0-8 3.6-8 8 0 4.1 3.1 7.5 7.1 7.9l-.1.2z"/></svg>
+    </span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 17, 2026 20:11:10 UTC">December 17, 2026</span>
+  </span>
+
+    
+    
+      
+  <span class="md-source-file__fact">
+    <span class="md-icon" title="Created">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M14.47 15.08 11 13V7h1.5v5.25l3.08 1.83c-.41.28-.79.62-1.11 1m-1.39 4.84c-.36.05-.71.08-1.08.08-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8c0 .37-.03.72-.08 1.08.69.1 1.33.32 1.92.64.1-.56.16-1.13.16-1.72 0-5.5-4.5-10-10-10S2 6.5 2 12s4.47 10 10 10c.59 0 1.16-.06 1.72-.16-.32-.59-.54-1.23-.64-1.92M18 15v3h-3v2h3v3h2v-3h3v-2h-3v-3z"/></svg>
+    </span>
+    <span class="git-revision-date-localized-plugin git-revision-date-localized-plugin-date" title="December 17, 2026 20:01:31 UTC">December 17, 2026</span>
+  </span>
+
+    
+    
+    
+  </aside>
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+  <script>var tabs=__md_get("__tabs");if(Array.isArray(tabs))e:for(var set of document.querySelectorAll(".tabbed-set")){var labels=set.querySelector(".tabbed-labels");for(var tab of tabs)for(var label of labels.getElementsByTagName("label"))if(label.innerText.trim()===tab){var input=document.getElementById(label.htmlFor);input.checked=!0;continue e}}</script>
+
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.top", "navigation.sections", "navigation.expand", "navigation.path", "toc.integrate", "search.suggest", "search.highlight", "content.tabs.link", "content.code.annotation", "content.code.copy"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": {"provider": "mike"}}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>
