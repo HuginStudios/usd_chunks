@@ -45,7 +45,7 @@ Three files in `chunks/modelling/` are not chunks (they have no `main()`):
   groups and holes through an edit, and the selection text above.
 - `shapes.py` is the outline language Profile Solid, Revolve, Sweep and Loft read
   (`rect(0.4, 0.3, r=0.02) - circle(0.05)`).
-- `solid_field.py` is Rock's signed distance field and surface rebuild.
+- `solid_field.py` is the signed distance fields and surface rebuild Rock and Melt share.
 
 Each chunk loads them by path, because only the top `chunks` folder is on `sys.path`.
 
@@ -54,8 +54,8 @@ Each chunk loads them by path, because only the top `chunks` folder is on `sys.p
 Most of them need only numpy, and some scipy. Boolean, and the outline language's shapes
 (`rect(...)`, `circle(...)`, joined with `+`, `-` and `&`) in Profile Solid, Sweep and Loft,
 need [manifold3d](https://pypi.org/project/manifold3d/); a plain corner list does not. Rock
-needs [scikit-image](https://pypi.org/project/scikit-image/). Each chunk lists what it needs in
-its `requirements`, and usdview asks before installing it (see
+and Melt need [scikit-image](https://pypi.org/project/scikit-image/). Each chunk lists what it
+needs in its `requirements`, and usdview asks before installing it (see
 [Chunk requirements](chunk-requirements.md)).
 
 ## The chunks
@@ -99,6 +99,7 @@ its `requirements`, and usdview asks before installing it (see
 | Lattice Cage | A box of control points (inside ones too) fitted round a mesh or group along its own axes; its sides are point groups, so Move Points, Nudge or Deform can shape it | the cage, `min_x` ... `max_z` |
 | Lattice | Deforms a mesh as its cage moved: Smooth (free-form, every control point blended) or Linear (each cell); live as the mesh or the cage's moves change | |
 | Rock | Rocks, boulders, sea stacks and arches: pushes a closed mesh's surface by a 0..1 field, as a solid, so bulges merge and nothing folds through itself | |
+| Melt | Melts scattered rocks into each other and into the ground with soft fillets; Keep Parts leaves the parts (trees) as they are and raises the ground round them; Draft melts at half the Resolution while you lay a scene out | a mesh per group of touching parts, with blend weights (`melt`) |
 
 Subdivide is for what needs points across a face: a per-point field (Edge Field, Noise
 Field) or a Scatter Points density read from one. On a model made of a few big faces every
@@ -106,6 +107,28 @@ point is on an edge, so an Edge Field marks everything. Smooth rounds the mesh o
 (Catmull-Clark) as real points, so a scatter or a field below sees the smooth surface;
 setting the mesh's `subdivisionScheme` to `catmullClark` only smooths it when USD draws
 it, and the chunks below still see the coarse mesh.
+
+## Melt
+
+Melt joins rocks to each other and to the ground the way a signed distance field does: each
+part (a mesh, or one instance of a scatter) becomes a distance field, parts closer than Blend
+are joined by a smooth minimum, and the result is joined to the Ground over Ground Blend. The
+rocks keep their detail; only where two things meet does the shape change, and the seam gets
+a fillet.
+
+- **Parts** is the rock instancer (or meshes), **Ground** the terrain. Give the rocks an
+  instancer of their own, so plants stay out of it.
+- Each group of touching rocks becomes one mesh under **Output**, with the ground's material
+  bound to it. Its parts leave the scene: an instance is dropped from its PointInstancer, a
+  mesh is hidden. The ground itself is not changed; the new mesh's edge sinks just under it.
+- **Blend Primvar** (`melt`) is 1 on the rock and 0 on the ground, for a material to mix rock
+  into ground by. Melted meshes have no UVs: shade them by position (triplanar).
+- **Keep Parts** is for trees and scanned rocks: they stay as they are, with their own
+  materials, and only the ground rises round the foot of each. Set them down on the ground
+  first.
+- **Draft** melts at half the Resolution, much faster, while the layout changes. Turn it off
+  for the final meshes.
+- Moving one rock melts again only the part of its clump it reaches.
 
 ## Examples
 
@@ -167,3 +190,9 @@ tools in usdview:
   each other bridge cleanly.
 - **A Select Box edge exactly on a face** can pick that face or not after the file is reopened
   (sliders save as 32-bit floats). Keep box edges a little off the faces.
+- **Melt after a reopen:** when a network opens from the cook cache, the first edit melts every
+  group once. What Melt keeps between cooks is not saved; the edits after that melt only what
+  they reach.
+- **Melt can't melt a tree made of loose pieces** (needle or leaf cards): it has no inside.
+  Melt leaves such a part as it is and names it in its readout. Its trunk alone melts, or use
+  Keep Parts.
