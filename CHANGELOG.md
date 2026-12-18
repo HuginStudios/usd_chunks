@@ -11,6 +11,12 @@ This file starts with the first release; development before that is in the commi
 
 ### Added
 
+- Hair and fur chunks, in `chunks/groom/`: Groom Guides grows guide strands on a surface,
+  styled by key guides you drag in the viewport; Groom Hair fills in dense hair between them
+  in three layers (undercoat, main coat, guard hairs), with a preview share and camera level
+  of detail; Groom Clump, Groom Bend, Groom Curl and Groom Frizz shape it, stacked in any
+  order; Groom Look colours it with MaterialX's `chiang_hair_bsdf`. All of it is plain USD
+  `BasisCurves`. See `docs/groom.md`.
 - Edit Instances chunk: moves, turns, sizes or removes single instances of a scatter by hand.
   Put it after Scatter Points; with it selected, press B in usdview's viewport and click an
   instance to get a row and a handle to drag it by. An edit finds its instance by where the
