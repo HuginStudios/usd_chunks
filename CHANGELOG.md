@@ -17,6 +17,11 @@ This file starts with the first release; development before that is in the commi
   of detail; Groom Clump, Groom Bend, Groom Curl and Groom Frizz shape it, stacked in any
   order; Groom Look colours it with MaterialX's `chiang_hair_bsdf`. All of it is plain USD
   `BasisCurves`. See `docs/groom.md`.
+- Edit Instances chunk: moves, turns, sizes or removes single instances of a scatter by hand.
+  Put it after Scatter Points; with it selected, press B in usdview's viewport and click an
+  instance to get a row and a handle to drag it by. An edit finds its instance by where the
+  scatter put it, not by number, so a new seed never hands it to another one. See
+  `docs/edit-instances.md`.
 - A chunk can react to a simulation below it, frame by frame: a module with
   `reacts_to_solver=True` in its config, or a `reacts_to_solver(node)` hook, is cooked at each
   frame as the RBD Solver steps an articulation with a motor (not when it settles), and reads
@@ -119,6 +124,22 @@ This file starts with the first release; development before that is in the commi
   `Chunk.list.<row>.param=value`, rows counted from 0
   (`Label.labels.0.label_values=chair`, `Scatter.prototypes.1.proto_path=/bush`). A row past
   the end grows the list, as `scene.set` does.
+- Modelling chunks, to model a mesh step by step in the network: Select, Group Edit and
+  Delete pick and combine groups of faces, points or edges; Move Points, Nudge, Edit Mesh,
+  Extrude, Inset, Knife Cut, Loop Cut, Boolean, Bevel, Deform, Displace, Subdivide, Mirror,
+  Bridge, Solidify, Separate, Normals and UV Project edit it; Profile Solid, Revolve, Sweep,
+  Loft, Rounded Box, Superellipsoid and Boxes make solids; Copy to Points, Snap to Surface,
+  Rest On, Rest On Surface, Rope, Cable, Lattice Cage, Lattice and Rock place, hang and shape
+  things. Groups follow the edits below them, and every box that takes a group takes
+  selection text too (`faces 0-11`, `* ^top`). See `docs/modelling.md`, with its known gaps,
+  and `examples/scripts/mug_door_table.py` and `jar_bowl_panel.py`. Boolean and the outline
+  language's shapes need manifold3d, and Rock scikit-image; each chunk asks for what it needs.
+- Melt: melts scattered rocks into each other and into the ground with soft fillets, through
+  signed distance fields. Each group of touching rocks becomes one mesh with the ground's
+  material and a `melt` primvar (1 on the rock, 0 on the ground) to mix materials by. Keep
+  Parts leaves trees and scanned rocks as they are and raises the ground round each foot;
+  Draft melts at half the Resolution while a scene is laid out. Moving one rock melts again
+  only what it reaches. Needs scipy and scikit-image. See "Melt" in `docs/modelling.md`.
 
 ### Changed
 
@@ -224,6 +245,41 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A network with an AMD MaterialX Library chunk opens with no cached material catalog
+  when the library can't be reached (offline, in the browser editor, or when its server
+  refuses the request): the chunk says "Catalog lookup failed" in its status instead of
+  failing the cook, which stopped `Scene.open`.
+- A chunk saved inside a chunk that can't load (its module is missing, or needs a package
+  not installed yet) stays where the file put it. Opening such a network in usdview or the
+  browser editor gave each one a new, unwired copy in the graph above, which was blocked.
+- Render Product no longer warns that a Windows path such as `C:/renders/beauty.png` is
+  relative when the network is opened in the browser editor, on Linux or on macOS.
+- A group with no Output or View inside cooks again when its last chunk is also wired
+  straight to a chunk outside it, as networks saved before Ctrl+G dropped crossing wires can
+  be. That wire made the last chunk look taken, so the group had no end, handed on nothing,
+  and every chunk in it stayed held: the living-room demo drew no bowl or apples in usdview,
+  and in the browser editor nothing at all.
+- A cook read back from the cook cache or the open cache defines the parents of its prims as a
+  cook would. Its `/World` was a `def` or an `over` by what else was defined where it was
+  cooked, so two Meshes under one parent, read back in the other order, left one rock with
+  only an `over` above it. It was not in the scene, and the Transform below it was blocked:
+  "/World/rocks/a is made by Mesh1, which isn't wired above Transform".
+- A new node not yet wired in shows the params its menu picks: a Mesh switched from Cube to
+  Grid kept showing the Cube's params, in usdview and in the browser editor. A node held
+  until it is wired is blocked, which dropped its params' notices, and muted once the graph
+  recooks, which skipped its callbacks. The param widgets now set a held node's values with
+  `set_param_visibly` (moved to `chunk_notice`; `engine.set_param_visibly` still works), and
+  Mesh's show/hide callback runs `without_edit_context`, so a muted Mesh runs it too.
+- A reopened Mesh (Cube, Sphere, Torus, Cone, Tube, Grid, Ground, Plane) shows its shape's
+  params again. One whose cook took 50 ms or more (a dense torus, or any shape on a busy
+  machine) was read back from the cook cache on reopen and showed none of them.
+- A network built in `chunk.change_block()` no longer blocks a Transform below a Mesh that was
+  made after another branch but merged before it. The Mesh's first cook saw that branch
+  define `/World` and wrote only an `over "World"`, so the Transform, which doesn't see that
+  branch, found the rock undefined: "/World/rocks/b is made by A, which isn't wired above
+  MoveB". A first cook now writes `def` for a parent that only a branch it doesn't see defines.
+  A later cook that sees another branch define the parent keeps the `def` and doesn't count it
+  as a change, so the first edit after merging doesn't recook everything under `/World`.
 - Picking a chunk that can't load (a library this Python lacks, an error in its module) now says
   why in the Flet, ImGui, Blender and web editors, instead of creating nothing without a word.
   The log names the module too, where it said "Could not load module None".

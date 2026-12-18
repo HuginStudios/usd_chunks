@@ -69,3 +69,19 @@ def test_a_group_hands_on_its_output_before_a_saved_view() -> None:
             view = scene.set_view(a)
         assert chunk_stage.graph_driver(stage, scene, group) == (view, False), "shown: the saved View"
         assert chunk_stage.graph_driver(stage, scene, group, deliver=True) == (output, False), "handed on: the Output"
+
+
+def test_a_group_ends_at_its_last_chunk_when_a_chunk_outside_also_takes_it() -> None:
+    """A wire from a group's last chunk straight to a chunk outside it (as a scene saved before
+    Ctrl+G dropped crossing wires has) made that chunk look taken, so the group had no end:
+    it handed on nothing, and everything in it stayed held (a living room's bowl and apples
+    were missing, in usdview and the browser editor)."""
+    with Scene() as scene:
+        stage = scene.get_stage()
+        with scene.create.chunkgroup(name="grp") as group:
+            a = scene.create.prim(primpath_location="/World/a", name="a")
+            b = scene.create.prim(a, primpath_location="/World/b", name="b")
+        scene.create.prim(b, primpath_location="/World/c", name="outside")
+
+        assert chunk_stage.exec_tails(stage, scene, group) == [b]
+        assert chunk_stage.graph_driver(stage, scene, group, deliver=True) == (b, True)

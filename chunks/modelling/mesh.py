@@ -1,6 +1,6 @@
 from __future__ import annotations
 from pxr import Usd, UsdGeom, Sdf, Vt
-from usd_chunks import chunk, chunk_utils
+from usd_chunks import chunk, chunk_notice, chunk_utils
 import itertools
 import logging
 import numpy as np
@@ -477,6 +477,7 @@ def build_sphere(stage, name, dimx, dimy, radius, pos=(0, 0, 0)):
     return mesh
 
 
+@chunk_notice.without_edit_context  # authors nothing: runs on a Mesh not wired in yet (muted) too
 def menu_changed(owner: chunk.Chunk, notice, sender: chunk.ChunkParamBase):
     """Show the picked shape's params and hide the rest. The build is execute()'s.
 
@@ -491,6 +492,15 @@ def menu_changed(owner: chunk.Chunk, notice, sender: chunk.ChunkParamBase):
             g.unset_state(chunk.ChunkFlags.State.HIDDEN | chunk.ChunkFlags.State.DISABLED)
         else:
             g.set_state(chunk.ChunkFlags.State.HIDDEN | chunk.ChunkFlags.State.DISABLED)
+
+
+def _loaded(owner: chunk.Chunk, notice, sender) -> None:
+    """Show the saved shape's params on reopen. A restored mesh_type sends no change, and a
+    cook read back from the cook cache (a Mesh cook that took 50 ms or more is kept there)
+    never runs execute(), so neither shows them and every shape group stays hidden."""
+    menu = owner.get_param("mesh_type", chunk.is_param_t(str))
+    if menu is not None:
+        menu_changed(owner, notice, menu)
 
 
 def add_texture(prim: Usd.Prim, texture_file: str | None = None):
@@ -560,8 +570,9 @@ def execute(node: chunk.Chunk) -> None:
     "cube1"), so each recook cleared the shape the callback had made. Every param change
     cooks the chunk anyway, from an empty layer, so the build lives here alone.
 
-    menu_changed's hidden/disabled bookkeeping is reapplied first: mesh_type's restored value
-    on load sends no change, and the panel should show the shape that is built.
+    menu_changed's hidden/disabled bookkeeping is reapplied first, so the panel shows the
+    shape that is built. Not enough on reopen: a cook read back from a cache never gets here,
+    which is what _loaded is for.
     """
     menu = node.get_param("mesh_type", chunk.is_param_t(str))
     if menu is None:
@@ -659,6 +670,7 @@ def main():
     chunk_api = chunk.Chunk("Mesh")
     chunk_api.add_params([path, menu, cube_group, sphere_group, torus_group, cone_group, tube_group, grid_group])
     chunk_api.add_callback(menu_changed, sender=menu)
+    chunk_api.add_callback(_loaded, notice_alias=chunk.ChunkNoticeAlias.CHUNK_LOADED)
 
     return chunk_api
 

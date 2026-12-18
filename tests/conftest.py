@@ -7,6 +7,7 @@ import sys
 import tempfile
 
 import pytest
+from usd_chunks import cook_cache
 from usd_chunks.chunk_registry import ChunkLayerManager, ChunkRegistry
 
 import chunk_stubs
@@ -99,6 +100,19 @@ def qapp():
     if QtWidgets is None:
         pytest.skip("PySide6 is not installed")
     return QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+
+@pytest.fixture
+def cooks_not_read_back(monkeypatch):
+    """Turn the cook cache off, so every cook runs its module.
+
+    For a test of what a cook looks up, or of L, which moves a chunk by it. Mesh and Scatter
+    Points declare cache_cook: a cook of one slower than cook_cache._MIN_COOK_S, as any is
+    on a busy machine, is stored, and the next cook with the same params reads it back --
+    a reopen in the same test, or the same test in a later run. What a result read back
+    looked up is not known (skip_cook.restored), so such a test failed now and then.
+    """
+    monkeypatch.setenv(cook_cache.ENV, "0")
 
 
 @pytest.fixture(autouse=True)

@@ -35,7 +35,7 @@ from pxr import Gf, Sdf, Usd
 
 from usd_chunks import chunk_core as core
 from usd_chunks import chunk_utils
-from usd_chunks import chunk_naming, chunk_registry
+from usd_chunks import chunk_naming, chunk_notice, chunk_registry
 from usd_chunks.chunk_flags import ChunkFlags
 from usd_chunks.graph import backdrops
 from usd_chunks.graph import layout as chunk_graph_layout
@@ -670,39 +670,9 @@ def _clear_connections(stage: Usd.Stage, attr: Usd.Attribute) -> None:
                 attr.ClearConnections()
 
 
-def set_param_visibly(chunk_obj, param, value) -> None:
-    """Set a param's value so its widget hears about it, even on a blocked chunk.
-
-    A chunk created by dropping a wire into empty space is blocked the moment it is made
-    (view-driven execution: nothing is wired to it yet), and a blocked chunk suppresses its
-    own param notices -- so a deferred connect could author the expression, have it resolve
-    correctly, and still leave the field on the node showing nothing at all.
-
-    Unblocking for the write is what makes the widget update, and `_executing` is what keeps
-    that from running the module: set_blocked suppresses per-param VALUE_CHANGED notices as
-    well as execution, while _executing suppresses only chunk_notice's reserved
-    module.execute() dispatch.
-
-    Args:
-        chunk_obj: The chunk that owns `param`.
-        param: The param to set.
-        value: The new value.
-    """
-    # getattr, not a bare call: in Qt this only ever saw a real ChunkBase, but connect()
-    # is handed whatever the caller's chunk dict holds. An object that cannot be blocked
-    # does not need any of the dance below.
-    is_blocked = getattr(chunk_obj, "is_blocked", None)
-    if not callable(is_blocked) or not is_blocked():
-        param.value = value
-        return
-    prev_executing = getattr(chunk_obj, "_executing", False)
-    chunk_obj._executing = True
-    chunk_obj.set_blocked(False)
-    try:
-        param.value = value
-    finally:
-        chunk_obj.set_blocked(True)
-        chunk_obj._executing = prev_executing
+# Lives in chunk_notice, where the shared param widget (chunk_widget_api) can reach it
+# too; the graph's callers keep this name.
+set_param_visibly = chunk_notice.set_param_visibly
 
 
 def is_list_row(param) -> bool:

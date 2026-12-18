@@ -70,6 +70,120 @@ def define_ancestors(layer: Sdf.Layer, defined_elsewhere=None) -> int:
     return len(todo)
 
 
+def settle_ancestors(layer: Sdf.Layer, defined_elsewhere) -> int:
+    """Give each untyped prim above one this layer defines the specifier a Define gives it now.
+
+    A cook's DefinePrim writes `def` for a parent nothing defines yet and only an `over` for
+    one something does, so the same cook writes `def "World"` or `over "World"` by what else
+    was there. A layer put back where other things are defined -- a cook read back from the
+    cook cache -- carries the answer from where it was made: an `over` where nothing defines
+    /World now leaves every prim under it undefined, and a `def` where something does is not
+    what a cook writes there. Each such parent becomes `def` where defined_elsewhere(path)
+    says nothing else defines it, and `over` where something does.
+
+    Only untyped prims are settled, and only those with a `def` under them: a typed prim is
+    the cook's own and is not walked into, an `over` with no `def` under it is an override,
+    and a class is left as it is, with what is under it.
+
+    Args:
+        layer (Sdf.Layer): The layer to settle -- read back, before it reaches a stage
+        defined_elsewhere (callable): path -> bool, True when something but layer defines
+            the prim at path. Asked with variant selections stripped.
+
+    Returns:
+        int: how many specs were changed
+    """
+    parents: list = []
+
+    def defines_under(spec) -> bool:
+        """Whether a `def` is under spec; the untyped prims above one go in parents.
+
+        Kept to what an answer needs, as it runs on every read-back: a typed child is asked
+        only its specifier, and only until a `def` is found; an untyped one is walked into.
+        """
+        found = False
+        for children in _child_lists(spec):
+            for child in children:
+                if child.typeName:
+                    found = found or child.specifier == Sdf.SpecifierDef
+                    continue
+                specifier = child.specifier
+                if specifier == Sdf.SpecifierClass:
+                    continue
+                if defines_under(child):
+                    parents.append(child)
+                    found = True
+                else:
+                    found = found or specifier == Sdf.SpecifierDef
+        return found
+
+    for root in layer.rootPrims:
+        if not root.typeName and root.specifier != Sdf.SpecifierClass and defines_under(root):
+            parents.append(root)
+    # Asked before anything changes: defined_elsewhere may read a stage.
+    wanted = {
+        spec.path: Sdf.SpecifierOver if defined_elsewhere(spec.path.StripAllVariantSelections())
+        else Sdf.SpecifierDef
+        for spec in parents
+    }
+    todo = [spec for spec in parents if spec.specifier != wanted[spec.path]]
+    if todo:
+        with Sdf.ChangeBlock():
+            for spec in todo:
+                spec.specifier = wanted[spec.path]
+    return len(todo)
+
+
+def _child_lists(spec):
+    """spec's prim children, and those of each of its variants; the proxies opened only when
+    there is something in them, which costs a fraction of walking an empty one."""
+    if spec.nameChildren:
+        yield spec.nameChildren
+    if spec.variantSets:
+        for vset in spec.variantSets:
+            for variant in vset.variants:
+                yield variant.primSpec.nameChildren
+
+
+def define_parents(layer: Sdf.Layer, paths) -> int:
+    """Make `def` each untyped `over` at paths that has a `def` under it.
+
+    define_ancestors for the few parents a caller has already picked, without walking the
+    layer: a cook's first `def` under a parent is found in a step or two. An `over` with no
+    `def` under it overrides someone else's prims and stays one; so does a typed prim, and
+    what is under a class.
+
+    Args:
+        layer (Sdf.Layer): The layer to change -- a chunk's own
+        paths (iterable of Sdf.Path): The parents to make `def`
+
+    Returns:
+        int: how many specs were changed
+    """
+    todo = [spec for path in paths
+            if (spec := layer.GetPrimAtPath(path)) is not None and not spec.typeName
+            and spec.specifier == Sdf.SpecifierOver and _defines_under(spec)]
+    if todo:
+        with Sdf.ChangeBlock():
+            for spec in todo:
+                spec.specifier = Sdf.SpecifierDef
+    return len(todo)
+
+
+def _defines_under(spec) -> bool:
+    """Whether a `def` is anywhere under spec, its variants too; it stops at the first."""
+    todo = [spec]
+    while todo:
+        for children in _child_lists(todo.pop()):
+            for child in children:
+                specifier = child.specifier
+                if specifier == Sdf.SpecifierDef:
+                    return True
+                if specifier != Sdf.SpecifierClass:
+                    todo.append(child)
+    return False
+
+
 def broken_property_specs(layer: Sdf.Layer) -> list[Sdf.Path]:
     """Property paths this layer lists but holds no usable spec for.
 

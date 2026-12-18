@@ -38,6 +38,7 @@ the network can't show, change or rebuild.
 - `height_field`: a density from height: trees below a tree line, nothing on the peaks. Its `subset` gives the band its own material (a sandy shore, rocky tops).
 - `edge_field`: a density from sharp edges (`find` Outer Edges) or inner corners (Inner Corners): chips and rubble along a building's edges, dirt in its corners, worn paint read in a material. Needs a mesh with divisions.
 - `scatter_brush`: paint where `scatter_points` (or `vine`) may place, by hand.
+- `edit_instances`: fix single instances of a scatter by hand: move, turn, size or remove one (B and a click in the viewport, or rows of `at_x/y/z` from a script). Put it after `scatter_points`. An edit finds its instance by place, so a new seed never moves it to another one.
 - `merge_instancers`: join PointInstancers that share assets, so a renderer builds each asset once.
 - `points_to_instancer`: animated Points (dust, sparks, a particle bake) as instanced meshes, for renderers that draw no Points.
 
@@ -54,6 +55,49 @@ the network can't show, change or rebuild.
 - `groom_look`: colour the hair with a hair material: melanin or any colour, shades, stripes or patches. Put it last.
 - `trails`: a curve through every position a point has had over time (motion paths, streaks).
 - `curves_to_mesh`: curves (vines, hair, trails) as tube meshes with UVs, so they take a real material.
+
+## Model a mesh step by step
+
+Most of these read and write named groups of faces, points or edges (`top`, `faces 0-11`, `* ^top`),
+so a later step finds what an earlier one made; see `docs/modelling.md`. Model with them before you
+stack boxes.
+
+- `rounded_box`: a box with rounded edges and corners (a phone, a cushion); Pillow bulges its faces. Groups `top`, `front` ...
+- `superellipsoid`: one mesh that becomes a sphere, a cube, a cylinder, a pillow, an octahedron or a star.
+- `boxes`: many boxes in one chunk, a row each, from corners: cabinet boards, shelf units, stair treads.
+- `profile_solid`: a closed solid from a 2D outline pushed Depth thick: a side view (a bracket, a boom's side); concave is fine.
+- `revolve`: a 2D profile turned about Y, like a lathe: a vase, a jar, a bowl, a wheel.
+- `sweep`: a section swept along a path into a solid: a handle, a bent pipe, a spring, a moulding.
+- `loft`: a solid through cross-sections: a knife blade, a guitar neck, a boat hull.
+- `rock`: shapes a closed mesh into a rock, boulder, sea stack or arch by a 0..1 field (`noise_field` Fractal); bulges merge, nothing folds through itself.
+- `melt`: melts scattered rocks into each other and into the ground with soft fillets; each touching group becomes one mesh. Keep Parts leaves trees as they are and raises the ground round each foot.
+- `select_elements`: a named group of faces, points or edges, by click, numbers, box, sphere, facing or field. The first step of most edits.
+- `group_edit`: a group from other groups: add, subtract, intersect, invert, grow or shrink.
+- `extrude`: pushes a group of faces out along their normals, as one region or each face; names the top and side faces.
+- `inset`: shrinks faces inward with a border ring: the start of a window, a panel or a recess.
+- `bevel`: rounds or chamfers edges with a width and segments; Along keeps the edges along one axis.
+- `loop_cut`: edge loops round a ring of quads, at a set position; Along cuts every ring one way (support loops before `subdivide`).
+- `knife_cut`: new edges along a line drawn in the viewport.
+- `subdivide`: splits faces into smaller quads, keeping the shape or smoothing it (Catmull-Clark), so a field or a scatter has points across each face.
+- `boolean`: union, difference (a hole) or intersect with one cutter or several, as one closed solid.
+- `bridge`: a tube of quads between two patches of faces: a handle, a strut, a tunnel.
+- `mirror`: model one half and the other follows, welded down the middle.
+- `solidify`: gives a surface thickness: a sheet becomes a plate, a closed mesh a hollow shell.
+- `delete_elements`: deletes a group of faces, keeps only that group, or hides it as holes.
+- `separate`: splits a group of faces, or each loose piece, into a mesh prim of its own.
+- `normals`: smooth normals across soft edges, split at hard ones, by angle or group.
+- `uv_project`: box, planar, cylinder or sphere UVs on a group of faces.
+- `deform`: bends, twists or tapers a mesh along an axis, within a range of its height.
+- `displace`: pushes points by noise or a wave: boulder lumps, bark, fabric creases, folds.
+- `move_points`: moves, turns, scales or pushes a group of points along their normals, with a soft falloff.
+- `nudge`: a sculpting brush: push, pull and smooth points.
+- `edit_mesh`: hand edits as a stack of steps (move, extrude, delete, loop cut), for what no group describes.
+- `lattice_cage` / `lattice`: a cage of control points round a mesh, then the mesh deformed smoothly as the cage's points move.
+- `snap_to_surface`: snaps a mesh's points onto another mesh, nearest point or along a ray.
+- `copy_to_points`: copies a prim onto every face or point of a group, turned to face out (bolts, studs, handles).
+- `rest_on`: moves prims up or down until their bounds sit on another prim's top.
+- `rest_on_surface`: sets each prim down on the actual surface under it (a book on a rumpled sofa), not on its bounds.
+- `rope` / `cable`: a sagging rope between points on other prims, as curves; a cable between two parts that follows them as they move.
 
 ## Modelling tools
 
