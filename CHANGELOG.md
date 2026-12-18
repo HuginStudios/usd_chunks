@@ -222,6 +222,9 @@ This file starts with the first release; development before that is in the commi
   when the library can't be reached (offline, in the browser editor, or when its server
   refuses the request): the chunk says "Catalog lookup failed" in its status instead of
   failing the cook, which stopped `Scene.open`.
+- A chunk saved inside a chunk that can't load (its module is missing, or needs a package
+  not installed yet) stays where the file put it. Opening such a network in usdview or the
+  browser editor gave each one a new, unwired copy in the graph above, which was blocked.
 - Render Product no longer warns that a Windows path such as `C:/renders/beauty.png` is
   relative when the network is opened in the browser editor, on Linux or on macOS.
 - A group with no Output or View inside cooks again when its last chunk is also wired
