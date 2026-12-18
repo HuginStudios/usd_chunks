@@ -8339,6 +8339,10 @@ def _load_chunks(
     # after the file they came from.
     network_homes: set[str] = set()
     changed_code: dict[str, dict[str, int]] = {}  # chunkType -> {saved hash: prim count}
+    # Chunk prims that load as no chunk: no module registers their type, or it failed to
+    # load (a package missing). A chunk saved inside one stays where the file put it; see
+    # _add_prim_mods.
+    unloaded: set[str] = set()
     for prim in (stage.Traverse(_LOAD_INCLUDE_INACTIVE) if prims is None else prims):
         # The /chunks scope is structural, not a chunk: it holds the graph but is not one.
         # It is typed Scope, so it must be recognised here explicitly: with the saved
@@ -8373,6 +8377,7 @@ def _load_chunks(
                 "load_chunks: %s wants chunk type %r, but no module registers it "
                 "(missing/renamed/not on USD_CHUNK_DIRS?) -- loading as an empty placeholder",
                 prim.GetPath(), chunk_type)
+            unloaded.add(str(prim.GetPath()))
             continue
         if chunk_utils.module_changed_since_cook(prim, mod):
             saved = chunk_utils.recorded_module_hash(prim)
@@ -8504,10 +8509,20 @@ def _load_chunks(
                 # below cooks, so the walk waits for the end of this block and runs once.
                 with chunk_scheduler.deferred_dirty():
                     for prim, mod in prim_mods:
+                        # Inside a chunk that did not load, a chunk stays unloaded with it.
+                        # Walking past that chunk to the next group up gave it a new home:
+                        # it authored a fresh prim in the graph above, unwired, and blocked
+                        # (an AMD MaterialX Library whose package was still installing left
+                        # its Reference and BindMaterial in the network around it). It loads
+                        # with its host once the host can, on the next reload.
                         # Walk up the prim's parent chain to find the nearest loaded ChunkGroup.
                         ancestor_group = None
+                        inside_unloaded = False
                         p = prim.GetParent()
                         while p and not p.IsPseudoRoot():
+                            if str(p.GetPath()) in unloaded:
+                                inside_unloaded = True
+                                break
                             # This pass's groups first, then the live scene: a host chunk
                             # loaded earlier (or made live) whose children are arriving now.
                             g = (group_chunk_by_path.get(str(p.GetPath()))
@@ -8516,6 +8531,9 @@ def _load_chunks(
                                 ancestor_group = g
                                 break
                             p = p.GetParent()
+                        if inside_unloaded:
+                            unloaded.add(str(prim.GetPath()))
+                            continue
 
                         # A chunk prim carrying a reference arc with Chunk children is a host
                         # (host_network): the arc is in the file, so the children are already
@@ -8526,6 +8544,8 @@ def _load_chunks(
                             for child in prim.GetFilteredChildren(_LOAD_INCLUDE_INACTIVE)
                         )
                         chunks = mod.create() if mod.loaded else mod.load()
+                        if not chunks:
+                            unloaded.add(str(prim.GetPath()))
                         for c in chunks:
                             if hosts and not c.has_flag(ChunkFlags.GroupFlags.CONTEXT):
                                 for flag in (ChunkFlags.GroupFlags.CONTEXT,
