@@ -9,6 +9,16 @@ This file starts with the first release; development before that is in the commi
 
 ## [Unreleased]
 
+### Added
+
+- Write To Disk on the RBD Solver and the Particle Solver: the bake is written to a file
+  beside the scene (`bakes/<chunk name>.usdc`, or Bake File), and opening the scene plays it
+  instead of simulating, also where MuJoCo or taichi isn't installed, such as the browser
+  editor. When the solver's inputs have changed since, the readout says so and the file
+  still plays until the next Run. Saving the scene writes the bake beside it. Chunk authors
+  get the same through `sim_bake.add_disk_params`, `sim_bake.landed` and `sim_bake.load`.
+  See `docs/breakage.md`.
+
 ## [1.0.0] - 2026-12-18
 
 ### Added

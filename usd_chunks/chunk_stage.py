@@ -9234,6 +9234,22 @@ def _prune_over_only(spec) -> bool:
     return has_def
 
 
+#: Called after export_chunks writes a network: see after_save.
+_after_save: list[Callable] = []
+
+
+def after_save(fn: Callable) -> None:
+    """Call fn(chunks, folder) each time a network is saved, with its chunks and the folder of
+    the file written: for what is kept beside it, such as a solver's bake (sim_bake).
+
+    A hook rather than an import, so saving does not load what the hook needs (sim_bake
+    imports Qt where it can, and this module stays toolkit-free). Added once however often
+    it is asked.
+    """
+    if fn not in _after_save:
+        _after_save.append(fn)
+
+
 def export_chunks(
     scene: chunk_scene.SceneSender, path: str | Path, relative_paths: bool | None = None,
 ) -> None:
@@ -9255,7 +9271,8 @@ def export_chunks(
     Only chunk prims themselves are copied -- reopening regenerates everything a chunk
     drives by re-running load_chunks' cook pass, not by replaying a content snapshot.
     Content that isn't reproduced by re-execution (an RBD Solver's bake) or that never
-    went through a chunk at all does not round-trip through this.
+    went through a chunk at all does not round-trip through this -- except a solver's bake
+    with Write To Disk on, which is written beside the file (after_save, sim_bake).
 
     The stage's up-axis and units are stamped onto the file as well. Sdf.CopySpec copies
     prim specs and nothing else, and those two are not prim data: they are stage
@@ -9289,6 +9306,13 @@ def export_chunks(
     dst = saved_layer(scene, path, relative_paths)
     dst.Export(str(path))
     _reload_cached_layer(path)
+    # What is kept beside the file, such as a solver's bake with Write To Disk on (sim_bake).
+    folder = os.path.dirname(os.path.abspath(str(path)))
+    for hook in list(_after_save):
+        try:
+            hook(scene.get_chunks(), folder)
+        except Exception:  # noqa: BLE001 - the network is saved; what goes beside it reports
+            logger.exception("Writing beside the saved network failed")
     # Each chunk's result, kept for the next open of this file (open_cache).
     saved = Sdf.Layer.FindOrOpen(str(path))
     if saved is not None:

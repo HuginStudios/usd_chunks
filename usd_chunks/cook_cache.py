@@ -529,7 +529,7 @@ def _key(chunk, module, files_as_named: bool = True) -> str | None:
     for param in _value_params(chunk):
         if param.name == TOGGLE or _is_output(param):
             continue
-        value = param.value if files_as_named else _stored_value(param)
+        value = param.value if files_as_named else stored_value(param)
         stat = _file_stat(value, root) if isinstance(value, str) and value else None
         if stat is not None and not files_as_named:
             # The files a USD file brings in, and theirs, as well: they compose into it.
@@ -586,7 +586,7 @@ def file_tree_stat(path: str) -> tuple:
     return tuple(sorted(found.items()))
 
 
-def _stored_value(param) -> Any:
+def stored_value(param) -> Any:
     """A param's value as the saved file will hold it: see input_key."""
     raw = getattr(param, "raw_value", None)
     if isinstance(raw, str):  # a string as written, or a wired param's expression

@@ -35,10 +35,17 @@ how long the chunk's last wait took, which is the estimate a bar of steps cannot
 The bake's layer: promote() puts it in front of the chunk layers that authored the same prims,
 so the baked samples win, and keep() / restore() carry a bake across the framework's
 clear-before-cook, since a bake is too expensive to redo on every cook.
+
+The bake on disk: a solver's Write To Disk (add_disk_params) keeps its bake in a file beside
+the scene as well, so the scene opens with its animation where the solver cannot run.
+landed() writes it when a Run's bake lands, write_bakes() when the scene is saved, and load()
+reads it back on the solver's first cook, saying when its inputs have changed since
+(disk_key, in the file's customLayerData).
 """
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import hashlib
 import importlib.util
@@ -54,9 +61,10 @@ import time
 from collections.abc import Callable, Generator
 from pathlib import Path
 
-from pxr import Sdf, Usd, UsdGeom
+from pxr import Sdf, Tf, Usd, UsdGeom
 
-from usd_chunks import chunk_cook, chunk_registry, cook_cache
+from usd_chunks import asset_paths, chunk, chunk_cook, chunk_registry, chunk_stage, chunk_topology, cook_cache
+from usd_chunks.chunk_naming import CHUNKS_ROOT
 from usd_chunks.chunk_process import python_executable
 from usd_chunks.cook_errors import CookCancelled
 
@@ -749,27 +757,28 @@ def gravity(value: float, stage: Usd.Stage) -> float:
 def digest(*parts) -> str:
     """A digest of everything that shapes a bake: dicts, lists and numpy arrays, all through."""
     h = hashlib.blake2b(digest_size=16)
-
-    def feed(v):
-        if isinstance(v, dict):
-            for k in sorted(v, key=str):
-                h.update(repr(k).encode())
-                feed(v[k])
-        elif isinstance(v, (list, tuple)):
-            h.update(b"[")
-            for x in v:
-                feed(x)
-            h.update(b"]")
-        elif np is not None and isinstance(v, np.ndarray):
-            h.update(str(v.shape).encode())
-            h.update(str(v.dtype).encode())
-            h.update(np.ascontiguousarray(v).tobytes())
-        else:
-            h.update(repr(v).encode())
-
     for part in parts:
-        feed(part)
+        _feed(h, part)
     return h.hexdigest()
+
+
+def _feed(h, v) -> None:
+    """Add v to the hash h: dicts, lists and numpy arrays all through, anything else by repr."""
+    if isinstance(v, dict):
+        for k in sorted(v, key=str):
+            h.update(repr(k).encode())
+            _feed(h, v[k])
+    elif isinstance(v, (list, tuple)):
+        h.update(b"[")
+        for x in v:
+            _feed(h, x)
+        h.update(b"]")
+    elif np is not None and isinstance(v, np.ndarray):
+        h.update(str(v.shape).encode())
+        h.update(str(v.dtype).encode())
+        h.update(np.ascontiguousarray(v).tobytes())
+    else:
+        h.update(repr(v).encode())
 
 
 def cache_entry(node, key: str):
@@ -888,6 +897,402 @@ def restore(node, layer: Sdf.Layer | None) -> bool:
 def forget(node) -> None:
     """Drop the kept bake, so the next cook does not put it back (a Reset)."""
     setattr(node, _KEPT, None)
+    setattr(node, _DISK_KEY_ON, None)
+
+
+# ------------------------------------------------------------------------------------------
+# The bake on disk
+# ------------------------------------------------------------------------------------------
+
+#: The params add_disk_params adds: the switch, and the file.
+TO_DISK = "write_to_disk"
+DISK_FILE = "bake_file"
+DISK_PARAMS = (TO_DISK, DISK_FILE)
+
+#: The key in a bake file's customLayerData that holds the key of the inputs it was made from.
+DISK_KEY = "usdChunksBakeKey"
+
+#: The folder a bake file goes in by default, beside the scene.
+DISK_FOLDER = "bakes"
+
+#: On a chunk: the key its kept bake was made from, and the file that bake is in (normcased).
+_DISK_KEY_ON = "_sim_bake_disk_key"
+_DISK_AT = "_sim_bake_disk_at"
+#: On a chunk: the line about the file last added to its readout.
+_DISK_LINE = "_sim_bake_disk_line"
+
+_PARAM = chunk.ChunkFlags.ParamFlags
+_TYPE = chunk.ChunkFlags.ParamType
+
+
+class Loaded:
+    """What load() read: the readout's text, and whether the inputs changed since (stale)."""
+
+    __slots__ = ("text", "stale", "path")
+
+    def __init__(self, text: str, stale: bool, path: str):
+        self.text = text
+        self.stale = stale
+        self.path = path
+
+
+def add_disk_params(parent) -> None:
+    """Add Write To Disk and Bake File to a solver, in its main().
+
+    The solver calls landed() when a bake lands and load() on its first cook; leave both
+    params out of what marks it stale, since they say where the bake is kept, not what it is.
+
+    Args:
+        parent: The chunk, or one of its groups.
+    """
+    to_disk = chunk.Checkbox(
+        TO_DISK,
+        "Write To Disk",
+        default_value=False,
+        tooltip="Keep the bake in a file beside the scene, so the scene opens with its animation "
+        "anywhere: on another computer, or in the browser editor, where the solver cannot run.\n"
+        "Written when a Run finishes (or when the scene is saved, if it has no file yet), and "
+        "read back when the scene opens, with no simulating. When the inputs have changed "
+        "since, the readout says so and the file still plays; Run again to replace it.",
+    )
+    to_disk.add_callback(_disk_toggled, notice_alias=chunk.ChunkNoticeAlias.PARAM_CHANGED, send_on_create=False)
+    parent.add_param(to_disk)
+    parent.add_param(
+        chunk.FileBrowser(
+            DISK_FILE,
+            "Bake File",
+            extensions=["usdc", "usd", "usda"],
+            tooltip=f"Where Write To Disk keeps the bake. Empty: {DISK_FOLDER}/<chunk name>.usdc in "
+            "the scene's folder. A relative path is from the scene's folder, so the scene and "
+            "its bakes move together.",
+        )
+    )
+
+
+def _disk_toggled(owner, notice, sender) -> None:
+    """Write To Disk turned on after a bake: write the bake there is now."""
+    node = owner.get_chunk()
+    if node is not None and disk_on(node) and getattr(node, _KEPT, None) is not None:
+        _say(node, write(node))
+
+
+def disk_on(node) -> bool:
+    """Whether node has Write To Disk on."""
+    param = node.get_param(TO_DISK)
+    return bool(param is not None and param.value)
+
+
+def disk_file(node, folder: str | None = None) -> str:
+    """The file node's bake is written to and read from, absolute; "" while it has none.
+
+    Bake File, or bakes/<chunk name>.usdc when that is empty. A relative path is from
+    folder, by default the scene's (asset_paths.network_folder), so the scene and its bakes
+    folder can move together. A scene not saved yet has no folder, so no file until it is.
+    """
+    param = node.get_param(DISK_FILE)
+    value = param.value if param is not None else ""
+    if isinstance(value, Sdf.AssetPath):
+        value = value.path
+    value = (value or "").strip()
+    if not value:
+        value = f"{DISK_FOLDER}/{_file_name(node)}.usdc"
+    if os.path.isabs(value):
+        return os.path.normpath(value)
+    if folder is None:
+        folder = asset_paths.network_folder(node.get_scene_stage() or node.get_stage())
+    return os.path.normpath(os.path.join(folder, value)) if folder else ""
+
+
+def _file_name(node) -> str:
+    """A default bake file's name: the chunk prim's path under the scene's top graph, so two
+    solvers named alike in two chunkgroups never share a file."""
+    parts = chunk_topology.get_chunk_prim_path(node)[len(CHUNKS_ROOT):].strip("/").split("/")
+    scene = node.get_scene()
+    root = scene.peek_root_context() if scene is not None else None
+    if len(parts) > 1 and root is not None and parts[0] == root.name:
+        parts = parts[1:]
+    return "_".join(p for p in parts if p) or node.name
+
+
+def _shown(node, path: str) -> str:
+    """path as the readout says it: from the scene's folder when it is under it."""
+    folder = asset_paths.network_folder(node.get_scene_stage() or node.get_stage())
+    if folder:
+        try:
+            relative = os.path.relpath(path, folder)
+        except ValueError:  # another drive
+            return path
+        if not relative.startswith(".."):
+            return relative.replace(os.sep, "/")
+    return path
+
+
+def disk_key(node, stage: Usd.Stage | None, paths, ignore=()) -> str:
+    """A key of what node's bake is made from, kept in its bake file to tell when it is stale.
+
+    The params as the saved scene holds them (cook_cache.stored_value), but not the
+    controls: buttons, labels, outputs, the disk params and the names in ignore. And the
+    prims at paths on stage -- the solver's upstream stage (chunk_stage.get_upstream_stage)
+    -- with everything under them: their types, attribute values and time samples,
+    relationship targets and world transforms. No code or package versions, unlike the cook
+    cache's key: a bake file is meant to play on a machine where the solver cannot run.
+
+    Args:
+        node: The solver.
+        stage: The stage it reads its inputs from, or None for its params only.
+        paths: The prims it reads: its targets and colliders.
+        ignore: Names of params that do not shape the bake (Run, Auto Simulate, ...).
+    """
+    h = hashlib.blake2b(digest_size=16)
+    skip = {*DISK_PARAMS, cook_cache.TOGGLE, *ignore}
+    for _, param in node.iter_hierarchy():
+        if param is node or not hasattr(param, "value") or param.name in skip:
+            continue
+        if param.has_flag(_PARAM.OUTPUT) or param.get_type() in (_TYPE.LABEL, _TYPE.BUTTON):
+            continue
+        _feed(h, (param.name, _plain(cook_cache.stored_value(param))))
+    if stage is not None:
+        _feed_prims(h, stage, paths)
+    return h.hexdigest()
+
+
+def _plain(value):
+    """value as _feed takes it the same on every machine: a Vt array as numbers, an asset path
+    as it is written (its resolved path differs from one machine to the next)."""
+    if isinstance(value, Sdf.AssetPath):
+        return value.path
+    if type(value).__module__.startswith("pxr.Vt"):
+        if np is not None:
+            try:
+                array = np.asarray(value)
+            except (TypeError, ValueError):
+                array = None
+            if array is not None and array.dtype.kind in "biuf":
+                return array
+        return [_plain(v) for v in value]
+    return value
+
+
+def _feed_prims(h, stage: Usd.Stage, paths) -> None:
+    """Add the prims at paths, and all under them, to the hash h.
+
+    A transform goes in as the world matrix it makes, at the default time and at each of its
+    ops' samples, not as its ops: a chunk above can list the solver's own op in its
+    xformOpOrder once the bake has landed (a Transform keeps the ops it finds), which names
+    an op its layer does not hold and moves nothing.
+    """
+    xforms = UsdGeom.XformCache(Usd.TimeCode.Default())
+    for path in sorted({str(p) for p in paths if p}):
+        _feed(h, path)
+        prim = stage.GetPrimAtPath(path)
+        if not prim or not prim.IsValid():
+            _feed(h, None)
+            continue
+        for p in Usd.PrimRange(prim):
+            _feed(h, (str(p.GetPath()), str(p.GetTypeName()), p.IsActive()))
+            op_times: set[float] = set()
+            for attr in p.GetAuthoredAttributes():
+                name = attr.GetName()
+                if name == "xformOpOrder" or name.startswith("xformOp:"):
+                    op_times.update(attr.GetTimeSamples())
+                    continue
+                _feed(h, (name, _plain(attr.Get())))
+                for t in attr.GetTimeSamples():
+                    _feed(h, (t, _plain(attr.Get(t))))
+            for rel in p.GetAuthoredRelationships():
+                _feed(h, (rel.GetName(), [str(t) for t in rel.GetTargets()]))
+            if p.IsA(UsdGeom.Xformable):
+                _feed(h, xforms.GetLocalToWorldTransform(p))
+                xformable = UsdGeom.Xformable(p)
+                for t in sorted(op_times):
+                    _feed(h, (t, xformable.ComputeLocalToWorldTransform(t)))
+
+
+def landed(node, key: str | None) -> str:
+    """A bake landed and is kept (keep()): note its key, and write it if Write To Disk is on.
+
+    Written now, the way an export button writes its file -- but never from inside the
+    chunk's own cook (a script or `usdchunks run`, where execute() bakes): there it is
+    written when the scene is saved (write_bakes).
+
+    Args:
+        node: The solver.
+        key: disk_key of what the bake was made from.
+
+    Returns:
+        A line for the readout: where it went, or why not. "" with Write To Disk off.
+    """
+    setattr(node, _DISK_KEY_ON, key)
+    setattr(node, _DISK_AT, None)
+    setattr(node, _DISK_LINE, None)
+    if not disk_on(node):
+        return ""
+    if getattr(node, "_executing", False):
+        path = disk_file(node)
+        return f"written to {_shown(node, path)} when the scene is saved" if path else _NOT_SAVED
+    return write(node)
+
+
+_NOT_SAVED = "not written to disk yet: save the scene, and the bake is written beside it"
+
+
+def write(node, folder: str | None = None) -> str:
+    """Write node's kept bake to its file, with the key it was made from.
+
+    Args:
+        node: The solver.
+        folder: The scene's folder, when it is being saved somewhere new; else the scene's own.
+
+    Returns:
+        A line for the readout: where it went, or why not. "" when there is no bake to write.
+    """
+    kept = getattr(node, _KEPT, None)
+    key = getattr(node, _DISK_KEY_ON, None)
+    if kept is None or key is None:
+        return ""
+    path = disk_file(node, folder)
+    if not path:
+        return _NOT_SAVED
+    if getattr(node, _DISK_AT, None) == os.path.normcase(path) and os.path.isfile(path):
+        return f"in {_shown(node, path)}"
+    out = Sdf.Layer.CreateAnonymous("sim_bake_disk")
+    out.TransferContent(kept)
+    data = dict(out.customLayerData)
+    data[DISK_KEY] = key
+    out.customLayerData = data
+    times = out.ListAllTimeSamples()
+    if times:
+        out.startTimeCode, out.endTimeCode = min(times), max(times)
+    stem, ext = os.path.splitext(path)
+    # Written aside and swapped in, so a scene opening meanwhile never reads half a file.
+    part = f"{stem}.part{os.getpid()}{ext or '.usdc'}"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if not out.Export(part):
+            raise OSError(f"USD could not write {part}")
+        os.replace(part, path)
+    except (OSError, Tf.ErrorException) as e:
+        logger.warning("Could not write the bake of %s to %s: %s", node.name, path, e)
+        with contextlib.suppress(OSError):
+            os.remove(part)
+        return f"could not write {path}: {e}"
+    if (open_layer := Sdf.Layer.Find(path)) is not None:
+        open_layer.Reload(force=True)
+    setattr(node, _DISK_AT, os.path.normcase(path))
+    logger.info("Wrote the bake of %s to %s", node.name, path)
+    return f"written to {_shown(node, path)}"
+
+
+def write_bakes(chunks, folder: str) -> int:
+    """Write the kept bake of every chunk with Write To Disk on, for a scene saved in folder.
+
+    Called when a scene is saved (chunk_stage.after_save): a bake made before the scene had
+    a file, or inside a cook, is written now, and a scene saved to a new folder takes its
+    bakes along.
+
+    Returns:
+        How many were written.
+    """
+    count = 0
+    seen = set()
+    for top in chunks:
+        for _, node in top.iter_hierarchy():
+            if id(node) in seen or getattr(node, _KEPT, None) is None or not hasattr(node, "get_param"):
+                continue
+            seen.add(id(node))
+            if not disk_on(node):
+                continue
+            before = getattr(node, _DISK_AT, None)
+            line = write(node, folder)
+            if line:
+                _say(node, line)
+            count += getattr(node, _DISK_AT, None) not in (None, before)
+    return count
+
+
+def load(node, layer: Sdf.Layer | None, key: str | Callable[[], str] | None) -> Loaded | None:
+    """Fill layer from node's bake file: when Write To Disk is on and the file is there.
+
+    Kept (keep()) and promoted like a bake that has just landed, so the cooks after put it
+    back, and the stage's time range set to the file's. Nothing is simulated.
+
+    Args:
+        node: The solver.
+        layer: Its edit context, in its cook.
+        key: disk_key of its inputs now, to compare with the file's, or a function that
+            works it out, called only when there is a file; None not to compare.
+
+    Returns:
+        What was read, or None when there is no file to read (or Write To Disk is off).
+    """
+    if layer is None or not disk_on(node):
+        return None
+    path = disk_file(node)
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        disk = Sdf.Layer.OpenAsAnonymous(path)
+    except Tf.ErrorException as e:
+        logger.warning("Could not read the bake file %s: %s", path, e)
+        return None
+    if disk is None:
+        return None
+    saved_key = disk.customLayerData.get(DISK_KEY)
+    layer.TransferContent(disk)
+    keep(node, layer)
+    promote(layer)
+    setattr(node, _DISK_KEY_ON, saved_key)
+    setattr(node, _DISK_AT, os.path.normcase(path))
+    setattr(node, _DISK_LINE, None)
+    if disk.HasStartTimeCode() and disk.HasEndTimeCode():
+        _show_range(node, disk.startTimeCode, disk.endTimeCode)
+    if callable(key):
+        key = key()
+    stale = key is not None and saved_key != key
+    text = f"playing the bake in {_shown(node, path)}"
+    if stale:
+        text += "\nits inputs changed since it was written: Run Simulation to bake it again"
+        logger.warning("%s plays %s, but its inputs changed since it was written", node.name, path)
+    return Loaded(text, stale, path)
+
+
+chunk_stage.after_save(write_bakes)
+
+
+def _show_range(node, start: float, end: float) -> None:
+    """Set the scene's frame range to a bake's, as a bake that lands does."""
+    stage = node.get_scene_stage() or node.get_stage()
+    if stage is not None:
+        with Usd.EditContext(stage, stage.GetSessionLayer()):
+            stage.SetStartTimeCode(start)
+            stage.SetEndTimeCode(end)
+    scene = chunk_registry.ChunkRegistry().scene
+    if scene is not None and hasattr(scene, "refresh_timeline"):
+        with contextlib.suppress(Exception):  # a timeline refresh is a courtesy
+            scene.refresh_timeline(start, end)
+
+
+def _say(node, line: str) -> None:
+    """Put line about the bake file last in node's readout, in place of the one before."""
+    readout = node.get_param("readout")
+    if readout is None or not line:
+        return
+    lines = str(readout.value or "").split("\n")
+    previous = getattr(node, _DISK_LINE, None)
+    if previous is not None and lines and lines[-1] == previous:
+        lines.pop()
+    setattr(node, _DISK_LINE, line)
+    text = "\n".join([*lines, line]) if any(lines) else line
+    if readout.value != text:
+        readout.value = text
+
+
+def note(node, text: str, line: str) -> str:
+    """text with line under it, remembered as the file's line for _say to replace later."""
+    if not line:
+        return text
+    setattr(node, _DISK_LINE, line)
+    return f"{text}\n{line}" if text else line
 
 
 if __name__ == "__main__":

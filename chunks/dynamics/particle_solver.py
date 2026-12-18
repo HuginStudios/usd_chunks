@@ -1349,7 +1349,9 @@ def _run(owner, notice, sender):
         logger.info("[Particle Solver] %s", text.replace("\n", " | "))
 
     if not _HAS_TAICHI:
-        report("taichi is not installed -- pip install taichi")
+        report("taichi is not installed -- pip install taichi\n"
+               "To play a bake here without it: turn on Write To Disk where taichi is installed, "
+               "run it and save the scene.")
         return
     stage = owner.get_stage()
     layer = owner.get_edit_context()
@@ -1379,6 +1381,8 @@ def _run(owner, notice, sender):
     # after it) cannot feed back into its own inputs. The one exception is the instancer it
     # drives, which is written through the real stage below.
     upstream = chunk_stage.get_upstream_stage(stage, node.get_scene(), node)
+    # What the bake is made from, for its file (Write To Disk).
+    disk_key = _disk_key(node, upstream)
     source = upstream.GetPrimAtPath(source_paths[0])
     if not source or not source.IsValid():
         if source_paths[0].endswith("/PaintedPoints"):
@@ -1596,14 +1600,9 @@ def _run(owner, notice, sender):
         # Kept before any param below is set: setting one cooks this chunk, the cook clears
         # this layer and puts the kept bake back -- which must already be this one.
         sim_bake.keep(node, layer)
+        on_disk = sim_bake.landed(node, disk_key)
 
-        for name, value in (("particles_out", str(particles_path)), ("surface_out", str(surface_path))):
-            param = node.get_param(name)
-            if param is not None and param.value != value:
-                param.value = value
-        revision = node.get_param("revision")
-        if revision is not None:
-            revision.value = int(revision.value or 0) + 1
+        _set_outputs(node, particles_path, surface_path)
 
         try:
             scene = chunk_registry.ChunkRegistry().scene
@@ -1616,11 +1615,13 @@ def _run(owner, notice, sender):
         if drive_instances is not None:
             driven = f"\ndriving {drive_instances.count} instances " + \
                 ("(each follows its own blob)" if follow_blobs else "(carried by the flow)")
-        report(
+        report(sim_bake.note(
+            node,
             f"{len(particles_w)} particles{subsampled} · {material} · grid {grid_res}³ · "
             f"{result['substeps']} substeps/frame · {elapsed:.1f}s\n"
-            f"{len(surface)} surface points{driven}"
-        )
+            f"{len(surface)} surface points{driven}",
+            on_disk,
+        ))
         node.unset_state(chunk.ChunkFlags.State.STALE)
         # In the cook cache for the next time these inputs come round, this session or after
         # a reopen. Stored last, so the readout above goes with it.
@@ -1639,6 +1640,8 @@ def _run(owner, notice, sender):
         sim_bake.keep(node, read_back)
         layer.TransferContent(read_back)
         _after_read_back(node, layer, stage, start_frame, frame_count, promote=drive_instances is not None)
+        if readout is not None:
+            readout.value = sim_bake.note(node, readout.value, sim_bake.landed(node, disk_key))
         return
     if getattr(node, "_particle_cache_only", False):
         node.set_state(chunk.ChunkFlags.State.STALE)
@@ -1681,9 +1684,66 @@ def _after_read_back(node, layer, stage, start_frame, frame_count, promote):
         pass
 
 
+def _set_outputs(node, particles_path, surface_path) -> None:
+    """Point the output params at the bake's prims, and bump Bake so the chunks below read it."""
+    for name, value in (("particles_out", str(particles_path)), ("surface_out", str(surface_path))):
+        param = node.get_param(name)
+        if param is not None and param.value != value:
+            param.value = value
+    revision = node.get_param("revision")
+    if revision is not None:
+        revision.value = int(revision.value or 0) + 1
+
+
 def cache_key(node):
     """What the cook cache keys a bake on: its inputs, while Run asks (sim_bake)."""
     return sim_bake.input_key(node)
+
+
+def _disk_key(node, stage) -> str:
+    """sim_bake.disk_key of the solver: its params, and the prims it reads on stage."""
+    is_s = chunk.is_param_t(str)
+    source = node.get_param("source_prim")
+    paths = [str(p) for p in source.resolve_paths()] if source is not None else []
+    paths += _path_list(node.get_param("collision_path", is_s).value)
+    paths += [node.get_param(name, is_s).value.strip() for name in ("container_prim", "drive_instancer")]
+    return sim_bake.disk_key(node, stage, paths, ignore=_NOT_INPUTS)
+
+
+def _from_disk(node) -> bool:
+    """Play the bake file instead of simulating: Write To Disk is on and the file is there.
+
+    One made from other inputs still plays, and the chunk shows it is out of date, so Run
+    Simulation replaces it -- unless nobody can press Run (headless) and taichi is here:
+    then it simulates again, and saving the scene writes the new bake.
+
+    Returns:
+        False to simulate instead.
+    """
+    if not sim_bake.disk_on(node):
+        return False
+
+    def key() -> str:  # only when there is a file: composing the upstream stage takes a moment
+        stage, scene = node.get_stage(), node.get_scene()
+        upstream = chunk_stage.get_upstream_stage(stage, scene, node) if stage is not None and scene is not None else stage
+        return _disk_key(node, upstream)
+
+    loaded = sim_bake.load(node, node.get_edit_context(), key)
+    if loaded is None:
+        return False
+    if loaded.stale and _HAS_TAICHI and sim_bake.is_unattended():
+        return False
+    sim_path = Sdf.Path(node.get_param("sim_path", chunk.is_param_t(str)).value or "/ParticleSim")
+    _set_outputs(node, sim_path.AppendChild("Particles"), sim_path.AppendChild("SurfacePoints"))
+    readout = node.get_param("readout")
+    if readout is not None:
+        readout.value = loaded.text if _HAS_TAICHI else (
+            loaded.text + "\ntaichi is not installed here: this is the saved bake, it cannot simulate again")
+    if loaded.stale:
+        node.set_state(chunk.ChunkFlags.State.STALE)
+    else:
+        node.unset_state(chunk.ChunkFlags.State.STALE)
+    return True
 
 
 def execute(node):
@@ -1693,14 +1753,20 @@ def execute(node):
     one was made from exactly these inputs, so a scene reopens simulated. Later cooks put the
     last bake back -- the framework clears this layer before each -- rather than simulate
     again on every tweak. Under ``usdchunks run`` nobody can press Run, so it bakes.
+
+    With Write To Disk on, the bake file plays instead (_from_disk): on the first cook in a
+    UI, and on every cook headless, where it is the only bake there is without taichi.
     """
     if sim_bake.is_unattended():
-        _run(node, None, None)
+        if not _from_disk(node):
+            _run(node, None, None)
         return
     if getattr(node, "_particle_cache_checked", False):
         sim_bake.restore(node, node.get_edit_context())
         return
     node._particle_cache_checked = True
+    if _from_disk(node):
+        return
     node._particle_cache_only = True
     try:
         _run(node, None, None)
@@ -1741,7 +1807,7 @@ def _clear_colliders(owner, notice, sender):
 
 
 _NOT_INPUTS = {"run_sim", "reset_sim", "cancel_sim", "add_collision", "clear_collision", "readout",
-               "particles_out", "surface_out", "revision", "cache_result"}
+               "particles_out", "surface_out", "revision", "cache_result", *sim_bake.DISK_PARAMS}
 
 
 def main():
@@ -1770,6 +1836,9 @@ def main():
     cancel.add_callback(_cancel)
     chunk_api.add_param(cancel)
     chunk_api.add_param(chunk.Label("readout", default_value="not simulated yet"))
+    # Write To Disk and Bake File: the bake kept in a file beside the scene, so it opens
+    # animated where taichi is not installed (sim_bake.load).
+    sim_bake.add_disk_params(chunk_api)
 
     emit = chunk.Group("Emission", icon="sparkles", flags=_GF)
     emit.add_param(chunk.Spinbox(

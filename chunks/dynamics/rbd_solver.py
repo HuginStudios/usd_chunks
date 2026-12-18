@@ -4066,11 +4066,11 @@ def _write_settled(stage, roots, layer, results, op_name, xform_cache, node) -> 
 
 
 def _run(owner, notice, sender) -> None:
+    _chunk = owner.get_chunk()
     if not _HAS_MUJOCO:
-        logger.warning("mujoco not installed. Run: pip install mujoco")
+        _report(_chunk, _NO_MUJOCO)
         return
 
-    _chunk = owner.get_chunk()
     stage = owner.get_stage()
     if not stage:
         return
@@ -4172,6 +4172,9 @@ def _run(owner, notice, sender) -> None:
     # expired, and the bake failed with "Invalid range starting with expired prim".
     scratch_stage = chunk_stage.get_upstream_stage(stage, owner.get_scene(), _chunk)
     collision_prims = _parse_collision_prims(collision_path_value, scratch_stage)
+    # What the bake is made from, for its file (Write To Disk). Not for a live settle, which
+    # bakes no animation and is never written.
+    disk_key = None if live else _disk_key(_chunk, scratch_stage)
     collider_mode = _chunk.get_param("collider_mode", is_s).value
     tri_budget = _chunk.get_param("tri_budget", is_i).value
     collider_warning = _mesh_collider_warning(collision_prims, collider_mode, tri_budget)
@@ -4417,9 +4420,11 @@ def _run(owner, notice, sender) -> None:
                 scene.refresh_timeline(start_frame, start_frame + frame_count - 1)
         except Exception:
             pass
-        _report(_chunk, f"settled {target_text}" if settle_only else
-                f"baked {frame_count} frames on {target_text}"
-                + (f"\n{collider_warning}" if collider_warning else ""))
+        text = (f"settled {target_text}" if settle_only else f"baked {frame_count} frames on {target_text}") \
+            + (f"\n{collider_warning}" if collider_warning else "")
+        if not live:
+            text = sim_bake.note(_chunk, text, sim_bake.landed(_chunk, disk_key))
+        _report(_chunk, text)
         _chunk.unset_state(chunk.ChunkFlags.State.STALE)
 
     # Stepping the chunks above runs inside this cook (key_bake.stepper), so it finishes here.
@@ -4450,6 +4455,61 @@ def _breakage():
         sys.modules[name] = mod
         spec.loader.exec_module(mod)
     return mod
+
+
+_NO_MUJOCO = (
+    "MuJoCo is not installed here, so this chunk cannot simulate.\n"
+    "To play its animation here, turn on Write To Disk where MuJoCo is installed, "
+    "run it and save the scene: the bake file plays here then."
+)
+
+
+def _disk_key(node, stage) -> str:
+    """sim_bake.disk_key of the solver: its params, and its targets and colliders on stage."""
+    target = node.get_param("prim_path")
+    paths = [str(p) for p in target.resolve_paths()] if target is not None else []
+    collision = node.get_param("collision_path", chunk.is_param_t(str))
+    if collision is not None and stage is not None:
+        paths += [str(p.GetPath()) for p in _parse_collision_prims(collision.value, stage)]
+    return sim_bake.disk_key(node, stage, paths, ignore=_STALE_IGNORE_PARAMS)
+
+
+def _from_disk(node) -> bool:
+    """Play the bake file instead of simulating: Write To Disk is on and the file is there.
+
+    One made from other inputs still plays, and the chunk shows it is out of date, so Run
+    Simulation replaces it -- unless nobody can press Run (headless, Auto Simulate on) and
+    MuJoCo is here: then it simulates again, and saving the scene writes the new bake.
+
+    Returns:
+        False to simulate instead.
+    """
+    if not sim_bake.disk_on(node):
+        return False
+
+    def key() -> str:  # only when there is a file: composing the upstream stage takes a moment
+        stage, scene = node.get_stage(), node.get_scene()
+        upstream = chunk_stage.get_upstream_stage(stage, scene, node) if stage is not None and scene is not None else stage
+        return _disk_key(node, upstream)
+
+    loaded = sim_bake.load(node, node.get_edit_context(), key)
+    if loaded is None:
+        return False
+    auto_sim = node.get_param("auto_sim", chunk.is_param_t(bool))
+    auto = auto_sim is not None and auto_sim.value
+    if loaded.stale and auto and _HAS_MUJOCO and sim_bake.is_unattended():
+        return False
+    text = loaded.text
+    if not _HAS_MUJOCO:
+        text += "\nMuJoCo is not installed here: this is the saved bake, it cannot simulate again"
+    _report(node, text)
+    if loaded.stale:
+        node.set_state(chunk.ChunkFlags.State.STALE)
+        if auto and _HAS_MUJOCO:
+            _schedule_auto_run(node)
+    else:
+        node.unset_state(chunk.ChunkFlags.State.STALE)
+    return True
 
 
 def _report(node, text: str) -> None:
@@ -4596,7 +4656,7 @@ def _run_breakable(owner, _chunk, stage, layer, target_path, collision_path_valu
         except Exception:  # noqa: BLE001 - a timeline refresh is a courtesy
             pass
         _chunk._rbd_bake_key = key
-        _report(_chunk, brk.summary(result) + note)
+        _report(_chunk, sim_bake.note(_chunk, brk.summary(result) + note, sim_bake.landed(_chunk, disk_key)))
         if entry is not None:
             entry.store(_chunk, layer)
         _chunk.unset_state(chunk.ChunkFlags.State.STALE)
@@ -4610,13 +4670,15 @@ def _run_breakable(owner, _chunk, stage, layer, target_path, collision_path_valu
         return True
     # Taken now, not when the bake lands: a param changed while it runs must not relabel it.
     entry = sim_bake.cache_entry(_chunk, key)
+    disk_key = _disk_key(_chunk, upstream)
     if entry is not None and entry.restore(_chunk, layer):
         _chunk._rbd_bake_key = key
         _promote_bake_layer(layer, _chunk)
         with Usd.EditContext(stage, stage.GetSessionLayer()):
             stage.SetStartTimeCode(start_frame)
             stage.SetEndTimeCode(start_frame + frame_count - 1)
-        _report(_chunk, _chunk.get_param("readout").value + "\nread back from the cook cache")
+        _report(_chunk, sim_bake.note(_chunk, _chunk.get_param("readout").value + "\nread back from the cook cache",
+                                      sim_bake.landed(_chunk, disk_key)))
         _chunk.unset_state(chunk.ChunkFlags.State.STALE)
         return True
     if getattr(_chunk, "_rbd_cache_only", False):
@@ -4656,6 +4718,7 @@ _STALE_IGNORE_PARAMS = {
     "cancel_sim",
     "readout",
     cook_cache.TOGGLE,
+    *sim_bake.DISK_PARAMS,
 }
 
 
@@ -4720,6 +4783,9 @@ def execute(node) -> None:
 
     Live Settle is the exception everywhere: it settles on every cook, inline, so moving
     anything upstream (a pose handle) shows at once where physics lets it rest.
+
+    With Write To Disk on, the bake file plays instead (_from_disk): on the first cook in a
+    UI, and on every cook headless, where it is the only bake there is without MuJoCo.
     """
     live = node.get_param("live_settle", chunk.is_param_t(bool))
     if live is not None and live.value and not sim_bake.is_running(node):
@@ -4731,7 +4797,8 @@ def execute(node) -> None:
         node.unset_state(chunk.ChunkFlags.State.STALE)
         return
     if sim_bake.is_unattended():
-        _run(node, None, None)
+        if not _from_disk(node):
+            _run(node, None, None)
         return
     if getattr(node, "_rbd_cache_checked", False):
         # The framework cleared this layer for the cook; put the last bake back. Baking
@@ -4740,6 +4807,8 @@ def execute(node) -> None:
         _note_input_change(node)
         return
     node._rbd_cache_checked = True
+    if _from_disk(node):
+        return
     node._rbd_cache_only = True
     try:
         _run(node, None, None)
@@ -4856,6 +4925,9 @@ def main() -> chunk.Chunk:
             "scenes, since the whole solve runs inside each cook.",
         )
     )
+    # Write To Disk and Bake File: the bake kept in a file beside the scene, so it opens
+    # animated where MuJoCo is not installed (sim_bake.load).
+    sim_bake.add_disk_params(chunk_api)
 
     _GF = (
         chunk.ChunkFlags.GroupFlags.COLLAPSABLE
