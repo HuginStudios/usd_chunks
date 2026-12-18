@@ -9,6 +9,8 @@ This file starts with the first release; development before that is in the commi
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-18
+
 ### Added
 
 - Hair and fur chunks, in `chunks/groom/`: Groom Guides grows guide strands on a surface,
@@ -82,29 +84,28 @@ This file starts with the first release; development before that is in the commi
   a plain `@Node.param@` takes that one's keys, so one keyed param can animate many.
   `chunk.key_value(keys, frame)` gives the value keys hold at a frame. See "Baking keyed
   params" in `docs/writing-a-chunk.md`.
-- Keys animate any chunk, as Houdini evaluates animated parameters: in a host with a
-  timeline, a keyed param's value (and that of each param wired to one) is the keys' value at
-  the current frame, and a frame change sets it as moving the slider does. The chunk cooks,
-  and so does every chunk below it: a grid keyed to grow carries the Scatter Points on it as
-  the timeline scrubs. A frame whose keyed values are the last one's cooks nothing. The slider
-  value saved in the file stays as it was. `Scene.export` and `Scene.commit` cook every
-  animated chunk, keyed or below a keyed one, at each frame of the stage's frame range and
-  write them as time samples. A camera's keyed focal length or focus distance animates with
-  no code in the Camera chunk. A chunk that bakes its keys itself declares `reads_keys=True`
-  in its config and is cooked once. A chunk that bakes a range says which frames with a
-  `baked_frames(node)` hook: while it cooks, the animated chunks above it hold those frames as
-  time samples, and a frame change does not cook it again. The RBD Solver and the Particle
-  Solver do, so they follow a keyed pose. See "Baking keyed params" in
-  `docs/writing-a-chunk.md`.
+- Keys animate any chunk: in a host with a timeline, a keyed param's value (and that of each
+  param wired to one) is the keys' value at the current frame, and a frame change sets it as
+  moving the slider does. The chunk cooks, and so does every chunk below it: a grid keyed to
+  grow carries the Scatter Points on it as the timeline scrubs. A frame whose keyed values are
+  the last one's cooks nothing. The slider value saved in the file stays as it was.
+  `Scene.export` and `Scene.commit` cook every animated chunk, keyed or below a keyed one, at
+  each frame of the stage's frame range and write them as time samples. A camera's keyed focal
+  length or focus distance animates with no code in the Camera chunk. A chunk that bakes its
+  keys itself declares `reads_keys=True` in its config and is cooked once. A chunk that bakes
+  a range says which frames with a `baked_frames(node)` hook: while it cooks, the animated
+  chunks above it hold those frames as time samples, and a frame change does not cook it
+  again. The RBD Solver and the Particle Solver do, so they follow a keyed pose. See "Baking
+  keyed params" in `docs/writing-a-chunk.md`.
 - Transform's keyed translate, rotate and scale (wired to a keyed param too), and Pose
   Articulation's keyed joints with their drive targets, read the frame like any chunk's
   keyed params, so a solver downstream follows them. Pose Articulation's helpers for posing in memory (`rest_locals`, `posed_locals`,
   `rest_locals_reader`, `upstream_is_animated`) let a chunk downstream bake a range over
   keyed joints.
-- A keyed param's field is green, as in Houdini, brighter while the timeline is on one of its
-  keys, with its key frames as the tooltip. It shows the value at the current frame, and a
-  value typed into it keys it there. Its right-click menu has Set Key (Replace Key on a key's
-  frame), Clear Key and Clear All Keys.
+- A keyed param's field is green, brighter while the timeline is on one of its keys, with its
+  key frames as the tooltip. It shows the value at the current frame, and a value typed into
+  it keys it there. Its right-click menu has Set Key (Replace Key on a key's frame), Clear Key
+  and Clear All Keys.
 - Dragging a keyed param's handle keys it at the current frame, with the value it was dragged
   to; its slider stays as it was. On a param wired to another, the drag keys the source and
   the wire stays.
