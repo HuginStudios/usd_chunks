@@ -336,9 +336,14 @@ def _fetch_package(title: str, resolution: str, cache_dir: str) -> tuple[str | N
     run off the main thread (see apply_material, which does exactly that so the Download &
     Assign button cannot freeze usdview for the length of a download).
     """
-    mat = _results_by_title.get(title) or next(
-        (m for m in _fetch_all_materials(cache_dir) if m.get("title") == title), None
-    )
+    # The catalog comes from the network the first time, like the package below: offline,
+    # or in a browser that may not call the library, that is a status, not a cook error.
+    try:
+        mat = _results_by_title.get(title) or next(
+            (m for m in _fetch_all_materials(cache_dir) if m.get("title") == title), None
+        )
+    except Exception as exc:
+        return None, None, f"Catalog lookup failed: {exc}"
     if not mat:
         return None, None, f"Material '{title}' not found in catalog"
 

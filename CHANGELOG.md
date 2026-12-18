@@ -218,6 +218,10 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- A network with an AMD MaterialX Library chunk opens with no cached material catalog
+  when the library can't be reached (offline, in the browser editor, or when its server
+  refuses the request): the chunk says "Catalog lookup failed" in its status instead of
+  failing the cook, which stopped `Scene.open`.
 - Render Product no longer warns that a Windows path such as `C:/renders/beauty.png` is
   relative when the network is opened in the browser editor, on Linux or on macOS.
 - A group with no Output or View inside cooks again when its last chunk is also wired
