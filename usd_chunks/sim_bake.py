@@ -63,7 +63,7 @@ from pathlib import Path
 
 from pxr import Sdf, Tf, Usd, UsdGeom
 
-from usd_chunks import asset_paths, chunk, chunk_cook, chunk_registry, chunk_topology, cook_cache
+from usd_chunks import asset_paths, chunk, chunk_cook, chunk_registry, chunk_stage, chunk_topology, cook_cache
 from usd_chunks.chunk_naming import CHUNKS_ROOT
 from usd_chunks.chunk_process import python_executable
 from usd_chunks.cook_errors import CookCancelled
@@ -1186,9 +1186,9 @@ def write(node, folder: str | None = None) -> str:
 def write_bakes(chunks, folder: str) -> int:
     """Write the kept bake of every chunk with Write To Disk on, for a scene saved in folder.
 
-    Called when a scene is saved (chunk_stage.export_chunks): a bake made before the scene
-    had a file, or inside a cook, is written now, and a scene saved to a new folder takes
-    its bakes along.
+    Called when a scene is saved (chunk_stage.after_save): a bake made before the scene had
+    a file, or inside a cook, is written now, and a scene saved to a new folder takes its
+    bakes along.
 
     Returns:
         How many were written.
@@ -1254,6 +1254,9 @@ def load(node, layer: Sdf.Layer | None, key: str | Callable[[], str] | None) -> 
         text += "\nits inputs changed since it was written: Run Simulation to bake it again"
         logger.warning("%s plays %s, but its inputs changed since it was written", node.name, path)
     return Loaded(text, stale, path)
+
+
+chunk_stage.after_save(write_bakes)
 
 
 def _show_range(node, start: float, end: float) -> None:
