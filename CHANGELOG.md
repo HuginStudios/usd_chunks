@@ -19,6 +19,13 @@ This file starts with the first release; development before that is in the commi
   get the same through `sim_bake.add_disk_params`, `sim_bake.landed` and `sim_bake.load`.
   See `docs/breakage.md`.
 
+### Fixed
+
+- Rest On Surface sets a prim with PointInstancers (a Swedish House, with its windows and roof
+  tiles) down on what is drawn: it counted the prototypes under an instancer, which sit where
+  they were modelled and not where the instances are, and held the house about 1 m off the
+  ground. Prototypes are not a surface to rest on either.
+
 ## [1.0.0] - 2026-12-18
 
 ### Added

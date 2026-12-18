@@ -28,10 +28,22 @@ _PF = chunk.ChunkFlags.ParamFlags
 
 
 def _world_points(prim) -> np.ndarray:
-    """Every mesh point under prim (itself included), in world space."""
+    """Every drawn mesh point under prim (itself included), in world space.
+
+    A PointInstancer's prototypes are drawn only where its instances are, so the instancer counts by
+    its instances' bounds, and the prototypes beneath it, sitting where they were modelled, not at all.
+    """
     out = []
     cache = UsdGeom.XformCache(Usd.TimeCode.Default())
-    for p in Usd.PrimRange(prim):
+    bounds = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_, UsdGeom.Tokens.render])
+    prims = iter(Usd.PrimRange(prim))
+    for p in prims:
+        if p.IsA(UsdGeom.PointInstancer):
+            prims.PruneChildren()
+            box = bounds.ComputeWorldBound(p).ComputeAlignedRange()
+            if not box.IsEmpty():
+                out.append(np.array([box.GetCorner(i) for i in range(8)], dtype=np.float64))
+            continue
         mesh = UsdGeom.Mesh(p)
         if not mesh or UsdGeom.Imageable(p).ComputeVisibility() == UsdGeom.Tokens.invisible:
             continue
@@ -44,11 +56,16 @@ def _world_points(prim) -> np.ndarray:
 
 
 def _world_triangles(prims) -> np.ndarray:
-    """The surface's triangles in world space, (n, 3, 3)."""
+    """The surface's triangles in world space, (n, 3, 3), leaving out a PointInstancer's prototypes,
+    which are not drawn where they sit."""
     out = []
     cache = UsdGeom.XformCache(Usd.TimeCode.Default())
     for p in prims:
-        for q in Usd.PrimRange(p):
+        under = iter(Usd.PrimRange(p))
+        for q in under:
+            if q.IsA(UsdGeom.PointInstancer):
+                under.PruneChildren()
+                continue
             mesh = UsdGeom.Mesh(q)
             if not mesh:
                 continue
