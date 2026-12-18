@@ -32,6 +32,8 @@ screen.
     in numpy, and what doesn't help (threads).
 11. [Undo and redo](undo.md): what Ctrl+Z covers (chunk edits only, by design), on which
     hosts, and what to use for the rest.
+12. [Modelling chunks](modelling.md): model a mesh step by step (select, extrude, bevel,
+    boolean, sweep, loft and more), with groups that follow the edits.
 
 > In short: a chunk is a Python module. `main()` sets up its params, `execute(node)` does
 > the work, and `config()` holds details like its `description` and `category`.

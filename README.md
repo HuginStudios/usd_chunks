@@ -180,8 +180,10 @@ The docs for each release are at <https://huginstudios.github.io/usd_chunks/>.
 ## 📦 What comes with it
 
 The [`chunks/`](chunks/) folder has the chunks we build and test against: transforms,
-references, materials, MaterialX shading, scattering, a MuJoCo rigid-body solver and more.
-Most are under 500 lines, so they also work as examples to learn from.
+references, materials, MaterialX shading, scattering, a MuJoCo rigid-body solver and more,
+and [modelling chunks](docs/modelling.md) that build a mesh step by step: select, extrude,
+bevel, boolean, sweep, loft. Most are under 500 lines, so they also work as examples to
+learn from.
 
 ![Scatter Brush painting instances across a rock, wired to Scatter Points and a Camera, rendered in V-Ray](docs/assets/graph_scatter.png)
 
