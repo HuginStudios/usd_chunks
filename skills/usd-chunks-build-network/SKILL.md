@@ -12,9 +12,13 @@ chunks the graph does, and what it saves opens as a graph. The full reference is
 ## 1. Turn the description into a chain
 
 Write the network as an ordered list before any code: each step is one chunk, its input is
-the step before it, and the last step is what the network delivers. For example, "a
-ground with three coloured boxes and a camera" becomes ground → cube → transform →
-set_display_color (×3) → dome_light → camera.
+the step it builds on, and the last step is what the network delivers. Chain a step after
+another only when it reads or edits what that one made (a transform after the cube it
+moves, a material bind after the mesh). Steps that stand on their own (a light, a camera
+with no aim, a second asset) are branches of their own, joined with a Merge. For example,
+"a ground with three coloured boxes, a light and a camera" becomes three branches:
+ground → cube → transform → set_display_color (×3), dome_light, and camera, all into one
+merge.
 
 Start from [common-chunks.md](common-chunks.md): the chunks most networks use, each with its
 key params, so most steps need no lookup. [chunks-by-task.md](chunks-by-task.md) lists every
@@ -63,15 +67,20 @@ with Scene.new() as scene:
             primpath_location=box.get_param("prim_path"),              # param wire
             ty=0.5,                                                    # a value
         )
-        cam = scene.create.camera(lift, primpath_location="/set/cam", tz=10.0)
-    scene.set_output(cam)                 # the network ends here; usdchunks run cooks to it
+        cam = scene.create.camera(primpath_location="/set/cam", tz=10.0)  # its own branch
+        out = scene.create.merge(lift, cam)                            # branches joined
+    scene.set_output(out)                 # the network ends here; usdchunks run cooks to it
 
     scene.save("set_network.usda")        # the network: opens as a graph
     scene.export("set.usda")              # the result: plain USD, no Chunk prims
 ```
 
-- **One chain.** Pass the previous chunk as the first argument. A chunk made without an
-  input starts a separate branch that doesn't cook in usdview until the Output or a View
+- **Chain what depends, merge what doesn't.** Pass the chunk a step builds on as its first
+  argument. A chunk that doesn't read or edit anything upstream (a light, a ground, a
+  camera with no aim, a separate asset) starts its own branch, made without an input, and
+  the branches meet in a `merge`. Don't line every node up one after another: a long single
+  line hides which steps belong together, and a change near the top recooks everything
+  below it. A branch doesn't cook in usdview until a Merge into the Output, or a View,
   reaches it.
 - **Wires:** pass a chunk as an input to set run order. Pass a *param* as a value
   (`box.get_param("prim_path")`) to make one param follow another, the same as
