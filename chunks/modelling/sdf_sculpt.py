@@ -34,9 +34,11 @@ Blend and the rest while it stays; a shape that goes loses its row. A Mesh row's
 Rotate and Scale move the shape on from where it stands, about its middle.
 
 Only the result is a mesh (marching cubes): at Resolution cells along its longest side while
-you work, at Final Resolution with Detail on Final, for an export. Reduce then takes that share
-of its triangles away, flat sides first (quadric-error decimation, as Poly Reduce), so a flat
-side is a few big triangles and a curve keeps its detail. It is closed triangles with smooth
+you work, at Final Resolution with Detail on Final, for an export. Its points are then put on
+the true surface (snap_to_surface), and Reduce takes up to that share of its triangles away,
+flat sides first (quadric-error decimation, as Poly Reduce), as much as keeps it within a
+cell (REDUCE_TOLERANCE) of that surface: a flat side is a few big triangles, a curve keeps
+its detail. It is closed triangles with smooth
 normals. With Remove Shapes on, the shapes fused are deactivated, so only the fused
 mesh goes on down the network; turn it off to see and move them in the viewport.
 
@@ -1079,13 +1081,73 @@ def fuse(shapes, rows, resolution, reduce=0.0):
     faces, normals = _orient(verts, faces.astype(np.int64))
     normals = _field_normals(field_n, normals)
     if reduce > 0:
-        less, fewer, area_n, said = reduce_mesh(verts, faces, reduce)
+        verts = snap_to_surface(verts, shapes, rows, voxel)
+        exact = field_at(verts[:1], shapes, rows) is not None
+
+        def near(points, tris):
+            limit = REDUCE_TOLERANCE * voxel
+            return (np.abs(field_at(points, shapes, rows)).max() <= limit
+                    and np.abs(field_at(points[tris].mean(axis=1), shapes, rows)).max() <= limit)
+
+        less, fewer, area_n, said = reduce_mesh(verts, faces, reduce, near if exact else None)
         if said:
             notes.append(said)
         if area_n is not None:
             verts, faces = less, fewer
+            if exact:   # a collapse puts its point where the planes it joins cross: back on the surface
+                verts = snap_to_surface(verts, shapes, rows, voxel)
             normals = _field_normals(_gradient_at(volume, (verts - lo) / voxel), area_n)
     return verts, faces, normals, notes, used
+
+
+def field_at(points, shapes, rows):
+    """The fused field at points, from the shapes' formulas joined as fuse joins them (not the
+    grid's interpolation of it); None when a shape fused has no formula (a triangle mesh)."""
+    value = np.full(len(points), _FAR)
+    started = False
+    for shape, row in zip(shapes, rows):
+        if shape is None or not row.get("on", True) or (not started and row["op"] != "Add"):
+            continue
+        if shape["kind"] == "Mesh":
+            return None
+        d = None
+        for one in mirrored(shape):
+            formula, order = _implicit_local(one)
+            here = formula(((points - one["t"]) @ one["rot"].T)[:, order])
+            d = here if d is None else np.minimum(d, here)
+        value = join_of(row)(value, finish(d, shape), max(float(row["blend"]), 0.0))
+        started = True
+    return value if started else None
+
+
+#: Newton steps snap_to_surface takes, each at most this share of a cell.
+SNAP_STEPS = 3
+_SNAP_LIMIT = 0.5
+
+
+def snap_to_surface(verts, shapes, rows, voxel):
+    """The meshed points moved onto the fused surface itself (Newton steps along the formulas'
+    gradient, each at most half a cell): marching cubes leaves a flat side rippled by its
+    cells, and a flat side made flat is one a Reduce takes down to a few triangles at no cost.
+    As they were when a shape has no formula."""
+    if field_at(verts[:1], shapes, rows) is None:
+        return verts
+    p = verts.copy()
+    h = 1e-3 * voxel
+    for _step in range(SNAP_STEPS):
+        f = field_at(p, shapes, rows)
+        grad = np.empty_like(p)
+        for axis in range(3):
+            e = np.zeros(3)
+            e[axis] = h
+            grad[:, axis] = (field_at(p + e, shapes, rows) - field_at(p - e, shapes, rows)) / (2 * h)
+        g2 = np.einsum("ij,ij->i", grad, grad)
+        move = (f / np.maximum(g2, 1e-12))[:, None] * grad
+        length = _length(move)
+        cap = _SNAP_LIMIT * voxel
+        move *= np.minimum(1.0, cap / np.maximum(length, 1e-30))[:, None]
+        p -= np.where((g2 > 1e-12)[:, None], move, 0.0)
+    return p
 
 
 def _gradient_at(volume, cells):
@@ -1286,17 +1348,21 @@ def is_manifold(faces):
     return bool(len(counts)) and bool(np.all(counts == 2))
 
 
-#: Tries at a Reduce that pinches the mesh: each takes this much less away.
-_REDUCE_TRIES = (0.0, 0.05, 0.1, 0.2)
+#: Shares tried below Reduce, from the most, when a try pinches the mesh or strays from the surface.
+_REDUCE_TRIES = (0.0, 0.03, 0.05, 0.1, 0.15, 0.25, 0.4)
+#: How far a reduced mesh may stray from the true surface, in cells (when the shapes have formulas).
+REDUCE_TOLERANCE = 1.0
 
 
-def reduce_mesh(verts, faces, amount):
-    """(verts, faces, normals, note) with `amount` of the triangles taken away by quadric-error
-    edge collapses (fast_simplification, as Poly Reduce): flat sides first, down to a few big
-    triangles, curves and edges last. Unchanged with an amount of 0, or without the library.
+def reduce_mesh(verts, faces, amount, near=None):
+    """(verts, faces, normals, note) with up to `amount` of the triangles taken away by
+    quadric-error edge collapses (fast_simplification, as Poly Reduce): flat sides first, down
+    to a few big triangles, curves and edges last. Unchanged with an amount of 0, or without
+    the library.
 
-    A collapse across a sharp crease now and then pinches the mesh (an edge of four
-    triangles): then a little less is taken away, until it is closed, or none at all.
+    Each try is checked: it must stay closed (a collapse across a sharp crease can pinch it,
+    an edge of four triangles) and, given `near(points, triangles)`, near the true surface.
+    The first that is, from the most, is kept; with none, the mesh as it was.
     """
     if amount <= 0 or verts is None or len(faces) < 64:
         return verts, faces, None, None
@@ -1310,11 +1376,11 @@ def reduce_mesh(verts, faces, amount):
             break
         out, got = fast_simplification.simplify(points, tris, target_reduction=float(share), agg=7.0)
         got = np.asarray(got, dtype=np.int64)
-        if len(got) >= 4 and is_manifold(got):
-            got, normals = _orient(np.asarray(out, dtype=np.float64), got)
-            note = f"Reduce: {share:.2f}, {amount:.2f} pinched the mesh" if less else None
-            return np.asarray(out, dtype=np.float64), got, normals, note
-    return verts, faces, None, "Reduce: left as meshed, reducing pinched it"
+        out = np.asarray(out, dtype=np.float64)
+        if len(got) >= 4 and is_manifold(got) and (near is None or near(out, got)):
+            got, normals = _orient(out, got)
+            return out, got, normals, None
+    return verts, faces, None, "Reduce: left as meshed, reducing pinched it or strayed from the surface"
 
 
 def _write_mesh(stage, out_path, verts, faces, normals):
@@ -1646,9 +1712,10 @@ def main():
                      flags=_LABELED, tooltip="Preview: cells along the form's longest side."),
         chunk.Slider("final_resolution", "Final Resolution", default_value=200, min_value=16, max_value=400,
                      is_int=True, flags=_LABELED, tooltip="Final: cells along the form's longest side."),
-        chunk.Slider("reduce", "Reduce", default_value=0.8, min_value=0.0, max_value=0.98, flags=_LABELED,
-                     tooltip="The share of the meshed triangles taken away, flat sides first (as Poly Reduce):\n"
-                             "0.8 keeps a fifth, curves and edges as they were. 0: every cell's triangles."),
+        chunk.Slider("reduce", "Reduce", default_value=0.95, min_value=0.0, max_value=0.98, flags=_LABELED,
+                     tooltip="At most this share of the meshed triangles is taken away, flat sides first (as\n"
+                             "Poly Reduce), and only as much as keeps the mesh within a cell of the true surface.\n"
+                             "0: every cell's triangles."),
         chunk.Slider("active", "Edit Shape", default_value=-1, min_value=-1, max_value=500, is_int=True,
                      flags=_LABELED, tooltip="The row the viewport's handle moves. -1: the last one."),
         chunk.Label("how", "", default_value=HOW),
