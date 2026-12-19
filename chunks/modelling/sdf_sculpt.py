@@ -1,5 +1,17 @@
 """SDF Sculpt chunk: fuse shapes into one mesh, as signed distance fields added, cut away and blended.
 
+The quick way is the sculpt's own shapes: + Cube, + Sphere, + Superellipsoid, + Cylinder,
++ Cone, + Torus, + Curve each add a row to the Shapes List, a shape with no chunk or prim of
+its own. Each row is the shape's Form, its Translate, Rotate and Scale (a Scale of 1 is a shape
+one unit across), how it joins (Op, Blend, Blend Mode: a smooth fillet or a flat chamfer), and
+what is done to it: Bevel rounds its edges, Thickness hollows it to a shell that deep, Inflate
+grows it, Mirror X/Y/Z adds its mirror image across the sculpt's own axes. A Curve is a tube
+along a cubic Bezier (Curve: its four points, in the shape's own frame), Radius at its start
+and Radius End at its end; a Torus's tube is Radius thick. The row being edited (Edit Shape,
+-1 the last) has a transform handle in the viewport, and every shape a dot at its middle:
+click one to edit it. Each row folds to one line.
+
+Shapes from the stage work too, as rows of Form Mesh:
 Build the form out of shapes: USD's own Cube, Sphere, Cylinder, Cone and Capsule (the Shape
 chunk), or any closed mesh (Mesh, an import), and place them as you would anything, with
 Transform chunks and the viewport's handle. Point Shapes at them (a prim with shapes under it,
@@ -15,16 +27,17 @@ its mesh, and while the mesh is as it was made the sculpt uses that, not its tri
 side a cell is on is found by flooding the outside in from the grid's edge: a mesh must be
 closed to have an inside, and one that isn't is skipped and said so.
 
-The list fills itself: a shape found under Shapes gets a row, Add, and keeps its Op and Blend
-while it stays; a shape that goes loses its row. The list follows the shapes' order under
-Shapes, so move one up or down there to move it in the stack.
+A shape found under Shapes gets a Mesh row, Add, at the end of the list, and keeps its Op,
+Blend and the rest while it stays; a shape that goes loses its row. A Mesh row's Translate,
+Rotate and Scale move the shape on from where it stands, about its middle.
 
 Only the result is a mesh (marching cubes): at Resolution cells along its longest side while
 you work, at Final Resolution with Detail on Final, for an export. It is closed triangles with
 smooth normals. With Remove Shapes on, the shapes fused are deactivated, so only the fused
 mesh goes on down the network; turn it off to see and move them in the viewport.
 
-When every shape fused is a Shape-chunk shape or a Superellipsoid, the mesh carries the field itself as a note
+When every shape fused has a formula (the sculpt's own shapes, a Shape-chunk shape, a
+Superellipsoid), the mesh carries the field itself as a note
 (customData `sdf:field`, see field_note), so a renderer can draw the exact surface instead of
 the triangles.
 """
@@ -36,9 +49,10 @@ import logging
 import zlib
 
 import numpy as np
-from pxr import Sdf, Usd, UsdGeom, Vt
+from pxr import Gf, Sdf, Usd, UsdGeom, Vt
 
 from usd_chunks import chunk
+from usd_chunks.gizmo import runtime as chunk_gizmo
 
 try:
     from scipy import ndimage
@@ -55,15 +69,30 @@ logger = logging.getLogger(f"usd_chunks.{__name__}")
 LIST = "shapes"
 OPS = ["Add", "Subtract", "Intersect"]
 DETAILS = ["Preview", "Final"]
-_COLUMNS = ("mesh", "op", "blend")
+#: What a row is: a shape of the sculpt's own, or Mesh, a shape on the stage (the Shape column).
+FORMS = ["Mesh", "Cube", "Sphere", "Superellipsoid", "Cylinder", "Cone", "Torus", "Curve"]
+#: How a join is rounded: a round fillet, or a flat 45-degree chamfer.
+BLEND_MODES = ["Smooth", "Chamfer"]
+_TRANSLATE = ("tx", "ty", "tz")
+_ROTATE = ("rx", "ry", "rz")
+_SCALE = ("sx", "sy", "sz")
+_MIRROR = ("mirror_x", "mirror_y", "mirror_z")
+_COLUMNS = ("form", "on", "mesh", "op", "blend", "blend_mode", *_TRANSLATE, *_ROTATE, *_SCALE,
+            "ew", "ns", "radius", "radius_end", "curve", "bevel", "shell", "inflate", *_MIRROR)
+#: A new Curve: an S in the shape's own frame, from its foot to its top.
+CURVE = "0,-0.5,0  0.35,-0.15,0  -0.35,0.15,0  0,0.5,0"
+#: Segments a Curve is followed along (its tube's distance: to the nearest of them).
+CURVE_SEGMENTS = 24
 #: The shape prims with a formula of their own (the Shape chunk's, less Plane: it has no inside).
 IMPLICIT = ("Cube", "Sphere", "Cylinder", "Cone", "Capsule")
+#: Shapes a Bevel rounds: those with edges, shrunk by it and grown back round.
+BEVELLED = ("Cube", "Sphere", "Superellipsoid", "Cylinder", "Cone")
 #: The note Profile Solid leaves on its mesh: the exact prism it is (see profile_solid.prism_data).
 PRISM_KEY = "sdf:prism"
 #: The note Superellipsoid leaves on its mesh: the exact superellipsoid it is (see superellipsoid.shape_data).
 SUPER_KEY = "sdf:superellipsoid"
-#: The shapes with a formula: the shape prims and a Superellipsoid's mesh.
-FORMULA = (*IMPLICIT, "Superellipsoid")
+#: The shapes with a formula: the shape prims, a Superellipsoid's mesh, and the sculpt's own.
+FORMULA = (*IMPLICIT, "Superellipsoid", "Torus", "Curve")
 #: The note this chunk leaves on its mesh: the field it meshed (see field_note).
 FIELD_KEY = "sdf:field"
 #: Voxels past which a field is not built (about 1.3 GB of float32 working memory).
@@ -108,7 +137,35 @@ def smooth_intersect(a, b, k):
     return b + (a - b) * h + k * h * (1.0 - h)
 
 
+_HALF = float(np.sqrt(0.5))
+
+
+def chamfer_union(a, b, k):
+    """min(a, b), the meeting cut flat at 45 degrees over k (hg_sdf's fOpUnionChamfer)."""
+    if k <= 0:
+        return np.minimum(a, b)
+    return np.minimum(np.minimum(a, b), (a + b - k) * _HALF)
+
+
+def chamfer_intersect(a, b, k):
+    """max(a, b), its edges cut flat over k."""
+    if k <= 0:
+        return np.maximum(a, b)
+    return np.maximum(np.maximum(a, b), (a + b + k) * _HALF)
+
+
+def chamfer_subtract(a, b, k):
+    """`a` with `b` carved out, the cut's edge chamfered over k."""
+    return chamfer_intersect(a, -b, k)
+
+
 _JOIN = {"Add": smooth_union, "Subtract": smooth_subtract, "Intersect": smooth_intersect}
+_CHAMFER = {"Add": chamfer_union, "Subtract": chamfer_subtract, "Intersect": chamfer_intersect}
+
+
+def join_of(row):
+    """The row's join: its Op, rounded as its Blend Mode says."""
+    return (_CHAMFER if row.get("blend_mode") == "Chamfer" else _JOIN)[row["op"]]
 
 
 # -- the shapes' formulas ------------------------------------------------------------
@@ -218,6 +275,43 @@ def sdf_superellipsoid(q, size, ew, ns):
     return (g - 1.0) / np.maximum(_length(grad), 1e-12)
 
 
+def sdf_torus(q, ring, radius):
+    """A ring round Y: its tube's middle `ring` from the axis, the tube `radius` thick."""
+    return np.hypot(np.hypot(q[:, 0], q[:, 2]) - ring, q[:, 1]) - radius
+
+
+def bezier(ctrl, t):
+    """Points on the cubic Bezier through ctrl (4 x 3) at parameters t."""
+    t = np.asarray(t, dtype=np.float64)[:, None]
+    u = 1.0 - t
+    return u * u * u * ctrl[0] + 3 * u * u * t * ctrl[1] + 3 * u * t * t * ctrl[2] + t * t * t * ctrl[3]
+
+
+def sdf_tube(q, ctrl, r0, r1, segments=CURVE_SEGMENTS):
+    """A tube along the cubic Bezier ctrl, r0 thick at its start and r1 at its end: the distance
+    to the nearest of `segments` straight pieces of it, less the radius there."""
+    knots = bezier(ctrl, np.linspace(0.0, 1.0, segments + 1))
+    best = np.full(len(q), np.inf)
+    for i in range(segments):
+        a, e = knots[i], knots[i + 1] - knots[i]
+        h = np.clip(((q - a) @ e) / max(float(e @ e), 1e-30), 0.0, 1.0)
+        r = r0 + (r1 - r0) * (i + h) / segments
+        best = np.minimum(best, _length(q - a - h[:, None] * e) - r)
+    return best
+
+
+def parse_curve(text):
+    """A Curve's four points from its text ('x,y,z  x,y,z  x,y,z  x,y,z'); the default S if it
+    does not read as four."""
+    try:
+        values = [float(v) for v in (text or "").replace(",", " ").split()]
+    except ValueError:
+        values = []
+    if len(values) != 12:
+        values = [float(v) for v in CURVE.replace(",", " ").split()]
+    return np.asarray(values, dtype=np.float64).reshape(4, 3)
+
+
 #: Axis to Y: the order to read a point's coordinates in so the shape's axis is the second.
 _TO_Y = {"X": [1, 0, 2], "Y": [0, 1, 2], "Z": [0, 2, 1]}
 
@@ -271,16 +365,120 @@ def _to_sculpt(stage, prim, out_path, cache):
     return to_world
 
 
-def read_shape(stage, path, out_path, cache):
+def row_matrix(row, pivot=(0.0, 0.0, 0.0)):
+    """A row's Translate, Rotate and Scale about `pivot`, as transform.py composes them (scale,
+    rotate X then Y then Z, then move), as a numpy 4x4 in Gf's row-vector convention."""
+    t = Gf.Vec3d(*(float(row[n]) for n in _TRANSLATE))
+    r = [float(row[n]) for n in _ROTATE]
+    s = Gf.Vec3d(*(float(row[n]) for n in _SCALE))
+    p = Gf.Vec3d(*(float(v) for v in pivot))
+    turn = (Gf.Rotation(Gf.Vec3d(1, 0, 0), r[0]) * Gf.Rotation(Gf.Vec3d(0, 1, 0), r[1])
+            * Gf.Rotation(Gf.Vec3d(0, 0, 1), r[2]))
+    m = (Gf.Matrix4d().SetTranslate(-p) * Gf.Matrix4d().SetScale(s) * Gf.Matrix4d().SetRotate(turn)
+         * Gf.Matrix4d().SetTranslate(p) * Gf.Matrix4d().SetTranslate(t))
+    return np.asarray(m, dtype=np.float64)
+
+
+def _is_still(row):
+    """Whether a row's Translate, Rotate and Scale leave a shape where it is."""
+    return (all(float(row[n]) == 0.0 for n in (*_TRANSLATE, *_ROTATE))
+            and all(float(row[n]) == 1.0 for n in _SCALE))
+
+
+def row_shape(row):
+    """A row of the sculpt's own (any Form but Mesh) as a shape, as read_shape gives one: one
+    unit across at a Scale of 1, its middle at its Translate."""
+    m = row_matrix(row)
+    a = m[:3, :3]
+    scale = np.maximum(np.linalg.norm(a, axis=1), 1e-9)
+    shape = {"kind": row["form"], "rot": a / scale[:, None], "t": m[3, :3].copy(), "scale": scale}
+    form = row["form"]
+    if form == "Cube":
+        shape["size"] = 1.0
+    elif form == "Sphere":
+        shape["radius"] = 0.5
+    elif form == "Superellipsoid":
+        shape.update(size=[0.5, 0.5, 0.5], ew=max(float(row["ew"]), 0.02), ns=max(float(row["ns"]), 0.02))
+    elif form in ("Cylinder", "Cone"):
+        shape.update(radius=0.5, height=1.0, axis="Y")
+    elif form == "Torus":
+        radius = min(max(float(row["radius"]), 1e-4), 0.5)
+        shape.update(radius=radius, ring=0.5 - radius)
+    elif form == "Curve":
+        shape.update(ctrl=parse_curve(row["curve"]), r0=max(float(row["radius"]), 1e-4),
+                     r1=max(float(row["radius_end"]), 1e-4))
+    else:
+        return None
+    return shape
+
+
+def _local_box(shape):
+    """(lo, hi): a formula shape's box in its own frame, Scale applied."""
+    kind, s = shape["kind"], np.asarray(shape["scale"], dtype=np.float64)
+    if kind == "Curve":
+        c, r = shape["ctrl"] * s, max(shape["r0"], shape["r1"]) * float(np.cbrt(np.prod(s)))
+        return c.min(axis=0) - r, c.max(axis=0) + r
+    if kind == "Cube":
+        e = shape["size"] / 2.0 * s
+    elif kind == "Sphere":
+        e = shape["radius"] * s
+    elif kind == "Superellipsoid":
+        e = np.asarray(shape["size"]) * s
+    elif kind == "Torus":
+        out = shape["ring"] + shape["radius"]
+        e = np.array([out, shape["radius"], out]) * s
+    else:
+        r, h = shape["radius"], shape["height"] / 2.0
+        local = np.array([r, h + (r if kind == "Capsule" else 0.0), r])
+        order = _TO_Y.get(shape["axis"], _TO_Y["Y"])
+        e = np.empty(3)
+        e[order] = local
+        e = e * s
+    return -e, e
+
+
+def bevel(shape, amount):
+    """The shape with its edges rounded over `amount`: shrunk by it each way, then grown back
+    round (its distance less `amount`). Unchanged for shapes with no edges to round."""
+    if amount <= 0 or shape is None or shape["kind"] not in BEVELLED:
+        return shape
+    _lo, half = _local_box(shape)
+    factor = np.maximum(half - amount, 1e-4 * np.maximum(half, 1e-9)) / np.maximum(half, 1e-12)
+    return {**shape, "scale": np.asarray(shape["scale"], dtype=np.float64) * factor, "bevel": float(amount)}
+
+
+def mirrored(shape):
+    """The shape and its mirror images across the sculpt's axes its Mirror names: each a
+    reflection of the last (X, then those and Y, then those and Z)."""
+    out = [shape]
+    for axis, on in enumerate(shape.get("mirror") or ()):
+        if not on:
+            continue
+        flip = np.ones(3)
+        flip[axis] = -1.0
+        more = []
+        for s in out:
+            copy = {**s, "rot": s["rot"] * flip[None, :], "t": s["t"] * flip}
+            if "points" in s:
+                copy["points"] = s["points"] * flip
+            more.append(copy)
+        out += more
+    return out
+
+
+def read_shape(stage, path, out_path, cache, extra=None):
     """A shape as a dict, in the sculpt's space, or None when it is not one.
 
     Implicit shapes: kind, rot (3x3, rows the shape's axes), t, scale (per axis) and their
-    sizes. Meshes: kind 'Mesh', points and triangles.
+    sizes. Meshes: kind 'Mesh', points and triangles. `extra`, a numpy 4x4, moves it on
+    within the sculpt's space (a Mesh row's Translate, Rotate and Scale).
     """
     prim = stage.GetPrimAtPath(path)
     if not prim:
         return None
     m = _to_sculpt(stage, prim, out_path, cache)
+    if extra is not None:
+        m = m @ extra
     kind = prim.GetTypeName()
     if kind in IMPLICIT:
         a = m[:3, :3]
@@ -383,8 +581,24 @@ def _superellipsoid(prim, raw, m):
 
 
 def _implicit_local(shape):
-    """(formula, its sizes, axis order): the shape's sizes in its own frame, scale applied."""
+    """(formula, axis order): the shape's distance in its own frame, scale applied, less its Bevel."""
+    formula, order = _implicit_raw(shape)
+    amount = float(shape.get("bevel", 0.0))
+    if amount > 0:
+        return (lambda q: formula(q) - amount), order
+    return formula, order
+
+
+def _implicit_raw(shape):
     kind, s = shape["kind"], shape["scale"]
+    if kind == "Torus":
+        # Scaled unevenly, a bound: the distance in its unscaled frame times its least scale.
+        s3 = np.asarray(s, dtype=np.float64)
+        return (lambda q: sdf_torus(q / s3, shape["ring"], shape["radius"]) * float(s3.min())), [0, 1, 2]
+    if kind == "Curve":
+        s3 = np.asarray(s, dtype=np.float64)
+        ctrl, mean = shape["ctrl"] * s3, float(np.cbrt(np.prod(s3)))
+        return (lambda q: sdf_tube(q, ctrl, shape["r0"] * mean, shape["r1"] * mean)), [0, 1, 2]
     if kind == "Prism":
         args = (shape["loops"], shape["uvw"], shape["lo"], shape["hi"])
         return (lambda q: s * sdf_prism(q / s, *args)), [0, 1, 2]
@@ -406,27 +620,32 @@ def _implicit_local(shape):
     return (lambda q: sdf_cone(q, radius, half)), order
 
 
-def shape_bounds(shape):
-    """(lo, hi) of the shape in the sculpt's space."""
+def _bounds_one(shape):
     if shape["kind"] in ("Mesh", "Prism"):
         return shape["points"].min(axis=0), shape["points"].max(axis=0)
-    kind, s = shape["kind"], shape["scale"]
-    if kind == "Cube":
-        e = shape["size"] / 2.0 * s
-    elif kind == "Sphere":
-        e = shape["radius"] * s
-    elif kind == "Superellipsoid":
-        e = np.asarray(shape["size"]) * s
-    else:
-        r, h = shape["radius"], shape["height"] / 2.0
-        local = np.array([r, h + (r if kind == "Capsule" else 0.0), r])
-        order = _TO_Y.get(shape["axis"], _TO_Y["Y"])
-        e = np.empty(3)
-        e[order] = local
-        e = e * s
-    corners = np.array([[x, y, z] for x in (-e[0], e[0]) for y in (-e[1], e[1]) for z in (-e[2], e[2])])
+    lo, hi = _local_box(shape)
+    corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
     placed = corners @ shape["rot"] + shape["t"]
     return placed.min(axis=0), placed.max(axis=0)
+
+
+def shape_bounds(shape):
+    """(lo, hi) of the shape in the sculpt's space: its mirror images too, grown by its Bevel
+    (it was shrunk by it) and its Inflate."""
+    boxes = [_bounds_one(s) for s in mirrored(shape)]
+    pad = float(shape.get("bevel", 0.0)) + max(float(shape.get("inflate", 0.0)), 0.0)
+    return np.min([b[0] for b in boxes], axis=0) - pad, np.max([b[1] for b in boxes], axis=0) + pad
+
+
+def finish(d, shape):
+    """A shape's distance with its Inflate (grown by it) and Thickness (hollowed to a shell that
+    deep, its outside where it was) done to it."""
+    inflate, shell = float(shape.get("inflate", 0.0)), float(shape.get("shell", 0.0))
+    if inflate:
+        d = d - inflate
+    if shell > 0:
+        d = np.maximum(d, -d - shell)
+    return d
 
 
 # -- a shape's field on the sculpt's grid -----------------------------------------------
@@ -462,7 +681,16 @@ def _prism_on_axes(shape, lo, voxel, a0, a1):
 
 
 def implicit_field(shape, lo, voxel, a0, a1):
-    """The shape's signed distance on the grid cells a0..a1, by its formula, a slab at a time."""
+    """The shape's signed distance on the grid cells a0..a1, by its formula, a slab at a time;
+    the nearest of it and its mirror images."""
+    out = None
+    for one in mirrored(shape):
+        d = _implicit_one(one, lo, voxel, a0, a1)
+        out = d if out is None else np.minimum(out, d)
+    return out
+
+
+def _implicit_one(shape, lo, voxel, a0, a1):
     if shape["kind"] == "Prism":
         fast = _prism_on_axes(shape, lo, voxel, a0, a1)
         if fast is not None:
@@ -697,7 +925,7 @@ def _orient(verts, faces):
 def grid_of(shapes, rows, resolution):
     """(lo, hi, voxel, dims, capped): the grid the shapes are fused on, round the added shapes'
     box padded by the largest Blend and three cells; None with nothing added."""
-    adds = [s for s, r in zip(shapes, rows) if s is not None and r["op"] == "Add"]
+    adds = [s for s, r in zip(shapes, rows) if s is not None and r["op"] == "Add" and r.get("on", True)]
     if not adds:
         return None
     boxes = [shape_bounds(s) for s in adds]
@@ -725,9 +953,12 @@ def field_note(shapes, rows, used, resolution, points):
     CRC-32 of the mesh's points as float32: a mesh changed since no longer matches) and shapes,
     in the order they are joined, each as read_shape gives it (kind, rot: rows its axes, t,
     scale, and its sizes) with its row's op and blend. The joins and formulas are this
-    module's: smooth_union, smooth_subtract and smooth_intersect, sdf_box, sdf_sphere,
-    sdf_cylinder, sdf_capsule, sdf_cone and sdf_superellipsoid (size: its three half extents, ew and
-    ns its exponents), a round's radius scaled by its mean (_implicit_local).
+    module's: smooth_union, smooth_subtract and smooth_intersect (chamfer_* when chamfer),
+    sdf_box, sdf_sphere, sdf_cylinder, sdf_capsule, sdf_cone, sdf_superellipsoid (size: its three
+    half extents, ew and ns its exponents), sdf_torus (ring, radius) and sdf_tube (ctrl: four
+    points, r0, r1), a round's radius scaled by its mean (_implicit_local). Then, when there: less
+    bevel; mirror (per axis: the nearest of it and its reflections across the sculpt's axes,
+    see mirrored); less inflate; shell (max(d, -d - shell)), see finish.
     """
     picked = [(shapes[i], rows[i]) for i in used]
     if not picked or any(s is None or s["kind"] not in FORMULA for s, _ in picked):
@@ -740,10 +971,15 @@ def field_note(shapes, rows, used, resolution, points):
     for shape, row in picked:
         item = {"kind": shape["kind"], "rot": shape["rot"].reshape(-1).tolist(), "t": shape["t"].tolist(),
                 "scale": np.asarray(shape["scale"], dtype=np.float64).tolist(),
-                "op": row["op"], "blend": max(float(row["blend"]), 0.0)}
-        for key in ("size", "radius", "height", "axis", "ew", "ns"):
+                "op": row["op"], "blend": max(float(row["blend"]), 0.0),
+                "chamfer": row.get("blend_mode") == "Chamfer"}
+        for key in ("size", "radius", "height", "axis", "ew", "ns", "ring", "r0", "r1", "bevel", "shell", "inflate"):
             if key in shape:
                 item[key] = shape[key]
+        if "ctrl" in shape:
+            item["ctrl"] = np.asarray(shape["ctrl"], dtype=np.float64).reshape(-1).tolist()
+        if any(shape.get("mirror") or ()):
+            item["mirror"] = [bool(v) for v in shape["mirror"]]
         out.append(item)
     check = zlib.crc32(np.ascontiguousarray(points, dtype=np.float32).tobytes())
     return json.dumps({"lo": lo.tolist(), "hi": hi.tolist(), "voxel": float(voxel), "check": check, "shapes": out})
@@ -767,7 +1003,9 @@ def fuse(shapes, rows, resolution):
     volume = np.full(tuple(dims), _FAR, dtype=np.float32)
     started = False
     for i, (shape, row) in enumerate(zip(shapes, rows)):
-        name = Sdf.Path(row["mesh"]).name if row["mesh"] else f"row {i}"
+        if not row.get("on", True):
+            continue
+        name = row_name(row, i)
         if shape is None:
             notes.append(f"{name}: skipped, not a shape")
             continue
@@ -776,7 +1014,8 @@ def fuse(shapes, rows, resolution):
             continue
         k = max(float(row["blend"]), 0.0)
         if shape["kind"] == "Mesh":
-            got = mesh_field(shape, lo, voxel, dims, reach=k + EXACT_BAND * voxel)
+            grow = max(float(shape.get("inflate", 0.0)), 0.0) + max(float(shape.get("shell", 0.0)), 0.0)
+            got = mesh_field(shape, lo, voxel, dims, reach=k + grow + EXACT_BAND * voxel)
             if got is None:
                 notes.append(f"{name}: skipped, not closed (no inside)")
                 continue
@@ -785,15 +1024,18 @@ def fuse(shapes, rows, resolution):
             region = _region(shape, k, lo, voxel, dims)
             a0, a1 = region if region is not None else (np.zeros(3, int), np.zeros(3, int))
             d = implicit_field(shape, lo, voxel, a0, a1) if region is not None else None
+        if d is not None and d.size:
+            d = finish(d, shape)
         sl = tuple(slice(int(x0), int(x1)) for x0, x1 in zip(a0, a1))
+        join = join_of(row)
         if row["op"] == "Intersect":
             # Only where both are: everything outside this shape's reach goes.
             kept = volume[sl].copy() if d is not None else None
             volume.fill(_FAR)
             if d is not None and d.size:
-                volume[sl] = smooth_intersect(kept, d, k)
+                volume[sl] = join(kept, d, k)
         elif d is not None and d.size:
-            volume[sl] = _JOIN[row["op"]](volume[sl], d, k)
+            volume[sl] = join(volume[sl], d, k)
         started = True
         used.append(i)
     np.nan_to_num(volume, copy=False, nan=_FAR, posinf=_FAR, neginf=-_FAR)   # a degenerate shape: no surface of its own
@@ -810,6 +1052,18 @@ def fuse(shapes, rows, resolution):
 
 # -- the chunk ---------------------------------------------------------------------------
 
+# The dots to click a shape by: a handle type usd_chunks may not have yet. Without it, Edit
+# Shape picks the row the handle is on.
+try:
+    from usd_chunks.gizmo.types import GIZMO_TYPES as _GIZMO_TYPES
+
+    _HAS_POINTS_HANDLE = "points" in _GIZMO_TYPES
+except ImportError:  # pragma: no cover - an older usd_chunks
+    _HAS_POINTS_HANDLE = False
+
+# The row's move at the start of a handle drag, {id(chunk): Gf.Matrix4d}.
+_DRAG_START: dict = {}
+
 
 def _rows(node):
     return node.get_param(LIST, chunk.is_inst(chunk.ListGroup))
@@ -823,6 +1077,28 @@ def _row(node, i):
     return {n: _cell(node, n, i).value for n in _COLUMNS}
 
 
+def _set_row(node, i, values):
+    for name, value in values.items():
+        cell = _cell(node, name, i)
+        if cell.value != value:
+            cell.value = value
+
+
+def row_name(row, i):
+    """A row's shape in a word or two: its Form and number, or its Mesh's name."""
+    if row["form"] == "Mesh":
+        return Sdf.Path(row["mesh"]).name if row["mesh"] and Sdf.Path.IsValidPathString(row["mesh"]) else f"row {i}"
+    return f"{row['form']} {i}"
+
+
+def _defaults(node, form):
+    """A new row of `form`: at the sculpt's middle, one unit across, Add, the New Blend."""
+    return {"form": form, "on": True, "mesh": "", "op": "Add", "blend": float(node.get_param("blend").value),
+            "blend_mode": "Smooth", **{n: 0.0 for n in (*_TRANSLATE, *_ROTATE)}, **{n: 1.0 for n in _SCALE},
+            "ew": 0.3, "ns": 0.3, "radius": 0.15 if form == "Torus" else 0.1, "radius_end": 0.1, "curve": CURVE,
+            "bevel": 0.0, "shell": 0.0, "inflate": 0.0, **{n: False for n in _MIRROR}}
+
+
 def _out_path(node):
     text = (node.get_param("prim_path").value or "").strip()
     if not text or not Sdf.Path.IsValidPathString(text) or not Sdf.Path(text).IsAbsolutePath():
@@ -831,21 +1107,23 @@ def _out_path(node):
 
 
 def sync_rows(node, found):
-    """One row per shape, in their order: a row kept for a shape still there, a new one Add."""
+    """A Mesh row for each shape found under Shapes: kept, with its settings, while the shape is
+    there; a new one, Add, at the end. The sculpt's own rows stay as they are."""
     rows = _rows(node)
     current = [_row(node, i) for i in range(rows.size)]
     wanted = [str(p) for p in found]
-    if [r["mesh"] for r in current] == wanted:
+    keep = [(i, r) for i, r in enumerate(current) if r["form"] != "Mesh" or not r["mesh"] or r["mesh"] in wanted]
+    have = {r["mesh"] for _i, r in keep if r["form"] == "Mesh"}
+    new = [p for p in wanted if p not in have]
+    if len(keep) == len(current) and not new:
         return
-    by_path = {r["mesh"]: r for r in current}
-    blend = float(node.get_param("blend").value)
     with chunk.change_block():
-        rows.size = len(wanted)
-        for i, path in enumerate(wanted):
-            old = by_path.get(path, {"op": "Add", "blend": blend})
-            _cell(node, "mesh", i).value = path
-            _cell(node, "op", i).value = old["op"]
-            _cell(node, "blend", i).value = float(old["blend"])
+        rows.size = len(keep) + len(new)
+        for j, (i, r) in enumerate(keep):
+            if i != j:
+                _set_row(node, j, r)
+        for j, path in enumerate(new, start=len(keep)):
+            _set_row(node, j, {**_defaults(node, "Mesh"), "mesh": path})
 
 
 def _key_of(shape):
@@ -857,13 +1135,39 @@ def _key_of(shape):
     return hash(repr({k: (v.round(9).tolist() if isinstance(v, np.ndarray) else v) for k, v in shape.items()}))
 
 
+def _mesh_pivot(base):
+    """Where a Mesh row turns and scales about: the middle of its shape's box."""
+    lo, hi = _bounds_one(base)
+    return (lo + hi) / 2.0
+
+
+def shape_of(stage, row, out_path, cache, by_path):
+    """A row's shape, as read_shape gives one, with its Bevel, Thickness, Inflate and Mirror; None
+    when it has none (a Mesh row whose shape is gone or is not one)."""
+    if row["form"] == "Mesh":
+        base = by_path.get(row["mesh"])
+        if base is None or _is_still(row):
+            shape = base
+        else:
+            shape = read_shape(stage, row["mesh"], out_path, cache, extra=row_matrix(row, _mesh_pivot(base)))
+    else:
+        shape = row_shape(row)
+    if shape is None:
+        return None
+    shape = bevel(shape, float(row["bevel"]))
+    shape = {**shape, "shell": max(float(row["shell"]), 0.0), "inflate": float(row["inflate"])}
+    if shape["kind"] != "Mesh":   # a triangle mesh's mirror image would overlap it: not one closed mesh
+        shape["mirror"] = [bool(row[n]) for n in _MIRROR]
+    return shape
+
+
 def _result(node, stage, out_path, found):
     rows = [_row(node, i) for i in range(_rows(node).size)]
     final = node.get_param("detail").value == "Final"
     resolution = int(node.get_param("final_resolution" if final else "resolution").value)
     cache = UsdGeom.XformCache()
     by_path = {str(p): read_shape(stage, p, out_path, cache) for p in found}
-    shapes = [by_path.get(r["mesh"]) for r in rows]
+    shapes = [shape_of(stage, r, out_path, cache, by_path) if r["on"] else None for r in rows]
     key = (repr(rows), resolution, tuple(_key_of(s) for s in shapes))
     cached = _CACHE.get(id(node))
     if cached is not None and cached[0] == key:
@@ -897,6 +1201,26 @@ def _write_mesh(stage, out_path, verts, faces, normals):
     mesh.GetExtentAttr().Set(UsdGeom.Mesh.ComputeExtent(vt))
 
 
+def _row_label(row, i) -> str:
+    """A row in one line, for its folded header: '2  Sphere 2  Subtract  smooth 0.1'."""
+    text = f"{i}  {row_name(row, i)}  {row['op']}"
+    if float(row["blend"]) > 0:
+        text += f"  {row['blend_mode'].lower()} {float(row['blend']):.2g}"
+    return text if row["on"] else text + "  (off)"
+
+
+def _label_rows(node) -> None:
+    rows = _rows(node)
+    for i, group in enumerate(getattr(rows, "proxy_params", ())[: rows.size]):
+        label = _row_label(_row(node, i), i)
+        if group.label != label:
+            group.label = label
+
+
+def _relabel(owner, notice, sender):
+    _label_rows(owner)
+
+
 def execute(node: chunk.Chunk) -> None:
     readout = node.get_param("readout")
     if not _HAS_DEPS:
@@ -908,9 +1232,10 @@ def execute(node: chunk.Chunk) -> None:
         readout.value = "give the sculpt a valid prim path, e.g. /sculpt"
         return
     stage = node.get_stage()
-    ours = [_cell(node, "mesh", i).value for i in range(_rows(node).size)]
+    ours = [_cell(node, "mesh", i).value for i in range(_rows(node).size) if _cell(node, "form", i).value == "Mesh"]
     found = find_shapes(stage, node.get_param("shapes_path").value, out_path, ours)
     sync_rows(node, found)
+    _label_rows(node)
     verts, faces, normals, notes, used, note = _result(node, stage, out_path, found)
     _write_mesh(stage, out_path, verts, faces, normals)
     prim = stage.GetPrimAtPath(out_path)
@@ -920,38 +1245,241 @@ def execute(node: chunk.Chunk) -> None:
         prim.ClearCustomDataByKey(FIELD_KEY)
     if node.get_param("remove").value:
         for i in used:
-            stage.OverridePrim(_row(node, i)["mesh"]).SetActive(False)
+            row = _row(node, i)
+            if row["form"] == "Mesh":
+                stage.OverridePrim(row["mesh"]).SetActive(False)
     done = [f"{len(faces)} triangles ({node.get_param('detail').value.lower()}) at {out_path}"] if verts is not None else []
-    readout.value = "; ".join(notes + done) or "point Shapes at shapes"
+    readout.value = "; ".join(notes + done) or "add a shape: + Cube, + Sphere, ..."
+
+
+# -- the viewport: a dot on each shape, a handle on the one being edited -----------------
+
+
+def _active(node):
+    """The row the viewport edits: Edit Shape, or the last one when it is -1 (or past the end)."""
+    n = _rows(node).size
+    if not n:
+        return None
+    i = int(node.get_param("active").value)
+    return n - 1 if i < 0 or i >= n else i
+
+
+def _handle_row(gizmo):
+    """The row a handle is for: 'move_3' is row 3's; the dots, 'pick', no row's."""
+    try:
+        kind, i = gizmo.rsplit("_", 1)
+        return kind, int(i)
+    except ValueError:
+        return gizmo, None
+
+
+def _pivot(node, i):
+    """Where row i turns and scales about, before its own move: its Mesh's middle, else the
+    sculpt's origin (a shape of the sculpt's own is built about it, then moved). None: no shape."""
+    row = _row(node, i)
+    if row["form"] != "Mesh":
+        return (0.0, 0.0, 0.0)
+    out_path = _out_path(node)
+    if not row["mesh"] or out_path is None or not Sdf.Path.IsValidPathString(row["mesh"]):
+        return None
+    base = read_shape(node.get_stage(), row["mesh"], out_path, UsdGeom.XformCache())
+    return None if base is None else tuple(float(v) for v in _mesh_pivot(base))
+
+
+def _gf_matrix(row, pivot):
+    return Gf.Matrix4d(row_matrix(row, pivot).tolist())
+
+
+def _middle(node, i):
+    """Where row i's shape is: its pivot, moved by its Translate."""
+    pivot = _pivot(node, i)
+    if pivot is None:
+        return None
+    row = _row(node, i)
+    return tuple(float(p) + float(row[n]) for p, n in zip(pivot, _TRANSLATE))
+
+
+def gizmos(node):
+    """A dot on each shape, to click it into Edit Shape, and a transform handle on that one."""
+    i = _active(node)
+    if i is None:
+        return []
+    out = []
+    if _HAS_POINTS_HANDLE:
+        out.append(chunk.Gizmo("pick", type="points", label="Shapes", anchor="prim_path", driver=["active"],
+                               editmode="onChunkSelection"))
+    out.append(chunk.Gizmo(f"move_{i}", type="transform", label=row_name(_row(node, i), i), anchor="prim_path",
+                           driver=[f"{LIST}.{n}[{i}]" for n in (*_TRANSLATE, *_ROTATE, *_SCALE)]))
+    return out
+
+
+def gizmo_points(node, gizmo):
+    """The dots: one at each row's shape, in the sculpt's space (its mesh's own)."""
+    if gizmo != "pick":
+        return None
+    middles = [_middle(node, i) for i in range(_rows(node).size)]
+    return np.asarray([m if m is not None else (0.0, 0.0, 0.0) for m in middles], dtype=np.float64).reshape(-1, 3)
+
+
+def gizmo_picked(node, gizmo):
+    """The dot lit: the shape being edited."""
+    if gizmo != "pick":
+        return None
+    i = _active(node)
+    return [] if i is None else [i]
+
+
+def gizmo_offset(node, gizmo):
+    """A shape's handle sits at its middle."""
+    kind, i = _handle_row(gizmo)
+    if kind != "move" or i is None or i >= _rows(node).size:
+        return None
+    return _middle(node, i)
+
+
+def _drag_started(owner, notice, sender):
+    i = _active(owner)
+    if i is not None:
+        pivot = _pivot(owner, i)
+        if pivot is not None:
+            _DRAG_START[id(owner)] = _gf_matrix(_row(owner, i), pivot)
+
+
+def _drag_finished(owner, notice, sender):
+    _DRAG_START.pop(id(owner), None)
+
+
+def gizmo_changed(node, gizmo, value):
+    """A dot clicked: its shape goes into Edit Shape. The handle: turned into the row's
+    Translate, Rotate and Scale."""
+    kind, i = _handle_row(gizmo)
+    if kind == "pick":
+        text = value[0] if isinstance(value, (list, tuple)) else value
+        ids = [j for j in chunk_gizmo.parse_points(str(text)) if 0 <= j < _rows(node).size]
+        if ids:
+            node.get_param("active").value = ids[-1]
+        return True
+    if kind != "move" or i is None or i >= _rows(node).size:
+        return False
+    pivot = _pivot(node, i)
+    out_path = _out_path(node)
+    if pivot is None or out_path is None:
+        return False
+    prim = node.get_stage().GetPrimAtPath(out_path)
+    local = UsdGeom.Xformable(prim).GetLocalTransformation() if prim else Gf.Matrix4d(1.0)
+    change = Gf.Matrix4d(value) * local.GetInverse()
+    start = _DRAG_START.get(id(node)) or _gf_matrix(_row(node, i), pivot)
+    parts = chunk_gizmo.decompose(start * change, pivot=pivot)
+    with chunk.change_block():
+        for names, part in ((_TRANSLATE, "translate"), (_ROTATE, "rotate"), (_SCALE, "scale")):
+            for name, component in zip(names, parts[part]):
+                _cell(node, name, i).value = float(component)
+    return True
+
+
+# -- adding and taking away shapes ---------------------------------------------------------
+
+
+def _adder(form):
+    def add(owner, notice, sender):
+        rows = _rows(owner)
+        with chunk.change_block():
+            rows.size = rows.size + 1
+            _set_row(owner, rows.size - 1, _defaults(owner, form))
+            owner.get_param("active").value = -1
+    return add
+
+
+#: The shapes a button adds.
+ADDABLE = [f for f in FORMS if f != "Mesh"]
+_ADD = {form: _adder(form) for form in ADDABLE}
+
+
+def _remove_shape(owner, notice, sender):
+    """Take the row being edited away (a Mesh row comes back while its shape is under Shapes:
+    turn it off instead)."""
+    i = _active(owner)
+    if i is None:
+        return
+    rows = _rows(owner)
+    with chunk.change_block():
+        for j in range(i, rows.size - 1):
+            _set_row(owner, j, _row(owner, j + 1))
+        rows.size = rows.size - 1
+        owner.get_param("active").value = -1
 
 
 _LABELED = chunk.ChunkFlags.ParamFlags.LABELED
 
+#: What the node says about the viewport.
+HOW = ("+ a shape, then move it with its handle (W move, E rotate, R scale)\n"
+       "Click a shape's dot to edit it; each row folds to a line")
+
 
 def main():
     flags = chunk.ChunkFlags.ParamFlags
+    groups = chunk.ChunkFlags.GroupFlags
     chunk_api = chunk.Chunk("SDF Sculpt")
+    buttons = {form: chunk.Button(f"add_{form.lower()}", f"+ {form}") for form in ADDABLE}
+    remove = chunk.Button("remove_shape", "Remove Shape",
+                          tooltip="Take the shape being edited (Edit Shape) out of the list.")
+    fold = getattr(groups, "FOLD_ROWS", groups.NONE)
     shapes = chunk.ListGroup(LIST, "Shapes List",
-                             tooltip="One row per shape under Shapes, joined in order to what the rows above made.\n"
-                                     "Filled in from the shapes found; set each one's Op and Blend.")
-    shapes.add_params([
-        chunk.LineEdit("mesh", "Shape", tooltip="The shape this row joins in. Filled in from Shapes."),
+                             tooltip="One shape per row, joined in order to what the rows above made.\n"
+                                     "+ buttons add the sculpt's own; shapes under Shapes come in as Mesh rows.",
+                             flags=groups.LABELED | groups.FRAMED | groups.LIST | groups.COLLAPSABLE | fold)
+    columns = [
+        chunk.Menu("form", "Form", menu_items=FORMS, default_value="Mesh",
+                   tooltip="The shape. Mesh: the shape on the stage that Mesh names (found under Shapes)."),
+        chunk.Checkbox("on", "On", default_value=True, tooltip="Off: left out, as if it were not there."),
+        chunk.LineEdit("mesh", "Mesh", tooltip="Form Mesh: the shape on the stage this row joins in. Filled in from Shapes."),
         chunk.Menu("op", "Op", menu_items=OPS, default_value="Add",
                    tooltip="Add: joined on. Subtract: carved out of what is above.\n"
                            "Intersect: only where it and what is above both are."),
         chunk.Slider("blend", "Blend", default_value=0.1, min_value=0.0, max_value=2.0,
                      tooltip="How far the join is rounded: a fillet, a soft groove, a rounded cut. 0: sharp."),
-    ])
+        chunk.Menu("blend_mode", "Blend Mode", menu_items=BLEND_MODES, default_value="Smooth",
+                   tooltip="Smooth: a round fillet. Chamfer: a flat 45-degree cut."),
+    ]
+    for names, default, lo, hi in ((_TRANSLATE, 0.0, -100.0, 100.0), (_ROTATE, 0.0, -180.0, 180.0),
+                                   (_SCALE, 1.0, 0.0, 100.0)):
+        columns += [chunk.Slider(n, n.upper(), default_value=default, min_value=lo, max_value=hi) for n in names]
+    columns += [
+        chunk.Slider("ew", "Squareness Around", default_value=0.3, min_value=0.02, max_value=4.0,
+                     tooltip="Superellipsoid: its round across (0 a square, 1 round, 2 a diamond)."),
+        chunk.Slider("ns", "Squareness Up", default_value=0.3, min_value=0.02, max_value=4.0,
+                     tooltip="Superellipsoid: its round from top to bottom."),
+        chunk.Slider("radius", "Radius", default_value=0.1, min_value=0.0, max_value=1.0,
+                     tooltip="Torus: its tube's radius. Curve: the tube's radius at its start."),
+        chunk.Slider("radius_end", "Radius End", default_value=0.1, min_value=0.0, max_value=1.0,
+                     tooltip="Curve: the tube's radius at its end."),
+        chunk.LineEdit("curve", "Curve", default_value=CURVE,
+                       tooltip="Curve: the Bezier's four points 'x,y,z  x,y,z  x,y,z  x,y,z', in the shape's own\n"
+                               "frame (a Scale of 1: one unit across). It starts at the first, ends at the last."),
+        chunk.Slider("bevel", "Bevel", default_value=0.0, min_value=0.0, max_value=1.0,
+                     tooltip="Rounds the shape's edges over this distance (Cube, Cylinder, Cone, ...)."),
+        chunk.Slider("shell", "Thickness", default_value=0.0, min_value=0.0, max_value=1.0,
+                     tooltip="Hollows the shape to a shell this thick, its outside where it was. 0: solid.\n"
+                             "Subtract a shape from it to see in."),
+        chunk.Slider("inflate", "Inflate", default_value=0.0, min_value=-1.0, max_value=1.0,
+                     tooltip="Grows the shape by this distance all round (negative shrinks it)."),
+        *(chunk.Checkbox(n, f"Mirror {n[-1].upper()}", default_value=False,
+                         tooltip="Also its mirror image across the sculpt's own axis (its middle plane).")
+          for n in _MIRROR),
+    ]
+    shapes.add_params(columns)
     shapes.size = 0
+    if fold:
+        shapes.set_state(chunk.ChunkFlags.State.COLLAPSED)
     chunk_api.add_params([
         chunk.LineEdit("shapes_path", "Shapes", default_value="/sculpt_shapes", flags=_LABELED | flags.PRIM_SELECTION,
-                       tooltip="The shapes to fuse: a prim with shapes under it (Shape's Cube, Sphere, Cylinder,\n"
-                               "Cone, Capsule, or meshes), or the shapes. Comma-separate several.\n"
-                               "Their order there is the order they are joined in."),
+                       tooltip="Shapes on the stage to fuse too: a prim with shapes under it (Shape's Cube, Sphere,\n"
+                               "Cylinder, Cone, Capsule, or meshes), or the shapes. Comma-separate several.\n"
+                               "Each comes in as a Mesh row."),
         chunk.LineEdit("prim_path", "Prim Path", default_value="/sculpt", flags=_LABELED,
                        tooltip="The fused mesh to make, e.g. /Creature/body."),
         chunk.Checkbox("remove", "Remove Shapes", default_value=True,
-                       tooltip="Deactivate the shapes fused, so only the fused mesh goes on downstream.\n"
+                       tooltip="Deactivate the stage's shapes fused, so only the fused mesh goes on downstream.\n"
                                "Off: they stay, to see and move in the viewport."),
         chunk.Slider("blend", "New Blend", default_value=0.1, min_value=0.0, max_value=2.0, flags=_LABELED,
                      tooltip="The Blend a new row starts with."),
@@ -962,9 +1490,18 @@ def main():
                      flags=_LABELED, tooltip="Preview: cells along the form's longest side."),
         chunk.Slider("final_resolution", "Final Resolution", default_value=200, min_value=16, max_value=400,
                      is_int=True, flags=_LABELED, tooltip="Final: cells along the form's longest side."),
-        shapes,
+        chunk.Slider("active", "Edit Shape", default_value=-1, min_value=-1, max_value=500, is_int=True,
+                     flags=_LABELED, tooltip="The row the viewport's handle moves. -1: the last one."),
+        chunk.Label("how", "", default_value=HOW),
+        *buttons.values(), remove, shapes,
         chunk.Label("readout", "", default_value=""),
     ])
+    for form, button in buttons.items():
+        chunk_api.add_callback(_ADD[form], sender=button)
+    chunk_api.add_callback(_remove_shape, sender=remove)
+    chunk_api.add_callback(_relabel, sender=shapes, notice_alias=chunk.ChunkNoticeAlias.GROUP_CHANGED)
+    chunk_api.add_callback(_drag_started, notice_alias=chunk.ChunkNoticeAlias.GIZMO_START)
+    chunk_api.add_callback(_drag_finished, notice_alias=chunk.ChunkNoticeAlias.GIZMO_STOP)
     return chunk_api
 
 
@@ -974,13 +1511,25 @@ def config():
         icon="merge",
         requirements=["numpy>=2,<3", "scipy>=1.11,<2", "scikit-image>=0.22,<1"],
         description="""
-        Fuses shapes into one mesh: each a signed distance field, added, subtracted or
-        intersected in turn, with a Blend rounding each join, then meshed once.
+        Sculpts a form from shapes fused into one mesh: each a signed distance field, added,
+        subtracted or intersected in turn, each join rounded (Smooth) or cut flat (Chamfer)
+        over its Blend, then meshed once.
 
-        Build the form from Shape's Cube, Sphere, Cylinder, Cone and Capsule (exact fields) or
-        any closed mesh, placed with Transform chunks, and point Shapes at them. The list fills
-        itself, one row per shape in their order: set each row's Op (Add, Subtract, Intersect)
-        and Blend. Meshed at Resolution while you work, at Final Resolution with Detail on
-        Final. Remove Shapes (on) takes the shapes fused out, so only the fused mesh goes on.
+        The quick way: + Cube, + Sphere, + Superellipsoid, + Cylinder, + Cone, + Torus, + Curve
+        add the sculpt's own shapes, one row each, with no chunks or prims of their own. Move
+        the one being edited (Edit Shape, -1 the last) with its transform handle; click a
+        shape's dot to edit it. Each row has its Translate, Rotate, Scale (1: one unit
+        across), Bevel (round edges), Thickness (hollow it), Inflate, Mirror X/Y/Z. A Curve is
+        a tube along a Bezier (Curve: four points; Radius, Radius End).
+
+        Agents and scripts write the rows: shapes=[{"form": "Superellipsoid", "sx": 2, "sy": 1,
+        "sz": 1.2, "ew": 0.3, "ns": 0.3}, {"form": "Sphere", "op": "Subtract", "ty": 0.5,
+        "blend": 0.05}, {"form": "Curve", "curve": "0,0,0 0,1,0 1,1,0 1,2,0", "radius": 0.1,
+        "mirror_x": true}].
+
+        Shapes on the stage work too: Shape's Cube, Sphere, Cylinder, Cone and Capsule, a
+        Superellipsoid, a Profile Solid (exact fields) or any closed mesh, under Shapes, come
+        in as Mesh rows. Meshed at Resolution while you work, at Final Resolution with Detail
+        on Final. Remove Shapes (on) takes the stage's shapes fused out.
         """,
     )

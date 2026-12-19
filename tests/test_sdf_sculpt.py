@@ -419,3 +419,136 @@ def test_the_field_names_the_points_it_was_made_with(scene):
     stage = scene.get_stage()
     raw = UsdGeom.Mesh(stage.GetPrimAtPath("/sculpt")).GetPointsAttr().Get()
     assert _note(stage)["check"] == zlib.crc32(np.ascontiguousarray(raw, dtype=np.float32).tobytes())
+
+
+# -- the sculpt's own shapes ---------------------------------------------------------------
+
+
+def _own(scene, rows, **params):
+    params.setdefault("blend", 0.0)
+    params.setdefault("resolution", 96)
+    params.setdefault("prim_path", "/sculpt")
+    return scene.add("sdf_sculpt", shapes_path="", shapes=rows, **params)
+
+
+def _row_of(form, **cells):
+    return {"form": form, "blend": 0.0, **cells}
+
+
+@pytest.mark.parametrize("form, volume", [
+    ("Cube", 1.0),
+    ("Sphere", 4.0 / 3.0 * np.pi * 0.5 ** 3),
+    ("Cylinder", np.pi * 0.25),
+    ("Cone", np.pi * 0.25 / 3.0),
+    ("Torus", 2 * np.pi ** 2 * 0.35 * 0.15 ** 2),
+])
+def test_an_own_shape_is_one_unit_across_at_scale_one(scene, form, volume):
+    node = _own(scene, [_row_of(form, radius=0.15)])
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    assert _is_closed(tris), node.get_param("readout").value
+    assert _volume(pts, tris) == pytest.approx(volume, rel=0.05)
+    assert np.allclose(pts.min(axis=0)[[0, 2]], -0.5, atol=0.02)
+
+
+def test_own_shapes_move_turn_and_scale_by_their_row(scene):
+    _own(scene, [_row_of("Cube", tx=2.0, ty=1.0, sx=2.0, sy=0.5, sz=1.0, ry=90.0)])
+    pts, _tris = _points(scene.get_stage(), "/sculpt")
+    lo, hi = pts.min(axis=0), pts.max(axis=0)
+    assert np.allclose(lo, [1.5, 0.75, -1.0], atol=0.03) and np.allclose(hi, [2.5, 1.25, 1.0], atol=0.03)
+
+
+def test_bevel_rounds_a_cube_s_edges_and_thickness_hollows_it(scene):
+    _own(scene, [_row_of("Cube", bevel=0.2)])
+    stage = scene.get_stage()
+    pts, tris = _points(stage, "/sculpt")
+    a, r = 1.0 - 0.4, 0.2      # a box 0.6 across, grown 0.2 round: faces, edges as quarter rounds, corners
+    rounded = a ** 3 + 6 * a * a * r + 3 * np.pi * r * r * a + 4.0 / 3.0 * np.pi * r ** 3
+    assert _volume(pts, tris) == pytest.approx(rounded, rel=0.05)
+    assert np.allclose(pts.max(axis=0), 0.5, atol=0.02)      # as big as it was
+    node = _own(scene, [_row_of("Sphere", shell=0.1)], prim_path="/hollow")
+    pts, tris = _points(stage, "/hollow")
+    assert _volume(pts, tris) == pytest.approx(4.0 / 3.0 * np.pi * (0.5 ** 3 - 0.4 ** 3), rel=0.08), \
+        node.get_param("readout").value
+
+
+def test_mirror_adds_the_shape_s_mirror_image(scene):
+    _own(scene, [_row_of("Sphere", tx=1.0, mirror_x=True)])
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    assert _volume(pts, tris) == pytest.approx(2 * 4.0 / 3.0 * np.pi * 0.125, rel=0.05)
+    assert pts[:, 0].min() == pytest.approx(-1.5, abs=0.02)
+
+
+def test_a_curve_is_a_tube_along_its_bezier(scene):
+    node = _own(scene, [_row_of("Curve", curve="0,0,0  0,1,0  1,1,0  1,2,0", radius=0.1, radius_end=0.1)])
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    assert _is_closed(tris), node.get_param("readout").value
+    assert pts[:, 1].min() == pytest.approx(-0.1, abs=0.03) and pts[:, 1].max() == pytest.approx(2.1, abs=0.03)
+    assert np.ptp(pts[:, 2]) == pytest.approx(0.2, abs=0.03)
+
+
+def test_a_chamfer_cuts_the_join_flat(scene):
+    rows = [_row_of("Cube", sy=2.0), _row_of("Cube", tx=0.9, blend=0.3)]
+    smooth = _own(scene, rows, prim_path="/smooth")
+    rows[1]["blend_mode"] = "Chamfer"
+    chamfer = _own(scene, rows, prim_path="/chamfer")
+    vs = _volume(*_points(scene.get_stage(), "/smooth"))
+    vc = _volume(*_points(scene.get_stage(), "/chamfer"))
+    assert smooth is not chamfer and vc != pytest.approx(vs, rel=1e-3)
+    assert 2.9 < vc < 3.2 and 2.9 < vs < 3.2     # 2 + 1, less their 0.1 overlap, plus the join's fill
+
+
+def test_own_shapes_leave_their_field_as_a_note(scene):
+    import json
+
+    _own(scene, [_row_of("Torus"), _row_of("Curve", op="Subtract", mirror_z=True, blend_mode="Chamfer", blend=0.05)])
+    note = json.loads(scene.get_stage().GetPrimAtPath("/sculpt").GetCustomDataByKey("sdf:field"))
+    torus, curve = note["shapes"]
+    assert torus["kind"] == "Torus" and torus["ring"] == pytest.approx(0.4) and torus["radius"] == pytest.approx(0.1)
+    assert curve["kind"] == "Curve" and len(curve["ctrl"]) == 12 and curve["mirror"] == [False, False, True]
+    assert curve["chamfer"] and curve["op"] == "Subtract"
+
+
+def test_an_off_row_is_left_out(scene):
+    _own(scene, [_row_of("Cube"), _row_of("Sphere", tx=3.0, on=False)])
+    pts, _tris = _points(scene.get_stage(), "/sculpt")
+    assert pts[:, 0].max() == pytest.approx(0.5, abs=0.02)
+
+
+def test_the_buttons_add_a_shape_and_remove_the_one_being_edited(scene):
+    node = _own(scene, [])
+    module = _module()
+    module._ADD["Sphere"](node, None, None)
+    module._ADD["Torus"](node, None, None)
+    rows = node.get_param("shapes")
+    assert [rows.get_indexed_param("form", i).value for i in range(rows.size)] == ["Sphere", "Torus"]
+    node.get_param("active").value = 0
+    module._remove_shape(node, None, None)
+    assert [rows.get_indexed_param("form", i).value for i in range(rows.size)] == ["Torus"]
+
+
+def test_the_handle_moves_the_shape_being_edited_and_a_dot_picks_one(scene):
+    node = _own(scene, [_row_of("Cube"), _row_of("Sphere", tx=2.0)])
+    module = _module()
+    names = [g.name for g in module.gizmos(node)]
+    assert "move_1" in names
+    assert module.gizmo_offset(node, "move_1") == pytest.approx((2.0, 0.0, 0.0))
+    dots = module.gizmo_points(node, "pick")
+    assert np.allclose(dots, [[0, 0, 0], [2, 0, 0]])
+    assert module.gizmo_changed(node, "pick", "points 0")
+    assert node.get_param("active").value == 0
+    module.gizmo_changed(node, "move_0", Gf.Matrix4d().SetTranslate(Gf.Vec3d(0.0, 1.5, 0.0)))
+    rows = node.get_param("shapes")
+    assert rows.get_indexed_param("ty", 0).value == pytest.approx(1.5)
+    pts, _tris = _points(scene.get_stage(), "/sculpt")
+    assert pts[:, 1].max() == pytest.approx(2.0, abs=0.03)
+
+
+def test_a_mesh_row_moves_its_shape_on_about_its_middle(scene):
+    _shape(scene, "a", at=(5.0, 0.0, 0.0))
+    node = _sculpt(scene, blend=0.0)
+    rows = node.get_param("shapes")
+    assert rows.get_indexed_param("form", 0).value == "Mesh"
+    rows.get_indexed_param("sy", 0).value = 2.0
+    pts, _tris = _points(scene.get_stage(), "/sculpt")
+    assert np.ptp(pts[:, 1]) == pytest.approx(2.0 * np.ptp(_points(scene.get_stage(), "/sculpt_shapes/a")[0][:, 1]), rel=0.05)
+    assert pts[:, 0].mean() == pytest.approx(5.0, abs=0.05)
