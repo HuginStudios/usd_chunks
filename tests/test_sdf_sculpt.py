@@ -85,6 +85,15 @@ def _rows(node):
     return [(rows.get_indexed_param("mesh", i).value, rows.get_indexed_param("op", i).value) for i in range(rows.size)]
 
 
+def test_reduce_takes_flat_sides_down_and_keeps_the_mesh_closed(scene):
+    _own(scene, [{"form": "Cube", "bevel": 0.2, "blend": 0.0}], reduce=0.0, prim_path="/full")
+    _own(scene, [{"form": "Cube", "bevel": 0.2, "blend": 0.0}], reduce=0.9, prim_path="/less")
+    full, less = _points(scene.get_stage(), "/full"), _points(scene.get_stage(), "/less")
+    assert len(less[1]) < 0.15 * len(full[1])
+    assert _is_closed(less[1])
+    assert _volume(*less) == pytest.approx(_volume(*full), rel=0.01)
+
+
 def test_one_cube_fuses_to_a_closed_mesh_of_its_size_and_is_taken_out(scene):
     _shape(scene, "a")
     stage = scene.get_stage()
@@ -551,4 +560,4 @@ def test_a_mesh_row_moves_its_shape_on_about_its_middle(scene):
     rows.get_indexed_param("sy", 0).value = 2.0
     pts, _tris = _points(scene.get_stage(), "/sculpt")
     assert np.ptp(pts[:, 1]) == pytest.approx(2.0 * np.ptp(_points(scene.get_stage(), "/sculpt_shapes/a")[0][:, 1]), rel=0.05)
-    assert pts[:, 0].mean() == pytest.approx(5.0, abs=0.05)
+    assert (pts[:, 0].min() + pts[:, 0].max()) / 2 == pytest.approx(5.0, abs=0.05)

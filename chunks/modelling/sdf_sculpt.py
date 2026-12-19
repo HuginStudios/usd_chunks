@@ -32,8 +32,10 @@ Blend and the rest while it stays; a shape that goes loses its row. A Mesh row's
 Rotate and Scale move the shape on from where it stands, about its middle.
 
 Only the result is a mesh (marching cubes): at Resolution cells along its longest side while
-you work, at Final Resolution with Detail on Final, for an export. It is closed triangles with
-smooth normals. With Remove Shapes on, the shapes fused are deactivated, so only the fused
+you work, at Final Resolution with Detail on Final, for an export. Reduce then takes that share
+of its triangles away, flat sides first (quadric-error decimation, as Poly Reduce), so a flat
+side is a few big triangles and a curve keeps its detail. It is closed triangles with smooth
+normals. With Remove Shapes on, the shapes fused are deactivated, so only the fused
 mesh goes on down the network; turn it off to see and move them in the viewport.
 
 When every shape fused has a formula (the sculpt's own shapes, a Shape-chunk shape, a
@@ -63,6 +65,11 @@ try:
 except ImportError:  # pragma: no cover - only on a machine without the wheels
     ndimage = cKDTree = marching_cubes = None
     _HAS_DEPS = False
+
+try:
+    import fast_simplification
+except ImportError:  # pragma: no cover - Reduce then says so, and the mesh stays as meshed
+    fast_simplification = None
 
 logger = logging.getLogger(f"usd_chunks.{__name__}")
 
@@ -1168,16 +1175,62 @@ def _result(node, stage, out_path, found):
     cache = UsdGeom.XformCache()
     by_path = {str(p): read_shape(stage, p, out_path, cache) for p in found}
     shapes = [shape_of(stage, r, out_path, cache, by_path) if r["on"] else None for r in rows]
-    key = (repr(rows), resolution, tuple(_key_of(s) for s in shapes))
+    amount = float(node.get_param("reduce").value)
+    key = (repr(rows), resolution, amount, tuple(_key_of(s) for s in shapes))
     cached = _CACHE.get(id(node))
     if cached is not None and cached[0] == key:
         return cached[1]
     result = fuse(shapes, rows, resolution)
+    if result[0] is not None:
+        verts, faces, normals, said = reduce_mesh(result[0], result[1], amount)
+        if normals is not None:
+            result = (verts, faces, normals, result[3], result[4])
+        if said:
+            result = (*result[:3], [*result[3], said], result[4])
     verts, used = result[0], result[4]
     note = field_note(shapes, rows, used, resolution, verts) if verts is not None else None
     result = (*result, note)
     _CACHE[id(node)] = (key, result)
     return result
+
+
+def is_manifold(faces):
+    """Whether every edge has two triangles: a collapse across a sharp crease can pinch two
+    sheets together on one edge, and then the mesh is closed no longer."""
+    edges = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), axis=1)
+    _u, counts = np.unique(edges, axis=0, return_counts=True)
+    return bool(len(counts)) and bool(np.all(counts == 2))
+
+
+#: Tries at a Reduce that pinches the mesh: each takes this much less away.
+_REDUCE_TRIES = (0.0, 0.05, 0.1, 0.2)
+
+
+def reduce_mesh(verts, faces, amount):
+    """(verts, faces, normals, note) with `amount` of the triangles taken away by quadric-error
+    edge collapses (fast_simplification, as Poly Reduce): flat sides first, down to a few big
+    triangles, curves and edges last. Unchanged with an amount of 0, or without the library.
+
+    A collapse across a sharp crease now and then pinches the mesh (an edge of four
+    triangles): then a little less is taken away, until it is closed, or none at all.
+    """
+    if amount <= 0 or verts is None or len(faces) < 64:
+        return verts, faces, None, None
+    if fast_simplification is None:
+        return verts, faces, None, "Reduce: needs fast-simplification"
+    points = np.ascontiguousarray(verts, dtype=np.float64)
+    tris = np.ascontiguousarray(faces, dtype=np.int64).astype(np.int32)
+    for less in _REDUCE_TRIES:
+        share = min(amount, 0.99) - less
+        if share <= 0:
+            break
+        out, got = fast_simplification.simplify(points, tris, target_reduction=float(share), agg=7.0)
+        got = np.asarray(got, dtype=np.int64)
+        if len(got) >= 4 and is_manifold(got):
+            got, normals = _orient(np.asarray(out, dtype=np.float64), got)
+            note = f"Reduce: {share:.2f}, {amount:.2f} pinched the mesh" if less else None
+            return np.asarray(out, dtype=np.float64), got, normals, note
+    return verts, faces, None, "Reduce: left as meshed, reducing pinched it"
 
 
 def _write_mesh(stage, out_path, verts, faces, normals):
@@ -1490,6 +1543,9 @@ def main():
                      flags=_LABELED, tooltip="Preview: cells along the form's longest side."),
         chunk.Slider("final_resolution", "Final Resolution", default_value=200, min_value=16, max_value=400,
                      is_int=True, flags=_LABELED, tooltip="Final: cells along the form's longest side."),
+        chunk.Slider("reduce", "Reduce", default_value=0.8, min_value=0.0, max_value=0.98, flags=_LABELED,
+                     tooltip="The share of the meshed triangles taken away, flat sides first (as Poly Reduce):\n"
+                             "0.8 keeps a fifth, curves and edges as they were. 0: every cell's triangles."),
         chunk.Slider("active", "Edit Shape", default_value=-1, min_value=-1, max_value=500, is_int=True,
                      flags=_LABELED, tooltip="The row the viewport's handle moves. -1: the last one."),
         chunk.Label("how", "", default_value=HOW),
@@ -1509,7 +1565,7 @@ def config():
     return chunk.DefaultConfig(
         category=chunk.StandardCategory.MODELLING,
         icon="merge",
-        requirements=["numpy>=2,<3", "scipy>=1.11,<2", "scikit-image>=0.22,<1"],
+        requirements=["numpy>=2,<3", "scipy>=1.11,<2", "scikit-image>=0.22,<1", "fast-simplification>=0.2,<1"],
         description="""
         Sculpts a form from shapes fused into one mesh: each a signed distance field, added,
         subtracted or intersected in turn, each join rounded (Smooth) or cut flat (Chamfer)
