@@ -616,6 +616,25 @@ def _orient(verts, faces):
     return np.ascontiguousarray(faces), normals
 
 
+def _extent(shapes, rows):
+    """(lo, hi): the box the result can fill, or (None, None) when it is empty. Adds grow it;
+    an Intersect shrinks it to that shape's box, as nothing outside it is kept -- a lamp
+    intersected last with a whole car's silhouettes gets cells round the lamp only."""
+    lo = hi = None
+    for shape, row in zip(shapes, rows):
+        if shape is None or row["op"] == "Subtract" or (lo is None and row["op"] != "Add"):
+            continue
+        b_lo, b_hi = shape_bounds(shape)
+        if row["op"] == "Add":
+            lo = b_lo if lo is None else np.minimum(lo, b_lo)
+            hi = b_hi if hi is None else np.maximum(hi, b_hi)
+        else:
+            lo, hi = np.maximum(lo, b_lo), np.minimum(hi, b_hi)
+            if np.any(hi <= lo):
+                return None, None
+    return lo, hi
+
+
 def fuse(shapes, rows, resolution):
     """(verts, faces, normals, notes, used) of the shapes joined by their rows' ops.
 
@@ -626,9 +645,9 @@ def fuse(shapes, rows, resolution):
     adds = [s for s, r in zip(shapes, rows) if s is not None and r["op"] == "Add"]
     if not adds:
         return None, None, None, ["add a shape under Shapes"], used
-    boxes = [shape_bounds(s) for s in adds]
-    lo = np.min([b[0] for b in boxes], axis=0)
-    hi = np.max([b[1] for b in boxes], axis=0)
+    lo, hi = _extent(shapes, rows)
+    if lo is None:
+        return None, None, None, ["no surface: everything is cut away"], used
     blend = max((max(float(r["blend"]), 0.0) for r in rows), default=0.0)
     size = float((hi - lo).max()) or 1.0
     voxel = size / max(int(resolution), 4)
@@ -675,10 +694,24 @@ def fuse(shapes, rows, resolution):
         used.append(i)
     if not started or volume.min() >= 0 or volume.max() <= 0:
         return None, None, None, notes + ["no surface: everything is cut away"], used
-    verts, faces, _n, _v = marching_cubes(volume, 0.0, spacing=(voxel, voxel, voxel), allow_degenerate=False)
+    verts, faces, field_n, _v = marching_cubes(volume, 0.0, spacing=(voxel, voxel, voxel), allow_degenerate=False)
     verts = verts.astype(np.float64) + lo
     faces, normals = _orient(verts, faces.astype(np.int64))
-    return verts, faces, normals, notes, used
+    return verts, faces, _field_normals(field_n, normals), notes, used
+
+
+def _field_normals(field_n, area_n):
+    """The field's own gradient as the normals: smooth on a glossy surface, where normals averaged
+    from marching cubes' triangles show the grid's steps. Turned outward (as the triangles face);
+    the triangles' own where the gradient vanishes."""
+    n = np.asarray(field_n, dtype=np.float64)
+    length = _length(n)
+    good = length > 1e-12
+    n[good] /= length[good, None]
+    if np.einsum("ij,ij->i", n[good], area_n[good]).sum() < 0:
+        n = -n
+    n[~good] = area_n[~good]
+    return n
 
 
 # -- the chunk ---------------------------------------------------------------------------
