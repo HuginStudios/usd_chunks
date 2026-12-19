@@ -327,10 +327,35 @@ def tube_radii(r0, r1, radii=None, segments=CURVE_SEGMENTS):
     return u * u * u * r[0] + 3 * u * u * t * r[1] + 3 * u * t * t * r[2] + t * t * t * r[3]
 
 
+def sdf_round_cone(q, a, b, ra, rb):
+    """The exact distance to a round cone: a ball of radius ra at a and one of rb at b, and the
+    cone tangent to both between (Inigo Quilez's sdRoundCone). Where one ball holds the other
+    it is that ball."""
+    ba = b - a
+    l2 = float(ba @ ba)
+    rr = ra - rb
+    a2 = l2 - rr * rr
+    pa = q - a
+    if l2 < 1e-30 or a2 <= 0.0:              # no cone between: the bigger ball (or both)
+        return np.minimum(_length(pa) - ra, _length(q - b) - rb)
+    il2 = 1.0 / l2
+    y = pa @ ba
+    z = y - l2
+    w = pa * l2 - y[:, None] * ba
+    x2 = np.einsum("ij,ij->i", w, w)
+    y2, z2 = y * y * l2, z * z * l2
+    k = np.sign(rr) * rr * rr * x2
+    side = (np.sqrt(x2 * a2 * il2) + y * rr) * il2 - ra
+    return np.where(np.sign(z) * a2 * z2 > k, np.sqrt(x2 + z2) * il2 - rb,
+                    np.where(np.sign(y) * a2 * y2 < k, np.sqrt(x2 + y2) * il2 - ra, side))
+
+
 def sdf_tube(q, ctrl, r0, r1, segments=CURVE_SEGMENTS, radii=None):
     """A tube along the cubic Bezier ctrl, r0 thick at its start and r1 at its end (or by
     `radii`, one per control point: tube_radii): the distance to the nearest of `segments`
-    straight pieces of it, less the radius there, which runs evenly along each piece.
+    straight pieces of it, each a round cone from its knot's radius to the next one's
+    (sdf_round_cone): the exact surface round two balls, so a steep taper joins smoothly where
+    a radius taken at the nearest point of the axis would step at every knot.
 
     Many points are put in bins, and a piece is worked out only in the bins where it can be the
     nearest (its distance from the bin's middle, less the bin's half diagonal and its radius,
@@ -360,10 +385,7 @@ def sdf_tube(q, ctrl, r0, r1, segments=CURVE_SEGMENTS, radii=None):
         at = todo[i]
         if not len(at):
             continue
-        here = q[at]
-        h = np.clip(((here - a[i]) @ e[i]) / max(float(e[i] @ e[i]), 1e-30), 0.0, 1.0)
-        r = ends[i] + (ends[i + 1] - ends[i]) * h
-        best[at] = np.minimum(best[at], _length(here - a[i] - h[:, None] * e[i]) - r)
+        best[at] = np.minimum(best[at], sdf_round_cone(q[at], a[i], a[i] + e[i], ends[i], ends[i + 1]))
     return best
 
 

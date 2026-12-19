@@ -655,8 +655,32 @@ def test_a_curve_with_a_radius_on_each_point_swells_between_them(scene):
     middle = pts[np.abs(pts[:, 1]) < 0.02]
     assert np.hypot(middle[:, 0], middle[:, 2]).max() == pytest.approx(0.2375, abs=0.015)
     near_end = pts[np.abs(pts[:, 1] - 0.55) < 0.01]
-    assert np.hypot(near_end[:, 0], near_end[:, 2]).max() < 0.1
+    assert np.hypot(near_end[:, 0], near_end[:, 2]).max() < 0.12     # a cone tangent to the balls: a little over the axis radius
     m = _module()
     ctrl, radii = m.parse_curve(curve)
     assert ctrl.shape == (4, 3) and np.allclose(radii, [0.05, 0.3, 0.3, 0.05])
     assert m.parse_curve("0,0,0 0,1,0 1,1,0 1,2,0")[1] is None      # without: Radius and Radius End
+
+
+def test_a_round_cone_is_two_balls_and_the_cone_tangent_to_both():
+    m = _module()
+    a, b = np.array([0.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0])
+    q = np.random.default_rng(5).uniform(-1.5, 2.5, (4000, 3))
+    # Equal radii: a capsule.
+    h = np.clip(q[:, 1], 0.0, 1.0)
+    capsule = np.linalg.norm(q - h[:, None] * (b - a), axis=1) - 0.2
+    assert np.allclose(m.sdf_round_cone(q, a, b, 0.2, 0.2), capsule, atol=1e-9)
+    # A steep one: right on its axis past each end, the end ball's distance.
+    d = m.sdf_round_cone(np.array([[0.0, -1.0, 0.0], [0.0, 2.0, 0.0]]), a, b, 0.4, 0.05)
+    assert np.allclose(d, [1.0 - 0.4, 1.0 - 0.05])
+    # The side is the tangent cone: a point out from the middle is that far off its slanted line.
+    s = (0.4 - 0.05) / 1.0                            # sin of the half angle * length / length
+    cos = np.sqrt(1.0 - s * s)
+    point = np.array([[1.0, 0.5, 0.0]])
+    # Distance to the cone's side line, through the balls' tangent points.
+    t0 = np.array([0.4 * cos, 0.4 * s, 0.0])
+    t1 = b + np.array([0.05 * cos, 0.05 * s, 0.0])
+    u = (t1 - t0) / np.linalg.norm(t1 - t0)
+    v = point[0] - t0
+    side = np.linalg.norm(v - (v @ u) * u)
+    assert m.sdf_round_cone(point, a, b, 0.4, 0.05)[0] == pytest.approx(side, abs=1e-9)
