@@ -1091,6 +1091,11 @@ def fuse(shapes, rows, resolution):
     # (its box padded by its Blend), so a small shape costs little on a big form.
     volume = np.full(tuple(dims), _FAR, dtype=np.float32)
     started = False
+    # How far out a shape's field must be true: its own Blend, and the widest of the rows
+    # below it, which round onto what is there by theirs -- a body blended into wide hips
+    # needs the body's distance that far out, or the hips' fillet is cut off flat.
+    blends = [max(float(r["blend"]), 0.0) if r.get("on", True) else 0.0 for r in rows]
+    later = np.maximum.accumulate(blends[::-1])[::-1] if blends else []
     for i, (shape, row) in enumerate(zip(shapes, rows)):
         if not row.get("on", True):
             continue
@@ -1102,17 +1107,18 @@ def fuse(shapes, rows, resolution):
             notes.append(f"{name}: skipped, nothing above to {row['op'].lower()}")
             continue
         k = max(float(row["blend"]), 0.0)
+        reach = float(later[i])
         if shape["kind"] == "Mesh":
             grow = max(float(shape.get("inflate", 0.0)), 0.0) + max(float(shape.get("shell", 0.0)), 0.0)
-            got = mesh_field(shape, lo, voxel, dims, reach=k + grow + EXACT_BAND * voxel)
+            got = mesh_field(shape, lo, voxel, dims, reach=reach + grow + EXACT_BAND * voxel)
             if got is None:
                 notes.append(f"{name}: skipped, not closed (no inside)")
                 continue
             a0, a1, d = got
         else:
-            region = _region(shape, k, lo, voxel, dims)
+            region = _region(shape, reach, lo, voxel, dims)
             a0, a1 = region if region is not None else (np.zeros(3, int), np.zeros(3, int))
-            d = implicit_field(shape, lo, voxel, a0, a1, k + 3 * voxel) if region is not None else None
+            d = implicit_field(shape, lo, voxel, a0, a1, reach + 3 * voxel) if region is not None else None
         if d is not None and d.size:
             d = finish(d, shape)
         sl = tuple(slice(int(x0), int(x1)) for x0, x1 in zip(a0, a1))
@@ -1267,17 +1273,22 @@ def shape_of(stage, row, out_path, cache, by_path):
     return shape
 
 
-def shape_distance(shape, points):
-    """How far points are from a shape's surface (unsigned), its Bevel, Mirror, Inflate and
-    Thickness done; a triangle mesh's by its nearest point."""
+def shape_field(shape, points):
+    """A shape's signed distance at points, its Bevel, Mirror, Inflate and Thickness done; a
+    triangle mesh's distance to its nearest point (unsigned)."""
     if shape["kind"] == "Mesh":
-        return np.abs(cKDTree(shape["points"]).query(points)[0] - float(shape.get("inflate", 0.0)))
+        return cKDTree(shape["points"]).query(points)[0] - float(shape.get("inflate", 0.0))
     best = None
     for one in mirrored(shape):
         formula, order = _implicit_local(one)
         d = formula(((points - one["t"]) @ one["rot"].T)[:, order])
         best = d if best is None else np.minimum(best, d)
-    return np.abs(finish(best, shape))
+    return finish(best, shape)
+
+
+def shape_distance(shape, points):
+    """How far points are from a shape's surface (unsigned): shape_field's size."""
+    return np.abs(shape_field(shape, points))
 
 
 def owners(shapes, rows, verts, faces):
@@ -1301,10 +1312,34 @@ def _dressed(row):
     return bool((row.get("material") or "").strip()) or color != DEFAULT_COLOR
 
 
+def _look(row):
+    return (row.get("material") or "").strip(), tuple(round(float(c), 4) for c in (row.get("color") or DEFAULT_COLOR))
+
+
 def dress(shapes, rows, verts, faces):
-    """The row each triangle takes its Material and Colour from: the nearest shape with one
-    (owners), so a cut or a groove with neither is its neighbour's. -1 with none at all."""
-    return owners([s if _dressed(r) else None for s, r in zip(shapes, rows)], rows, verts, faces)
+    """The row each triangle takes its Material and Colour from; -1 with none at all.
+
+    The added rows of one look (Material and Colour) are joined as fuse joins them, Blends
+    and all, and a triangle is the look whose joined surface it lies nearest: a body of
+    shapes blended round over a wide Blend is its own skin, which stands out from each shape
+    by up to a quarter of the Blend -- by single shapes, a small eye under it would take the
+    faces round it. A dressed cut is its own; one with neither is its neighbour's."""
+    middles = verts[faces].mean(axis=1)
+    looks = {}                                  # key -> [first row, joined field]
+    for i, (shape, row) in enumerate(zip(shapes, rows)):
+        if shape is None or not row.get("on", True) or not _dressed(row):
+            continue
+        d = shape_field(shape, middles)
+        key = _look(row) if row["op"] == "Add" else ("cut", i)
+        if key in looks:
+            looks[key][1] = join_of(row)(looks[key][1], d, max(float(row["blend"]), 0.0))
+        else:
+            looks[key] = [i, d]
+    out = np.full(len(faces), -1, dtype=np.int64)
+    if looks:
+        firsts = np.array([v[0] for v in looks.values()])
+        out = firsts[np.argmin(np.abs(np.stack([v[1] for v in looks.values()])), axis=0)]
+    return out
 
 
 def _part_name(row):
