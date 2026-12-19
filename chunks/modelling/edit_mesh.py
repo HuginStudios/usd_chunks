@@ -1,20 +1,51 @@
-"""Edit Mesh chunk: hand edits on one mesh, as a stack of steps -- move, extrude, delete, loop cut.
+"""Edit Mesh chunk: hand edits on one mesh, as a stack of steps -- move, extrude, delete, loop cut, knife.
+
+Box modelling as in Blender's edit mode, kept as a list you can go back into. Start from a
+Cube (or any mesh) and model a shape no chunk makes: a stool, a banana, a bottle.
 
 What an edit mode does, kept as a list: each row of Steps is one edit, replayed in order on
 every cook, on the mesh as the steps before it left it. So an extrude's new faces are there for
 the next step to pick, and the whole stack saves with the scene, undoes, and reads as text.
 
+Each step picks in a Mode, as Blender's 1, 2, 3: Points, Edges or Faces (Auto: faces for
+Extrude and Delete, points for the others, as before there was a Mode).
+
   - Move: the picked points (or the points of picked faces or edges) by Translate, Rotate and
-    Scale about their middle, with a Soft Radius falloff round them.
-  - Extrude: the picked faces out by Distance, with an Inset. The new top and sides are the
-    groups 'extruded' and 'extrude_sides', for the next step to pick by name.
-  - Delete: the picked faces, and the points only they used.
-  - Loop Cut: loops across the edge between two picked points, Cuts of them at Position.
+    Scale about their middle, with a Soft Radius falloff round them. Blender's G, R, S.
+  - Extrude: Blender's E. Faces go out as a region, with an Inset; edges grow a strip of quads
+    (off a plane's side, say); points extrude the edges or faces they close (a lone point would
+    be a loose edge, which a USD mesh has no place for). Direction: along the Normal, along
+    the mesh's X, Y or Z by Distance, then Scale about the middle (E then S); or Free, where the
+    step's Translate, Rotate and Scale place the new part and a transform handle drags it.
+    The new top and sides are the groups 'extruded' and 'extrude_sides', for the next step.
+  - Delete: the picked faces, or the faces that use a picked point or edge, and the points
+    only they used.
+  - Loop Cut: loops across the picked edge (or the edge between two picked points), Cuts of
+    them at Position.
+  - Knife: new edges along Line ('x y z; x y z; ...' on the mesh); the cut edges are the group
+    'cut_edges'.
 
 **In the viewport**, with the chunk selected, the step being edited (Edit Step; -1 is the last)
-shows its mesh as edges and dots -- points, or a dot in the middle of each face for Extrude and
-Delete. Click a dot to pick it, Shift adds, Ctrl toggles; C brushes dots in (Ctrl takes out). A Move step also has a transform handle on
-its pick and a ring round it for Soft Radius.
+shows its mesh as edges and dots: a dot on each point, in the middle of each edge, or in the
+middle of each face, by its Mode. Click a dot to pick it, Shift adds, Ctrl toggles; C brushes
+dots in (Ctrl takes out). A Move step, and an Extrude going Free, also has a transform handle
+on its pick; a Move has a ring round it for Soft Radius. A Loop Cut shows the loop under the
+mouse before the click. The dots and edges hide behind the step's own mesh (not a smoothed
+one further down) unless the viewport is in wireframe.
+
+**Keys, as Blender's**, over the dots: E extrudes the pick, S scales it, G moves it, R turns
+it, K draws a Knife line (click across the mesh, Enter). While E, S, G or R runs, the mouse
+sets the amount, X, Y or Z locks it to an axis, a click or Enter keeps it and Esc drops it.
+Each key adds its own step (or fills in the pick it started from), so the stack reads like the
+edits you made. After the last step, its dots show its result: after an Extrude its new top,
+still picked, so E then S then E again works as in Blender. Picking never changes the mesh;
+only a key or a + button does.
+
+**From a script or an agent**, write the rows: one dict per step, by the column names (op,
+mode, pick, tx..sz, soft, direction, distance, inset, end_scale, cuts, position, line). Name
+faces first with Select (Facing +Y for a top) and pick them by group name, then chain
+'extruded'. The readout says how many steps ran and which were skipped (a pick that names no
+group). See docs/modelling.md, Edit Mesh.
 
 **Picks survive edits above them.** A pick is kept as numbers ('points 3 7', 'faces 12-15'),
 and with it the mesh's size and where the picked elements were. When a step above changes the
@@ -27,6 +58,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import weakref
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -51,16 +83,31 @@ mesh_edit = _load("mesh_edit", "mesh_edit.py")
 # Their functions, not their chunks: one Move, Extrude, Loop Cut behaves the same here as there.
 _move = _load("_edit_mesh_move_points", "move_points.py")
 _cut = _load("_edit_mesh_loop_cut", "loop_cut.py")
+_knife = _load("_edit_mesh_knife_cut", "knife_cut.py")
 
 LIST = "steps"
-OPS = ["Move", "Extrude", "Delete", "Loop Cut"]
-#: Steps whose dots are faces (a dot in the middle of each), not points.
+OPS = ["Move", "Extrude", "Delete", "Loop Cut", "Knife"]
+#: What a step picks, as Blender's select modes. Auto: faces for FACE_OPS, points for the rest.
+MODES = ["Auto", "Points", "Edges", "Faces"]
+_MODE_ELEMENT = {"Points": mesh_edit.POINT, "Edges": mesh_edit.EDGE, "Faces": mesh_edit.FACE}
+#: Steps that pick faces in Auto mode.
 FACE_OPS = ("Extrude", "Delete")
+#: Which way an Extrude moves what it makes. Free: by the step's Translate, Rotate and Scale.
+DIRECTIONS = ["Normal", "X", "Y", "Z", "Free"]
+_AXES = {"X": (1.0, 0.0, 0.0), "Y": (0.0, 1.0, 0.0), "Z": (0.0, 0.0, 1.0)}
 _TRANSLATE = ("tx", "ty", "tz")
 _ROTATE = ("rx", "ry", "rz")
 _SCALE = ("sx", "sy", "sz")
 #: A re-found element further than this share of the mesh's size from where it was is not it.
 REFIND_TOLERANCE = 0.25
+
+# The dots to click: a handle type usd_chunks may not have yet. Without it the steps still
+# work from typed picks, and Move and Free Extrude keep their transform handles.
+try:
+    from usd_chunks.gizmo.types import GIZMO_TYPES as _GIZMO_TYPES
+    _HAS_POINTS_HANDLE = "points" in _GIZMO_TYPES
+except ImportError:
+    _HAS_POINTS_HANDLE = False
 
 # The move at the start of a handle drag, {id(chunk): Gf.Matrix4d}.
 _DRAG_START: dict = {}
@@ -135,17 +182,45 @@ def _then(first, second):
 # -- rows ------------------------------------------------------------------------
 
 
+# Param lookups by name walk the chunk's containers, ~20 us each; a replay reads every field
+# of every step, and a drag replays on each move. So the param objects are kept: the list
+# per node, and each row's fields per row (a row's proxy group lives as long as the row, and
+# one added later is a new group, looked up afresh). Values are always read live. Weak, so a
+# deleted chunk still goes.
+_LIST_PARAMS: dict = {}     # id(node) -> (ref to node, ref to its Steps list)
+_ROW_FIELDS: dict = {}      # id(row group) -> (ref to row group, {field name: ref to param})
+
+
 def _rows(node):
-    return node.get_param(LIST, chunk.is_inst(chunk.ListGroup))
+    held = _LIST_PARAMS.get(id(node))
+    if held is not None and held[0]() is node and (rows := held[1]()) is not None:
+        return rows
+    rows = node.get_param(LIST, chunk.is_inst(chunk.ListGroup))
+    if len(_LIST_PARAMS) > 256:
+        _LIST_PARAMS.clear()
+    _LIST_PARAMS[id(node)] = (weakref.ref(node), weakref.ref(rows))
+    return rows
 
 
 def _cell(node, name, i):
-    return _rows(node).get_indexed_param(name, i)
+    group = _rows(node).proxy_params[i]
+    held = _ROW_FIELDS.get(id(group))
+    if held is None or held[0]() is not group:
+        if len(_ROW_FIELDS) > 4096:   # rows of chunks long gone
+            _ROW_FIELDS.clear()
+        held = _ROW_FIELDS[id(group)] = (weakref.ref(group), {})
+    ref = held[1].get(name)
+    param = ref() if ref is not None else None
+    if param is None:
+        param = group.get_param(name)
+        held[1][name] = weakref.ref(param)
+    return param
 
 
 def _row(node, i):
     """One step's values, as a dict."""
-    names = ("op", "pick", "at", *_TRANSLATE, *_ROTATE, *_SCALE, "soft", "distance", "inset", "cuts", "position")
+    names = ("op", "mode", "pick", "at", *_TRANSLATE, *_ROTATE, *_SCALE, "soft", "direction", "distance", "inset",
+             "end_scale", "cuts", "position", "line")
     return {n: _cell(node, n, i).value for n in names}
 
 
@@ -158,13 +233,42 @@ def _active(node):
     return n - 1 if i < 0 or i >= n else i
 
 
-def _element(op):
-    return mesh_edit.FACE if op in FACE_OPS else mesh_edit.POINT
+def _element(row):
+    """What a step picks: its Mode, or in Auto faces for Extrude and Delete, the edge to cut
+    across for Loop Cut (Blender's Ctrl+R), and points for the rest."""
+    element = _MODE_ELEMENT.get(row.get("mode") or "Auto")
+    if element is not None:
+        return element
+    if row["op"] == "Loop Cut":
+        return mesh_edit.EDGE
+    return mesh_edit.FACE if row["op"] in FACE_OPS else mesh_edit.POINT
 
 
-def _dots(state, op):
-    """Where a step's dots go: its mesh's points, or its faces' middles."""
-    return state.centroids() if op in FACE_OPS else state.points
+def _dots(state, element):
+    """Where a step's dots go: its mesh's points, its edges' middles, or its faces' middles."""
+    if element == mesh_edit.FACE:
+        return state.centroids()
+    if element == mesh_edit.EDGE:
+        edges = state.topo.edges
+        return (state.points[edges[:, 0]] + state.points[edges[:, 1]]) * 0.5
+    return state.points
+
+
+def _pick_words(state, element, ids):
+    """Picked dots as selection text: edges as point pairs ('edges 3/7'), which a renumbering of
+    the edge table (any new edge sorts in among them) does not change."""
+    if element != mesh_edit.EDGE:
+        return mesh_edit.compact_text(element, ids)
+    pairs = state.topo.edges[np.asarray(sorted({int(i) for i in ids}), dtype=np.int64)]
+    return "edges " + " ".join(f"{a}/{b}" for a, b in pairs) if len(pairs) else ""
+
+
+def _is_free(row):
+    return row["op"] == "Extrude" and row.get("direction") == "Free"
+
+
+def _has_handle(row):
+    return row["op"] == "Move" or _is_free(row)
 
 
 def _matrix(row, pivot):
@@ -182,9 +286,9 @@ def _matrix(row, pivot):
 # -- picks, and finding them again ------------------------------------------------
 
 
-def _at_text(state, op, ids, text):
+def _at_text(state, element, ids, text):
     """What a pick keeps to find its elements again: the mesh's size, the pick, and where they were."""
-    where = _dots(state, op)[np.asarray(sorted(ids), dtype=np.int64)] if len(ids) else np.zeros((0, 3))
+    where = _dots(state, element)[np.asarray(sorted(ids), dtype=np.int64)] if len(ids) else np.zeros((0, 3))
     coords = " ".join(",".join(f"{v:.6g}" for v in p) for p in where)
     return f"{state.signature()}|{text}|{coords}"
 
@@ -200,7 +304,8 @@ def _pick_text(row, state, notes):
     if len(parts) != 3 or parts[1] != text or parts[0] == state.signature() or not parts[2].strip():
         return text
     where = np.asarray([[float(v) for v in p.split(",")] for p in parts[2].split()], dtype=np.float64)
-    dots = _dots(state, row["op"])
+    element = _element(row)
+    dots = _dots(state, element)
     if not len(dots):
         return text
     distance, ids = cKDTree(dots).query(where)
@@ -208,10 +313,52 @@ def _pick_text(row, state, notes):
     if np.max(distance) > REFIND_TOLERANCE * size:
         raise mesh_edit.SelectionError("its picked elements are no longer there (a step above changed the mesh)")
     notes.append("re-found its pick")
-    return mesh_edit.compact_text(_element(row["op"]), ids)
+    return _pick_words(state, element, ids)
 
 
 # -- one step --------------------------------------------------------------------
+
+
+def _matrix_fn(m):
+    """A Gf matrix as a function of (n, 3) points (Gf's row vectors: p @ M)."""
+    a = np.asarray(m, dtype=np.float64).reshape(4, 4)
+    return lambda pts: np.asarray(pts, dtype=np.float64) @ a[:3, :3] + a[3, :3]
+
+
+def _faces_touching(state, mask, element):
+    """Faces that use any picked point or edge: what Blender's Delete Vertices or Edges takes."""
+    topo = state.topo
+    hit = mask[topo.indices] if element == mesh_edit.POINT else mask[topo.corner_edge]
+    return np.bincount(topo.corner_face, weights=hit.astype(float), minlength=topo.n_faces) > 0
+
+
+def _extrude(state, row, mask, element, notes):
+    """An Extrude step: faces, or edges, or what the picked points close; along its Direction."""
+    topo = state.topo
+    faces = mask if element == mesh_edit.FACE else mesh_edit.convert(topo, mask, element, mesh_edit.FACE)
+    edges = None
+    if not faces.any():
+        edges = mask if element == mesh_edit.EDGE else mesh_edit.convert(topo, mask, element, mesh_edit.EDGE)
+        if not edges.any():
+            raise mesh_edit.SelectionError("lone points can't be extruded: a USD mesh has no loose edges. "
+                                           "Pick two neighbouring points, or an edge")
+    direction = row.get("direction") or "Normal"
+    axis = _AXES.get(direction)
+    distance = 0.0 if direction == "Free" else float(row["distance"])
+    scale = 1.0 if direction == "Free" else float(row.get("end_scale", 1.0) or 0.0)
+    move = None
+    if direction == "Free":
+        points = mesh_edit.convert(topo, faces if edges is None else edges,
+                                   mesh_edit.FACE if edges is None else mesh_edit.EDGE, mesh_edit.POINT)
+        move = _matrix_fn(_matrix(row, _move.pivot_of(state.points, points)))
+    how = {"Normal": "along the normals", "Free": "freely"}.get(direction, f"along {direction}")
+    if edges is None:
+        notes.append(f"extruded {mesh_edit.describe(faces, mesh_edit.FACE)} {how}")
+        return mesh_edit.extrude_faces(topo, state.points, faces, distance=distance, inset=float(row["inset"]),
+                                       scale=scale, direction=axis, move=move)
+    notes.append(f"extruded {mesh_edit.describe(edges, mesh_edit.EDGE)} {how}")
+    return mesh_edit.extrude_edges(topo, state.points, edges, distance=distance, direction=axis, scale=scale,
+                                   move=move)
 
 
 def _step(state, row, notes):
@@ -221,12 +368,18 @@ def _step(state, row, notes):
         mesh_edit.SelectionError: Its pick does not fit the mesh.
     """
     op = row["op"]
+    if op == "Knife":
+        return _knife_step(state, row, notes)
+    element = _element(row)
     text = _pick_text(row, state, notes)
+    if op == "Loop Cut" and text.lstrip().startswith("points "):
+        element = mesh_edit.POINT   # two neighbouring points: the edge between them, as it always took
+    mask = mesh_edit.resolve(text, state, element, empty_is_all=False)
+    if not mask.any():
+        notes.append("nothing picked")
+        return None
     if op == "Move":
-        mask = mesh_edit.resolve(text, state, mesh_edit.POINT, empty_is_all=False)
-        if not mask.any():
-            notes.append("nothing picked")
-            return None
+        mask = mesh_edit.convert(state.topo, mask, element, mesh_edit.POINT)
         pivot = _move.pivot_of(state.points, mask)
         m = _matrix(row, pivot)
         w = _move.weights(state.points, mask, float(row["soft"] or 0.0), "Nearest Point", state.topo)
@@ -237,27 +390,18 @@ def _step(state, row, notes):
         edit.place = lambda pts, w=w, m=m: _move.move(np.asarray(pts, dtype=np.float64), w, m)
         return edit
     if op == "Extrude":
-        mask = mesh_edit.resolve(text, state, mesh_edit.FACE, empty_is_all=False)
-        if not mask.any():
-            notes.append("nothing picked")
-            return None
-        notes.append(f"extruded {mesh_edit.describe(mask, mesh_edit.FACE)}")
-        return mesh_edit.extrude_faces(state.topo, state.points, mask, distance=float(row["distance"]),
-                                       inset=float(row["inset"]))
+        return _extrude(state, row, mask, element, notes)
     if op == "Delete":
-        mask = mesh_edit.resolve(text, state, mesh_edit.FACE, empty_is_all=False)
-        if not mask.any():
-            notes.append("nothing picked")
-            return None
-        if mask.all():
+        faces = mask if element == mesh_edit.FACE else _faces_touching(state, mask, element)
+        if faces.all():
             raise mesh_edit.SelectionError("it would delete every face")
-        notes.append(f"deleted {mesh_edit.describe(mask, mesh_edit.FACE)}")
-        return mesh_edit.keep_faces(state, ~mask)
+        notes.append(f"deleted {mesh_edit.describe(faces, mesh_edit.FACE)}")
+        return mesh_edit.keep_faces(state, ~faces)
     if op == "Loop Cut":
-        points = mesh_edit.resolve(text, state, mesh_edit.POINT, empty_is_all=False)
-        edges = np.flatnonzero(mesh_edit.convert(state.topo, points, mesh_edit.POINT, mesh_edit.EDGE))
+        edge_mask = mask if element == mesh_edit.EDGE else mesh_edit.convert(state.topo, mask, element, mesh_edit.EDGE)
+        edges = np.flatnonzero(edge_mask)
         if not len(edges):
-            notes.append("pick two neighbouring points: the edge to cut across")
+            notes.append("pick an edge (or two neighbouring points): the edge to cut across")
             return None
         made = _cut.loop_cut(state, [int(e) for e in edges], int(row["cuts"]), float(row["position"]))
         if made is None:
@@ -267,6 +411,21 @@ def _step(state, row, notes):
                      f"{len(edges)} edge{'' if len(edges) == 1 else 's'}")
         return made[0]
     return None
+
+
+def _knife_step(state, row, notes):
+    """A Knife step: cut the faces under its Line, as Knife Cut does. Needs no pick."""
+    lines = _knife.parse_lines(row.get("line") or "")
+    if not lines:
+        notes.append("draw the cut: K in the viewport, click across the mesh, Enter")
+        return None
+    made = _knife.knife(state, lines, through=False)
+    if made is None:
+        notes.append("the line crosses no faces")
+        return None
+    edit, n_cut, _segments = made
+    notes.append(f"cut {n_cut} face{'' if n_cut == 1 else 's'}")
+    return edit
 
 
 # -- the whole stack ------------------------------------------------------------------
@@ -285,21 +444,36 @@ def _first_mesh(node):
 
 
 def replay(node, mesh=None):
-    """Every step, in order, on the mesh above. Kept until a row or the mesh changes."""
+    """Every step, in order, on the mesh above. Kept until a row or the mesh changes; when a
+    later row changes (a drag on the last step), the steps before it are not run again."""
     mesh = mesh or _first_mesh(node)
     if mesh is None:
         return None
     n = _rows(node).size
     rows = [_row(node, i) for i in range(n)]
-    key = (str(mesh.path), repr(rows), zlib.crc32(np.ascontiguousarray(mesh.points).tobytes()),
-           mesh.topo.n_points, mesh.topo.n_faces)
+    said_rows = [repr(row) for row in rows]
+    # The groups too: a Select above adds one without changing a point, and a step picks by it.
+    groups = tuple(sorted((name, group.element, zlib.crc32(np.ascontiguousarray(group.indices).tobytes()))
+                          for name, group in mesh.groups.items()))
+    base = (str(mesh.path), zlib.crc32(np.ascontiguousarray(mesh.points).tobytes()),
+            mesh.topo.n_points, mesh.topo.n_faces, groups)
     cached = _REPLAYS.get(id(node))
-    if cached is not None and cached[0] == key:
-        return cached[1]
-    state = _state(mesh)
-    states, notes, total = [state], [], None
-    for i, row in enumerate(rows):
-        said = []
+    same = 0
+    if cached is not None and cached[0] == base:
+        before = cached[1]
+        while same < min(len(before), n) and before[same] == said_rows[same]:
+            same += 1
+        if same == n == len(before):
+            return cached[2]
+    if same:
+        old, totals = cached[2], cached[3]
+        states, notes, totals = old.states[:same + 1], old.notes[:same], totals[:same]
+    else:
+        states, notes, totals = [_state(mesh)], [], []
+    state = states[-1]
+    total = totals[-1] if totals else None
+    for i in range(same, n):
+        row, said = rows[i], []
         try:
             edit = _step(state, row, said)
         except (mesh_edit.SelectionError, ValueError, IndexError) as exc:
@@ -309,13 +483,58 @@ def replay(node, mesh=None):
             state = _after(state, edit)
             total = edit if total is None else _then(total, edit)
         states.append(state)
+        totals.append(total)
         notes.append(f"{i} {row['op']}: " + ", ".join(said))
     result = Replay(states, total, notes)
-    _REPLAYS[id(node)] = (key, result)
+    _REPLAYS[id(node)] = (base, said_rows, result, totals)
     return result
 
 
+def _row_label(row, i) -> str:
+    """A step in one line, for its folded row: '3 Extrude extruded 0.55', '0 Pick faces 4'."""
+    pick = (row["pick"] or "").strip() or "nothing picked"
+    if len(pick) > 28:
+        pick = pick[:27] + "\u2026"
+    op = row["op"]
+    if op == "Move" and _is_selection(row):
+        return f"{i}  Pick  {pick}"
+    if op == "Extrude":
+        how = "free" if row.get("direction") == "Free" else f"{float(row['distance']):.3g}"
+        return f"{i}  Extrude  {pick}  {how}"
+    if op == "Knife":
+        return f"{i}  Knife"
+    return f"{i}  {op}  {pick}"
+
+
+def _label_rows(node) -> None:
+    """Each row's header (a folded row shows only it): the step in one line."""
+    rows = _rows(node)
+    for i, group in enumerate(getattr(rows, "proxy_params", ())[: rows.size]):
+        label = _row_label(_row(node, i), i)
+        if group.label != label:
+            group.label = label
+
+
+#: What in a step's note is worth showing for every step, not only the last: it went wrong, or
+#: its pick was found again by position.
+_NOTABLE = ("skipped", "nothing picked", "re-found")
+
+
+def _readout(notes) -> str:
+    """The readout, short: how many steps, the ones that went wrong, and the last one."""
+    if not notes:
+        return "no steps: add one"
+    shown = [n for n in notes[:-1] if any(word in n for word in _NOTABLE)] + [notes[-1]]
+    count = f"{len(notes)} step" + ("" if len(notes) == 1 else "s")
+    return f"{count}; " + "; ".join(shown)
+
+
+def _relabel(owner, notice, sender):
+    _label_rows(owner)
+
+
 def execute(node: chunk.Chunk) -> None:
+    _label_rows(node)
     readout = node.get_param("readout")
     mesh = _first_mesh(node)
     if mesh is None:
@@ -326,7 +545,7 @@ def execute(node: chunk.Chunk) -> None:
         edit = result.edit
         edit.groups = dict(result.states[-1].groups)
         mesh_edit.author_edit(node.get_stage(), mesh, edit)
-    readout.value = "; ".join(result.notes) if result.notes else "no steps: add one"
+    readout.value = _readout(result.notes)
 
 
 # -- the viewport -----------------------------------------------------------------------
@@ -346,12 +565,15 @@ def gizmos(node):
     i = _active(node)
     if i is None:
         return []
-    op = _cell(node, "op", i).value
+    row = _row(node, i)
+    op = row["op"]
     pick = [f"{LIST}.pick[{i}]"] + ([f"{LIST}.soft[{i}]"] if op == "Move" else [])
-    out = [chunk.Gizmo(f"pick_{i}", type="points", label=f"Step {i} {op}", anchor="prim_path", driver=pick,
-                       editmode="onChunkSelection")]
-    if op == "Move":
-        out.append(chunk.Gizmo(f"move_{i}", type="transform", label=f"Step {i} Move", anchor="prim_path",
+    out = []
+    if _HAS_POINTS_HANDLE:
+        out.append(chunk.Gizmo(f"pick_{i}", type="points", label=f"Step {i} {op}", anchor="prim_path", driver=pick,
+                               editmode="onChunkSelection"))
+    if _has_handle(row):
+        out.append(chunk.Gizmo(f"move_{i}", type="transform", label=f"Step {i} {op}", anchor="prim_path",
                                driver=[f"{LIST}.{n}[{i}]" for n in (*_TRANSLATE, *_ROTATE, *_SCALE)]))
     return out
 
@@ -362,14 +584,44 @@ def _before(node, i):
 
 
 def _picked_mask(node, i, state):
+    """The step's pick on `state`, over the elements its dots are (its Mode)."""
     row = _row(node, i)
+    element = _element(row)
     try:
-        text = _pick_text(row, state, [])
-        if row["op"] in FACE_OPS:
-            return mesh_edit.resolve(text, state, mesh_edit.FACE, empty_is_all=False)
-        return mesh_edit.resolve(text, state, mesh_edit.POINT, empty_is_all=False)
+        return mesh_edit.resolve(_pick_text(row, state, []), state, element, empty_is_all=False)
     except (mesh_edit.SelectionError, ValueError, IndexError):
-        return np.zeros(state.topo.n_faces if row["op"] in FACE_OPS else state.topo.n_points, dtype=bool)
+        return np.zeros(mesh_edit.element_count(state.topo, element), dtype=bool)
+
+
+def _result_view(node, i):
+    """The last step, when it changes the mesh: its dots show its result, as in Blender.
+
+    After an Extrude its new faces with its top still picked, after a Knife its cut, after a
+    Move that moves the points where they went: what E, S, G and R go on to work on. A click
+    there starts a new pick (a Move that moves nothing, after it): picking never changes the
+    mesh, only a key or a button does. The step's own pick stays as it was.
+
+    Only while Edit Step follows the last step (-1) and the step has picked something: a pick
+    (a Move that moves nothing) is picked on as it is, a new row still waiting for its pick
+    shows the mesh before it, and setting Edit Step to the step's number goes back to its own
+    pick.
+
+    (element, mask, mesh after the step), or None for a step that shows the mesh before it.
+    """
+    rows = _rows(node)
+    row = _row(node, i)
+    if (i != rows.size - 1 or _is_selection(row) or not (row["pick"] or "").strip()
+            or int(node.get_param("active").value) != -1):
+        return None
+    carried = _carried(node, i)
+    if carried is not None:
+        return carried[2], carried[3], carried[4]
+    result = replay(node)
+    if result is None or i + 1 >= len(result.states):
+        return None
+    after = result.states[i + 1]
+    element = _element(_row(node, i))
+    return element, np.zeros(mesh_edit.element_count(after.topo, element), dtype=bool), after
 
 
 def gizmo_points(node, gizmo):
@@ -377,33 +629,75 @@ def gizmo_points(node, gizmo):
     kind, i = _handle_row(gizmo)
     if kind != "pick" or i is None:
         return None
+    shown = _result_view(node, i)
+    if shown is not None:
+        return _dots(shown[2], shown[0])
     result, state = _before(node, i)
     if state is None:
         return None
-    op = _row(node, i)["op"]
-    if op == "Move":
-        return result.states[i + 1].points if state.topo.n_points == result.states[i + 1].topo.n_points \
-            else state.points
-    return _dots(state, op)
+    row = _row(node, i)
+    after = result.states[i + 1]
+    if row["op"] == "Move" and state.topo.n_points == after.topo.n_points:
+        return _dots(after, _element(row))
+    return _dots(state, _element(row))
 
 
-def gizmo_edges(node, gizmo):
-    """The step's mesh as edges under its dots: as the steps above left it, a Move's riding its move."""
+def _shown_mesh(node, gizmo):
+    """(points, topology) of the mesh a step's dots are on: as the steps above left it, a Move's
+    riding its move; after the step in the result view. None when the handle shows none."""
     kind, i = _handle_row(gizmo)
     if kind != "pick" or i is None:
         return None
+    shown = _result_view(node, i)
+    if shown is not None:
+        return shown[2].points, shown[2].topo
     result, state = _before(node, i)
     if state is None:
         return None
     after = result.states[i + 1]
     moving = _row(node, i)["op"] == "Move" and after.topo.n_points == state.topo.n_points
-    return (after.points if moving else state.points), state.topo.edges
+    return (after.points if moving else state.points), state.topo
+
+
+def gizmo_edges(node, gizmo):
+    """The step's mesh as edges under its dots."""
+    mesh = _shown_mesh(node, gizmo)
+    return None if mesh is None else (mesh[0], mesh[1].edges)
+
+
+def gizmo_faces(node, gizmo):
+    """The step's mesh's faces: what its dots and edges hide behind, not the mesh on screen,
+    which a Subdivide below may have smoothed off the cage."""
+    mesh = _shown_mesh(node, gizmo)
+    return None if mesh is None else (mesh[0], mesh[1].counts, mesh[1].indices)
+
+
+def gizmo_hover(node, gizmo, index):
+    """A Loop Cut's loop under the mouse before the click, as Blender's Ctrl+R shows it: the
+    cut's new edges if the hovered edge were picked, as line ends. None for other steps."""
+    kind, i = _handle_row(gizmo)
+    if kind != "pick" or i is None or i >= _rows(node).size or _result_view(node, i) is not None:
+        return None
+    row = _row(node, i)
+    if row["op"] != "Loop Cut" or _element(row) != mesh_edit.EDGE:
+        return None
+    _result, state = _before(node, i)
+    if state is None or not 0 <= int(index) < len(state.topo.edges):
+        return None
+    made = _cut.loop_cut(state, [int(index)], max(1, int(row["cuts"])), float(row["position"]))
+    if made is None or not made[1]:
+        return None
+    edit, pairs = made
+    return np.asarray(edit.points, dtype=np.float64)[np.asarray(pairs, dtype=np.int64)]
 
 
 def gizmo_picked(node, gizmo):
     kind, i = _handle_row(gizmo)
     if kind != "pick" or i is None:
         return None
+    shown = _result_view(node, i)
+    if shown is not None:
+        return np.flatnonzero(shown[1])
     _result, state = _before(node, i)
     if state is None:
         return None
@@ -411,11 +705,11 @@ def gizmo_picked(node, gizmo):
 
 
 def _pivot(node, i):
-    """A Move step's pivot (the middle of its pick, before the move) and its state, or (None, None)."""
+    """A Move's or free Extrude's pivot (the middle of its pick, before the move) and its state, or (None, None)."""
     _result, state = _before(node, i)
     if state is None:
         return None, None
-    mask = _picked_mask(node, i, state)
+    mask = mesh_edit.convert(state.topo, _picked_mask(node, i, state), _element(_row(node, i)), mesh_edit.POINT)
     return _move.pivot_of(state.points, mask), state
 
 
@@ -432,7 +726,7 @@ def gizmo_offset(node, gizmo):
 
 def _drag_started(owner, notice, sender):
     i = _active(owner)
-    if i is not None and _cell(owner, "op", i).value == "Move":
+    if i is not None and _has_handle(_row(owner, i)):
         pivot, _state_ = _pivot(owner, i)
         if pivot is not None:
             _DRAG_START[id(owner)] = _matrix(_row(owner, i), pivot)
@@ -440,6 +734,25 @@ def _drag_started(owner, notice, sender):
 
 def _drag_finished(owner, notice, sender):
     _DRAG_START.pop(id(owner), None)
+
+
+def _pick_after(node, i, shown, text):
+    """A click on the dots of a step showing its result: a new pick, a Move step after it."""
+    element, _mask, after = shown
+    ids = chunk_gizmo.parse_points(text)
+    if not ids:
+        return True     # nothing picked on the result: the step stays the last
+    picked = _pick_words(after, element, ids)
+    with chunk.change_block():
+        rows = _rows(node)
+        j = rows.size
+        rows.size = j + 1
+        _cell(node, "op", j).value = "Move"
+        _cell(node, "mode", j).value = _MODE_OF[element]
+        _cell(node, "pick", j).value = picked
+        _cell(node, "at", j).value = _at_text(after, element, ids, picked)
+        node.get_param("active").value = -1
+    return True
 
 
 def gizmo_changed(node, gizmo, value):
@@ -450,13 +763,27 @@ def gizmo_changed(node, gizmo, value):
         return False
     if kind == "pick":
         text, soft = (value[0], value[1]) if isinstance(value, (list, tuple)) else (value, None)
+        shown = _result_view(node, i)
+        if shown is not None:
+            return _pick_after(node, i, shown, str(text))
         _result, state = _before(node, i)
-        op = _cell(node, "op", i).value
+        row = _row(node, i)
+        if (row["op"] in _ON_PICK and not (row["pick"] or "").strip() and i == _rows(node).size - 1
+                and int(node.get_param("active").value) == -1):
+            # A step still waiting for its pick: the click picks, it does not extrude or
+            # delete yet. E, or the step's button again, acts on the pick.
+            _cell(node, "mode", i).value = _MODE_OF[_element(row)]   # Auto would mean points now
+            _cell(node, "op", i).value = "Move"
+            row = _row(node, i)
+        op, element = row["op"], _element(row)
         ids = chunk_gizmo.parse_points(str(text))
-        picked = mesh_edit.compact_text(_element(op), ids) if ids else ""
+        if state is not None and ids:
+            picked = _pick_words(state, element, ids)
+        else:
+            picked = mesh_edit.compact_text(element, ids) if ids and element != mesh_edit.EDGE else ""
         with chunk.change_block():
             _cell(node, "pick", i).value = picked
-            _cell(node, "at", i).value = _at_text(state, op, ids, picked) if state is not None and ids else ""
+            _cell(node, "at", i).value = _at_text(state, element, ids, picked) if state is not None and ids else ""
             if soft is not None and op == "Move":
                 _cell(node, "soft", i).value = float(soft)
         return True
@@ -477,15 +804,256 @@ def gizmo_changed(node, gizmo, value):
     return False
 
 
+# -- keys: Blender's E, S, G, R, K over the dots -------------------------------------------
+
+#: What the node says about the keys, under Edit Step.
+SHORTCUTS = ("Over the dots: click pick, Shift add, Ctrl toggle, C brush\n"
+             "E extrude  S scale  G move  R rotate  K knife\n"
+             "X Y Z lock an axis  click/Enter keep  Esc cancel\n"
+             "Wireframe view: dots behind show too")
+
+#: The keys the dots answer. X, Y and Z lock a running E, S, G or R to an axis.
+KEYS = ["E", "S", "G", "R", "K"]
+_AXIS_KEYS = ["X", "Y", "Z"]
+_MODE_OF = {mesh_edit.POINT: "Points", mesh_edit.EDGE: "Edges", mesh_edit.FACE: "Faces"}
+# The key drag running on a chunk, {id(chunk): dict}: the step it works on, whether it added
+# that step, and the values it changed, to put back when the drag is dropped.
+_KEY: dict = {}
+
+
+def gizmo_keys(node, gizmo):
+    kind, _i = _handle_row(gizmo)
+    return KEYS if kind == "pick" else []
+
+
+def _is_selection(row):
+    """A Move that moves nothing: only a pick, which E, S and G may turn into their own step."""
+    return (row["op"] == "Move" and not row["soft"]
+            and all(abs(float(row[n])) < 1e-12 for n in (*_TRANSLATE, *_ROTATE))
+            and all(abs(float(row[n]) - 1.0) < 1e-12 for n in _SCALE))
+
+
+def _carried(node, i):
+    """What step i leaves picked, as Blender leaves it after the step, for a key to work on.
+
+    (pick text, at text, element, mask on the mesh after step i, that mesh), or None. After a
+    Move its pick, after an Extrude what it made ('extruded'), after a Knife its cut ('cut_edges').
+    """
+    result = replay(node)
+    if result is None or i + 1 >= len(result.states):
+        return None
+    row, before, after = _row(node, i), result.states[i], result.states[i + 1]
+    if row["op"] == "Move":
+        element = _element(row)
+        mask = _picked_mask(node, i, before)
+        text, at = row["pick"], row["at"]
+    else:
+        name = {"Extrude": "extruded", "Knife": "cut_edges"}.get(row["op"])
+        group = after.groups.get(name) if name else None
+        if group is None:
+            return None
+        element, text, at = group.element, name, ""
+        mask = mesh_edit.resolve(name, after, element, empty_is_all=False)
+    if not np.any(mask):
+        return None
+    return text, at, element, mask, after
+
+
+def _middle_and_normal(state, mask, element):
+    """The middle of a pick (as a Move pivots) and which way its surface faces, in the mesh's space."""
+    points = mesh_edit.convert(state.topo, mask, element, mesh_edit.POINT)
+    middle = _move.pivot_of(state.points, points)
+    faces = mask if element == mesh_edit.FACE else _faces_touching(state, mask, element)
+    normals = state.topo.face_normals(state.points, normalise=False)[faces]
+    normal = normals.sum(axis=0) if len(normals) else np.zeros(3)
+    length = float(np.linalg.norm(normal))
+    return middle, (tuple(float(v) / length for v in normal) if length > 1e-12 else (0.0, 1.0, 0.0))
+
+
+def _entry(name, j):
+    return f"{LIST}.{name}[{j}]"
+
+
+def _set(node, j, **cells):
+    """Set cells of step j, keeping what they were for a dropped drag (unless the drag made the step)."""
+    key = _KEY.get(id(node))
+    for name, value in cells.items():
+        cell = _cell(node, name, j)
+        if key is not None and not key["added"]:
+            key["saved"].setdefault(name, cell.value)
+        cell.value = value
+
+
+def _new_step(node, op, carried):
+    """A step at the end for a key, picking what the last step left picked. Its number."""
+    rows = _rows(node)
+    j = rows.size
+    rows.size = j + 1
+    _KEY[id(node)]["added"] = True
+    cells = {"op": op}
+    if carried is not None:
+        text, at, element = carried[:3]
+        cells.update(mode=_MODE_OF[element], pick=text, at=at)
+    _set(node, j, **cells)
+    node.get_param("active").value = -1
+    return j
+
+
+def _saving(node, spec):
+    """A key drag, with what its cells were before it kept: the mouse writes them directly."""
+    key = _KEY.get(id(node))
+    if spec and key is not None and not key["added"]:
+        for entry in spec["params"]:
+            name, j = entry[len(LIST) + 1:-1].split("[")
+            key["saved"].setdefault(name, _cell(node, name, int(j)).value)
+    return spec
+
+
+def _axis_drag(node, j, key, middle):
+    """X, Y or Z during a key drag: lock it to that axis of the mesh. A new drag, or None."""
+    row = _row(node, j)
+    axis = _AXES[key]
+    if row["op"] == "Extrude" and row["direction"] != "Free":
+        _set(node, j, direction=key)
+        return {"kind": "distance", "params": [_entry("distance", j)], "start": float(row["distance"]),
+                "origin": middle, "axis": axis, "label": f"Extrude along {key}", "keys": _AXIS_KEYS}
+    k = "XYZ".index(key)
+    held = _KEY[id(node)]["key"]
+    if held == "G" or (row["op"] == "Extrude" and held == "E"):
+        others = {n: 0.0 for n in _TRANSLATE if n != _TRANSLATE[k]}
+        _set(node, j, **others)
+        return {"kind": "distance", "params": [_entry(_TRANSLATE[k], j)], "start": float(row[_TRANSLATE[k]]),
+                "origin": middle, "axis": axis, "label": f"Move along {key}", "keys": _AXIS_KEYS}
+    if held == "R":
+        start = _KEY[id(node)]["turn_from"]
+        _set(node, j, **dict(zip(_ROTATE, start)))
+        return {"kind": "rotate", "params": [_entry(n, j) for n in _ROTATE], "start": start,
+                "origin": middle, "axis": axis, "label": f"Rotate about {key}", "keys": _AXIS_KEYS}
+    if held == "S":
+        others = {n: 1.0 for n in _SCALE if n != _SCALE[k]}
+        _set(node, j, **others)
+        return {"kind": "scale", "params": [_entry(_SCALE[k], j)], "start": float(row[_SCALE[k]]),
+                "origin": middle, "label": f"Scale along {key}", "keys": _AXIS_KEYS}
+    return None
+
+
+def gizmo_key(node, gizmo, key):
+    """A key over the dots, as in Blender's edit mode: what it does, and what the mouse drags now.
+
+    E extrudes what the step leaves picked (a pick, an extrude's top), out along its normal;
+    S scales it (an extrude's top by Extrude Scale); G moves it; R turns it round the line of
+    sight; K draws a Knife line, a click a point, Enter to end. X, Y, Z lock a running E, S, G
+    or R to the mesh's axis. A Move that moves nothing is only a pick, so E, S, G and R take it
+    over rather than add a step after it.
+    """
+    kind, i = _handle_row(gizmo)
+    if kind != "pick" or i is None:
+        return None
+    running = _KEY.get(id(node))
+    if key in _AXIS_KEYS:
+        return _saving(node, _axis_drag(node, running["row"], key, running["middle"])) if running else None
+    if key not in KEYS or i >= _rows(node).size:
+        return None
+    _KEY[id(node)] = state = {"key": key, "row": None, "added": False, "saved": {},
+                              "active": int(node.get_param("active").value), "middle": (0.0, 0.0, 0.0)}
+    with chunk.change_block():
+        return _saving(node, _key_step(node, key, i, state))
+
+
+def _key_step(node, key, i, state):
+    """gizmo_key's change for E, S, G, R or K on step i, and the drag after it."""
+    if key == "K":
+        j = state["row"] = _new_step(node, "Knife", None)
+        return {"kind": "line", "params": [_entry("line", j)], "start": "", "label": "Knife"}
+    row = _row(node, i)
+    carried = _carried(node, i)
+    if carried is None or i != _rows(node).size - 1:
+        _KEY.pop(id(node), None)
+        return None
+    text, _at, element, mask, after = carried
+    middle, normal = _middle_and_normal(after, mask, element)
+    if _is_selection(row):
+        # The pick is the step: E, S, G, R become it. Its mesh is the one before it, the same.
+        middle, normal = _middle_and_normal(_before(node, i)[1], mask, element)
+    state["middle"] = middle
+    reuse = (_is_selection(row) or (key == "S" and row["op"] == "Extrude")
+             or (key in ("G", "R") and row["op"] == "Move"))
+    if reuse:
+        j = state["row"] = i
+        if key == "E":
+            _set(node, j, op="Extrude", mode=_MODE_OF[element], direction="Normal", distance=0.0)
+    else:
+        j = state["row"] = _new_step(node, "Extrude" if key == "E" else "Move", carried)
+        if key == "E":
+            _set(node, j, direction="Normal", distance=0.0)
+    row = _row(node, j)
+    if key == "E":
+        return {"kind": "distance", "params": [_entry("distance", j)], "start": 0.0, "origin": middle,
+                "axis": normal, "label": "Extrude", "keys": _AXIS_KEYS}
+    if key == "S":
+        if row["op"] == "Extrude" and row["direction"] != "Free":
+            return {"kind": "scale", "params": [_entry("end_scale", j)], "start": float(row["end_scale"]),
+                    "origin": middle, "label": "Scale", "keys": []}
+        _set(node, j, **{n: 1.0 for n in _SCALE})
+        return {"kind": "scale", "params": [_entry(n, j) for n in _SCALE], "start": 1.0, "origin": middle,
+                "label": "Scale", "keys": _AXIS_KEYS}
+    if key == "R":
+        start = state["turn_from"] = tuple(float(row[n]) for n in _ROTATE)
+        return {"kind": "rotate", "params": [_entry(n, j) for n in _ROTATE], "start": start,
+                "origin": middle, "label": "Rotate", "keys": _AXIS_KEYS}
+    return {"kind": "move", "params": [_entry(n, j) for n in _TRANSLATE],
+            "start": tuple(float(row[n]) for n in _TRANSLATE), "origin": middle, "label": "Move",
+            "keys": _AXIS_KEYS}
+
+
+def gizmo_key_done(node, gizmo, key, accepted):
+    """A key drag kept stays as it is; one dropped takes its step away or puts the values back."""
+    state = _KEY.pop(id(node), None)
+    if state is None or accepted or state["row"] is None:
+        return
+    with chunk.change_block():
+        if state["added"]:
+            rows = _rows(node)
+            if rows.size == state["row"] + 1:
+                rows.size = state["row"]
+        else:
+            for name, value in state["saved"].items():
+                _cell(node, name, state["row"]).value = value
+        node.get_param("active").value = state["active"]
+
+
 # -- buttons ---------------------------------------------------------------------------
+
+
+#: The buttons that act on what is picked, as their keys do: the rest start a step to pick on.
+_ON_PICK = ("Extrude", "Delete")
 
 
 def _adder(op):
     def add(owner, notice, sender):
         rows = _rows(owner)
-        rows.size = rows.size + 1
-        _cell(owner, "op", rows.size - 1).value = op
-        owner.get_param("active").value = -1
+        last = rows.size - 1
+        with chunk.change_block():
+            if op in _ON_PICK and last >= 0:
+                if _is_selection(_row(owner, last)) and (_row(owner, last)["pick"] or "").strip():
+                    # The pick becomes the step, as E makes it an extrude.
+                    _cell(owner, "op", last).value = op
+                    owner.get_param("active").value = -1
+                    return
+                carried = _carried(owner, last)
+                if carried is not None:
+                    text, at, element = carried[:3]
+                    rows.size = last + 2
+                    for name, value in (("op", op), ("mode", _MODE_OF[element]), ("pick", text), ("at", at)):
+                        _cell(owner, name, last + 1).value = value
+                    owner.get_param("active").value = -1
+                    return
+            # Nothing picked to act on: a pick step (for these, press the button again once
+            # something is picked), or the step itself for Move, Loop Cut and Knife, whose
+            # click or line is what they do.
+            rows.size = rows.size + 1
+            _cell(owner, "op", rows.size - 1).value = "Move" if op in _ON_PICK else op
+            owner.get_param("active").value = -1
     add.__name__ = f"_add_{op.lower().replace(' ', '_')}"
     return add
 
@@ -506,9 +1074,17 @@ def main():
     chunk_api = chunk.Chunk("Edit Mesh")
     buttons = {op: chunk.Button(f"add_{op.lower().replace(' ', '_')}", f"+ {op}") for op in OPS}
     remove = chunk.Button("remove_last", "Remove Last")
-    steps = chunk.ListGroup(LIST, "Steps", tooltip="One edit per row, done in order on what the rows above left.")
+    # Each step folds to one line (FOLD_ROWS, where this usd_chunks has it): a model is dozens of steps.
+    fold = getattr(chunk.ChunkFlags.GroupFlags, "FOLD_ROWS", chunk.ChunkFlags.GroupFlags.NONE)
+    steps = chunk.ListGroup(LIST, "Steps", tooltip="One edit per row, done in order on what the rows above left.",
+                            flags=chunk.ChunkFlags.GroupFlags.LABELED | chunk.ChunkFlags.GroupFlags.FRAMED
+                            | chunk.ChunkFlags.GroupFlags.LIST | chunk.ChunkFlags.GroupFlags.COLLAPSABLE
+                            | fold)
     columns = [
         chunk.Menu("op", "Op", menu_items=OPS, default_value="Move"),
+        chunk.Menu("mode", "Mode", menu_items=MODES, default_value="Auto",
+                   tooltip="What the step picks, as Blender's 1, 2, 3: Points, Edges or Faces.\n"
+                           "Auto: faces for Extrude and Delete, points for Move and Loop Cut."),
         chunk.LineEdit("pick", "Pick", tooltip="What the step works on: 'points 3 7', 'faces 0-3', a group name.\n"
                                                 "Clicking dots in the viewport writes it."),
         chunk.LineEdit("at", "At", tooltip="Where a clicked pick's elements were, to find them again when a step\n"
@@ -520,27 +1096,41 @@ def main():
     columns += [
         chunk.Slider("soft", "Soft Radius", default_value=0.0, min_value=0.0, max_value=10.0,
                      tooltip="Move: points this far from the pick follow, less and less."),
+        chunk.Menu("direction", "Direction", menu_items=DIRECTIONS, default_value="Normal",
+                   tooltip="Extrude: which way the new part goes. Normal: out from the surface.\n"
+                           "X, Y, Z: along the mesh's own axis, by Distance (Blender's E then Z).\n"
+                           "Free: placed by Translate, Rotate and Scale, with a transform handle."),
         chunk.Slider("distance", "Distance", default_value=0.1, min_value=-10.0, max_value=10.0,
-                     tooltip="Extrude: how far out (negative goes in)."),
+                     tooltip="Extrude: how far out (negative goes in, or back along the axis)."),
         chunk.Slider("inset", "Inset", default_value=0.0, min_value=0.0, max_value=10.0,
-                     tooltip="Extrude: how far the top's border shrinks in."),
+                     tooltip="Extrude: how far the top's border shrinks in (faces)."),
+        chunk.Slider("end_scale", "Extrude Scale", default_value=1.0, min_value=0.0, max_value=10.0,
+                     tooltip="Extrude: sizes the new part about its middle, as E then S\n"
+                             "(Normal, X, Y, Z; a Free extrude uses SX, SY, SZ)."),
         chunk.Slider("cuts", "Cuts", default_value=1, min_value=1, max_value=32, is_int=True,
                      tooltip="Loop Cut: how many loops."),
         chunk.Slider("position", "Position", default_value=0.5, min_value=0.0, max_value=1.0,
                      tooltip="Loop Cut: where one loop goes along the edge."),
+        chunk.LineEdit("line", "Line", tooltip="Knife: where the cut runs, 'x y z; x y z' on the mesh.\n"
+                                                "K in the viewport draws it: click across the mesh, Enter."),
     ]
     steps.add_params(columns)
     steps.size = 0
+    if fold:
+        steps.set_state(chunk.ChunkFlags.State.COLLAPSED)   # folded to start with: the network shows the node
     chunk_api.add_params([
         chunk.LineEdit("prim_path", "Mesh", flags=_LABELED | chunk.ChunkFlags.ParamFlags.PRIM_SELECTION),
         chunk.Slider("active", "Edit Step", default_value=-1, min_value=-1, max_value=200, is_int=True,
                      flags=_LABELED, tooltip="The step the viewport shows and edits. -1: the last one."),
+        chunk.Label("shortcuts", "", default_value=SHORTCUTS),
         *buttons.values(), remove, steps,
         chunk.Label("readout", "", default_value=""),
     ])
     for op, button in buttons.items():
         chunk_api.add_callback(_ADD[op], sender=button)
     chunk_api.add_callback(_remove_last, sender=remove)
+    # The rows' headers follow their steps as they load and change, not only when it cooks.
+    chunk_api.add_callback(_relabel, sender=steps, notice_alias=chunk.ChunkNoticeAlias.GROUP_CHANGED)
     chunk_api.add_callback(_drag_started, notice_alias=chunk.ChunkNoticeAlias.GIZMO_START)
     chunk_api.add_callback(_drag_finished, notice_alias=chunk.ChunkNoticeAlias.GIZMO_STOP)
     return chunk_api
@@ -552,15 +1142,24 @@ def config():
         icon="move",
         requirements=["numpy>=2,<3", "scipy>=1.11,<2"],
         description="""
-        Hand edits on one mesh as a stack of steps: move, extrude, delete, loop cut.
+        Box modelling as in Blender's edit mode, as a stack of steps: move, extrude, delete,
+        loop cut, knife. Model any shape no chunk makes from a Cube: a stool, a bottle, a
+        banana. Over the dots, E extrudes, S scales, G moves, R rotates, K knife-cuts, X/Y/Z
+        lock an axis.
+
+        Agents and scripts write the steps as rows: steps=[{"op": "Extrude", "pick": "top",
+        "distance": 0.3, "end_scale": 0.6}, {"op": "Extrude", "pick": "extruded", ...}].
+        Name faces first with Select (Facing) and pick them by group name.
 
         Each row of Steps is one edit, done in order on what the rows above left, so an
         extrude's new faces ('extruded', 'extrude_sides') are there for the next step. Add
-        steps with the + buttons. In the viewport the step being edited (Edit Step, -1 the
-        last) shows its mesh as dots -- points, or face middles for Extrude and Delete:
-        click to pick (Shift adds, Ctrl toggles). A Move step has a transform handle on its
-        pick and a ring for Soft Radius. Loop Cut cuts across the edge between two picked
-        points.
+        steps with the + buttons. Each step picks Points, Edges or Faces (its Mode; Auto:
+        faces for Extrude and Delete). In the viewport the step being edited (Edit Step, -1
+        the last) shows its mesh as dots on points, edge middles or face middles: click to
+        pick (Shift adds, Ctrl toggles). Extrude goes along the normals or the mesh's X, Y or
+        Z by Distance, with an Extrude Scale (E then S), or Free with a transform handle;
+        edges extrude as a strip of quads. A Move step has a transform handle on its pick and
+        a ring for Soft Radius. Loop Cut cuts across a picked edge.
 
         A clicked pick keeps where its elements were: when a step above changes the mesh,
         it finds them again by position and says so.

@@ -74,7 +74,8 @@ needs in its `requirements`, and usdview asks before installing it (see
 | Delete | Removes a group of faces, keeps only it, or hides it as holes | |
 | Move Points | Moves, rotates, scales or pushes a group along its normals, about a pivot you pick, with a soft falloff measured to its points, its surface or along one axis; one handle | |
 | Nudge | Sculpt brush: push, pull, smooth; strokes kept by position | |
-| Edit Mesh | Hand edits on one mesh as a stack of steps (move, extrude, delete, loop cut), each picked in the viewport | `extruded`, `extrude_sides` |
+| Edit Mesh | Box modelling as in Blender's edit mode, kept as a stack of steps (move, extrude, delete, loop cut, knife), with Blender's E, S, G, R, K keys in the viewport. Each step picks points, edges or faces; Extrude goes along the normals or X, Y, Z with a scale (E, E Z, then S), or freely with a transform handle, and edges extrude as a strip of quads. Scripts and agents write the steps as rows: see [Edit Mesh](#edit-mesh) | `extruded`, `extrude_sides`, `cut_edges` |
+| SDF Sculpt | Fuses meshes (cubes, spheres, any closed mesh, placed with Transform) into one: each a signed distance field, joined in a list that fills itself from the meshes under Shapes, each row Add, Subtract or Intersect with a Blend that rounds the join; meshed once, at a preview resolution or finer with Detail on Final. Remove Shapes (on) deactivates the meshes fused | the fused mesh |
 | Extrude | Pushes faces out along their normals, with inset, end scale (an even taper) and divisions, spaced evenly or at the rows of the mesh round them (a lining inside planking) | `extruded`, `extrude_sides` |
 | Inset | Shrinks faces inward with a border ring | `inset`, `inset_border` |
 | Knife Cut | Slices the faces under a line drawn in the viewport | `cut_edges` |
@@ -107,6 +108,73 @@ point is on an edge, so an Edge Field marks everything. Smooth rounds the mesh o
 (Catmull-Clark) as real points, so a scatter or a field below sees the smooth surface;
 setting the mesh's `subdivisionScheme` to `catmullClark` only smooths it when USD draws
 it, and the chunks below still see the coarse mesh.
+
+## Edit Mesh
+
+Edit Mesh is box modelling: start from a Cube (or any mesh), pick faces, extrude them, scale
+them, move them, cut loops across them. It is the chunk for a shape no other chunk makes and
+no file has: a stool, a bottle, a banana. Each edit is a row of **Steps**, replayed in order on
+every cook, so the model saves with the scene, can be changed at any step, and reads as text.
+
+**In usdview**, select the chunk and its mesh shows as dots: on points, edge middles or face
+middles, by the step's Mode (Blender's 1, 2, 3). Click a dot to pick it, Shift adds, Ctrl
+toggles, C brushes. Then, over the dots:
+
+| Key | Does |
+| --- | --- |
+| E | Extrude the pick; the mouse sets how far |
+| S | Scale the pick (after E: the extrude's end scale) |
+| G | Move the pick |
+| R | Rotate the pick |
+| K | Knife: click across the mesh, Enter |
+| X, Y, Z | Lock a running E, S, G or R to an axis |
+| click, Enter / Esc | Keep / drop |
+
+Each key adds a step. After the last step its dots show its result, with an extrude's new top
+still picked, so E, S, E runs as in Blender. Picking alone never changes the mesh. The `+
+Extrude`, `+ Delete` (and the other) buttons add a step on the current pick; a Loop Cut shows
+the loop under the mouse before the click. The dots and edges hide behind the step's own mesh,
+not a smoothed one further down, unless the viewport is in wireframe.
+
+**From a script or an agent**, write the rows. Each row is a dict by column name:
+
+| Column | For |
+| --- | --- |
+| `op` | `Move`, `Extrude`, `Delete`, `Loop Cut`, `Knife` |
+| `pick` | What it works on: a group name (`top`, `extruded`), `faces 0-3 8`, `points 3 7`, `edges 3/7`; `*` is all, `^name` takes away. Bare numbers are faces |
+| `mode` | `Auto` (faces for Extrude and Delete, points for the rest), `Points`, `Edges`, `Faces` |
+| `tx` `ty` `tz`, `rx` `ry` `rz`, `sx` `sy` `sz`, `soft` | Move: by how much, about the pick's middle; Soft Radius pulls the points round it along |
+| `direction`, `distance`, `inset`, `end_scale` | Extrude: `Normal`, `X`, `Y`, `Z` or `Free` (placed by tx..sz), how far, the top's inset, the top's scale |
+| `cuts`, `position` | Loop Cut: how many loops across the picked edge, where one goes |
+| `line` | Knife: `x y z; x y z; ...` on the mesh |
+
+Name faces with Select first and pick them by name: picking by number breaks when the mesh
+before it changes, a group follows it. Each Extrude names what it made `extruded` (the new
+top) and `extrude_sides`, so the next step picks `extruded` to keep going:
+
+```python
+from usd_chunks import Scene, chunk
+
+with Scene.new() as scene:
+    c = scene.create
+    with chunk.change_block():
+        box = c.cube(prim_path="/World/stool")
+        top = c.select_elements(box, prim_path="/World/stool", group="top",
+                                method="Facing", dx=0.0, dy=1.0, dz=0.0)   # the faces facing +Y
+        stool = c.edit_mesh(top, prim_path="/World/stool", steps=[
+            {"op": "Extrude", "pick": "top", "distance": 0.3, "end_scale": 0.6},   # a neck
+            {"op": "Extrude", "pick": "extruded", "distance": 0.5, "end_scale": 1.6},  # the seat
+            {"op": "Move", "pick": "extruded", "ty": 0.1},
+        ])
+        smooth = c.subdivide(stool, prim_path="/World/stool", levels=2, smooth=True)
+    scene.set_output(smooth)
+```
+
+Through MCP the same rows go to `set_params(chunk="EditMesh", params={"steps": [...]})`;
+the whole list is replaced, so send every row. Then read the chunk's `readout`: it counts the
+steps and names any that were skipped (`2 Move: skipped: there is no group called 'tpo'`) or
+picked nothing, and `inspect_prims` or a viewport image shows the shape. Build in a few steps
+at a time and look, as you would by hand.
 
 ## Melt
 

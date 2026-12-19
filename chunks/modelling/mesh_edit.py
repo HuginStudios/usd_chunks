@@ -970,7 +970,8 @@ def drop_unused_points(edit):
 
 
 def extrude_faces(topo, points, mask, distance=0.0, inset=0.0, divisions=1, individual=False,
-                  top_name="extruded", side_name="extrude_sides", scale=1.0, follow_rows=False, report=None):
+                  top_name="extruded", side_name="extrude_sides", scale=1.0, follow_rows=False, report=None,
+                  direction=None, move=None):
     """Extrude the faces in `mask` along their normals, with an inset, as one region or each alone.
 
     The picked faces move out by `distance` (negative goes in) and their border shrinks inward
@@ -986,6 +987,11 @@ def extrude_faces(topo, points, mask, distance=0.0, inset=0.0, divisions=1, indi
     two ends gives the even walls.
 
     Args:
+        direction: A vector to move the top along instead of the faces' normals (an extrude
+            along X, Y or Z, as Blender's E then X): every top point moves `distance` along it.
+        move: A function given the top points (after distance, inset and scale) that returns
+            where they go: a free transform of the extruded part, as Blender's E then G, R, S.
+            With one, the walls are made even when the function leaves the top where it was.
         report: An optional dict, filled with "rows" (the rows each region's walls got, when
             following rows) and "uneven" (regions whose mesh had too many different heights to
             be rows, spaced evenly instead).
@@ -999,7 +1005,7 @@ def extrude_faces(topo, points, mask, distance=0.0, inset=0.0, divisions=1, indi
     mask = np.asarray(mask, dtype=bool)
     divisions = max(int(divisions), 1)
     faces = np.flatnonzero(mask)
-    if not distance and not inset and scale == 1.0:
+    if not distance and not inset and scale == 1.0 and move is None:
         return Edit(
             counts=topo.counts, indices=topo.indices, points=np.asarray(points, dtype=np.float64),
             point_map=Map.take(np.arange(topo.n_points)), corner_map=Map.take(np.arange(topo.n_corners)),
@@ -1087,8 +1093,11 @@ def extrude_faces(topo, points, mask, distance=0.0, inset=0.0, divisions=1, indi
         corner_n = face_n[topo.corner_face[corners]]
         # Push each top point so every face round it moves `distance` along its own normal.
         avg = sum_by(top_of, corner_n, n_top) / np.maximum(np.bincount(top_of, minlength=n_top), 1)[:, None]
-        sq = np.maximum(np.einsum("ij,ij->i", avg, avg), 0.1)
-        top = pts[top_src] + avg / sq[:, None] * distance
+        if direction is not None:
+            top = pts[top_src] + np.asarray(direction, dtype=np.float64)[None, :] * distance
+        else:
+            sq = np.maximum(np.einsum("ij,ij->i", avg, avg), 0.1)
+            top = pts[top_src] + avg / sq[:, None] * distance
         if inset and len(border):
             edge = pts[b_old] - pts[a_old]
             inward = unit(np.cross(face_n[topo.corner_face[border]], edge))
@@ -1102,6 +1111,8 @@ def extrude_faces(topo, points, mask, distance=0.0, inset=0.0, divisions=1, indi
             n_regions = int(region_of_top.max()) + 1
             middle = sum_by(region_of_top, top, n_regions) / np.bincount(region_of_top, minlength=n_regions)[:, None]
             top = middle[region_of_top] + (top - middle[region_of_top]) * scale
+        if move is not None:
+            top = np.asarray(move(top), dtype=np.float64)
         out = [pts, top]
         for ids, t in mids:
             out.append(pts[top_src[ids]] * (1.0 - t[:, None]) + top[ids] * t[:, None])
@@ -1123,6 +1134,71 @@ def extrude_faces(topo, points, mask, distance=0.0, inset=0.0, divisions=1, indi
         born=born,
     )
     return drop_unused_points(edit)
+
+
+def extrude_edges(topo, points, mask, distance=0.0, direction=None, scale=1.0, move=None,
+                  top_name="extruded", side_name="extrude_sides"):
+    """Extrude the edges in `mask`: each gets a copy, moved, and a quad joining the two.
+
+    As Blender's E on edges: on a border edge the new quad carries the surface on (a strip
+    grown off a plane's side); edges that share a point share its copy, so a chain of edges
+    makes one strip. The copies move `distance` along `direction`, or along the point normals
+    when there is none, then `scale` sizes them about their middle, then `move` (a function
+    of the copied points) places them freely.
+
+    Each quad faces the way the face it grows from does: it runs against that face's half-edge,
+    as a neighbour across the edge would. Its UVs and look come from that face.
+
+    Returns:
+        An Edit, with groups `top_name` (the copied edges, an edge group) and `side_name`
+        (the new quads).
+    """
+    mask = np.asarray(mask, dtype=bool)
+    edge_ids = np.flatnonzero(mask)
+    n_old = topo.n_points
+    # One half-edge on each picked edge, for which way round its quad goes (the first found).
+    corner_of_edge = np.full(len(topo.edges), -1, dtype=np.int64)
+    corner_of_edge[topo.corner_edge[::-1]] = np.arange(topo.n_corners)[::-1]
+    corners = corner_of_edge[edge_ids]
+    nxt = topo.next_corner[corners]
+    a_old, b_old = topo.indices[corners], topo.indices[nxt]
+    src = np.unique(np.concatenate([a_old, b_old]))
+    copy_of = np.full(n_old, -1, dtype=np.int64)
+    copy_of[src] = n_old + np.arange(len(src))
+    # b -> a -> a' -> b': against the face's a -> b, as the face across would run.
+    quads = np.stack([b_old, a_old, copy_of[a_old], copy_of[b_old]], axis=1)
+    corner_src = np.stack([nxt, corners, corners, nxt], axis=1).reshape(-1)
+
+    def place(pts):
+        pts = np.asarray(pts, dtype=np.float64)
+        if direction is not None:
+            along = np.broadcast_to(np.asarray(direction, dtype=np.float64), (len(src), 3))
+        else:
+            along = topo.point_normals(pts)[src]
+        top = pts[src] + along * distance
+        if scale != 1.0 and len(top):
+            middle = top.mean(axis=0)
+            top = middle + (top - middle) * scale
+        if move is not None:
+            top = np.asarray(move(top), dtype=np.float64)
+        return np.concatenate([pts, top])
+
+    n_new = len(edge_ids)
+    counts = np.concatenate([topo.counts, np.full(n_new, 4)])
+    born = np.zeros(len(counts), dtype=bool)
+    born[topo.n_faces:] = True
+    new_edges = np.stack([copy_of[a_old], copy_of[b_old]], axis=1)
+    return Edit(
+        counts=counts,
+        indices=np.concatenate([topo.indices, quads.reshape(-1)]),
+        points=place(points),
+        point_map=Map.take(np.concatenate([np.arange(n_old), src])),
+        corner_map=Map.take(np.concatenate([np.arange(topo.n_corners), corner_src])),
+        face_src=np.concatenate([np.arange(topo.n_faces), topo.corner_face[corners]]),
+        groups={top_name: Group(EDGE, new_edges), side_name: Group(FACE, topo.n_faces + np.arange(n_new))},
+        place=place,
+        born=born,
+    )
 
 
 #: Following rows stops at this many rows between a region's two ends (a dense, finely curved
