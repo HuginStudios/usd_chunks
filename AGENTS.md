@@ -19,6 +19,9 @@ For a common task, read the matching skill in [`skills/`](skills/) before anythi
 Each one is a step-by-step recipe based on how this repo works. The same folder is linked
 as `.agents/skills`, `.claude/skills` and `.codex/skills`, so every agent finds it.
 
+When you build a network, lay it out as **L** (Layout) does in the graph (`usd_chunks/graph/layout.py`).
+Don't place nodes by hand: `scene.save()` runs `scene.lay_out_scripted()`, and through MCP you call `layout_graph`.
+
 | Skill | Use it to |
 | --- | --- |
 | [`usd-chunks-write-chunk`](skills/usd-chunks-write-chunk/SKILL.md) | Write a new chunk module with `main()`, `execute()`, `config()` and a test |
