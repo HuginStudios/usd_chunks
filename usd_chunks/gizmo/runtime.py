@@ -2233,6 +2233,8 @@ class _Drag:
     began: float = -math.inf
     #: How many writes `cook` averages; 0 takes the next one as it is.
     timed: int = 0
+    #: Whether a key drag's step went away under it (its writes then have nowhere to go).
+    gone: bool = False
 
 
 #: The open drags, by id() of their chunk (a chunk is not hashable).
@@ -2262,7 +2264,14 @@ def _write_waiting(drag: _Drag) -> None:
     try:
         for name, value in waiting.items():
             if isinstance(name, tuple):  # a key drag's params (apply_key)
-                _write_entries(drag.chunk, name[1], value)
+                try:
+                    _write_entries(drag.chunk, name[1], value)
+                except ValueError as exc:
+                    # Its step is gone (taken away under the drag): nothing left to write to.
+                    # Said once, not on every mouse move after.
+                    if not drag.gone:
+                        drag.gone = True
+                        logger.warning("key drag on %s: %s", drag.chunk.name, exc)
                 continue
             gizmo = find_gizmo(drag.chunk, name)
             if gizmo is not None:
