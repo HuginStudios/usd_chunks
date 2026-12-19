@@ -12,6 +12,9 @@ X, Y and Z. The poles are on Y (up), like Mesh's sphere and Revolve's axis, and 
 on the origin. The points sit at even angles, so near a cube corners get more of them than the
 flats. Writes a quad mesh with triangle fans at the poles, smooth normals and face-varying UVs
 (U round, V up).
+
+It leaves its formula on the mesh (customData `sdf:superellipsoid`, see shape_data): SDF Sculpt
+fuses it by that, exactly and as fast as a sphere, and a renderer can draw its true surface.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ from __future__ import annotations
 import importlib.util
 import logging
 import sys
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -48,6 +52,25 @@ PRESETS = {
     "Star": (3.0, 3.0),
     "Spiky Star": (5.0, 5.0),
 }
+
+
+#: customData key on the made mesh: the exact superellipsoid it is, for SDF Sculpt and renderers to
+#: use in place of its triangles (see shape_data).
+SHAPE_KEY = "sdf:superellipsoid"
+
+
+def shape_data(size, ew: float, ns: float, node, points) -> dict:
+    """The solid as its formula: Size (half extents, poles on Y) and the two exponents, turned and
+    moved by the node's Rotate and Translate (rotation: 3x3, column vectors, flat). `check` is the
+    made points' crc32, so a reader can tell the mesh has not been changed since.
+
+    Its inside is where ((|x/sx|^(2/ew) + |z/sz|^(2/ew))^(ew/ns) + |y/sy|^(2/ns)) < 1.
+    """
+    r = [float(v) for v in node.get_param("rotate").value] if node.get_param("rotate") else [0.0, 0.0, 0.0]
+    t = [float(v) for v in node.get_param("translate").value] if node.get_param("translate") else [0.0] * 3
+    return {"size": Vt.DoubleArray([float(v) for v in size]), "ew": float(ew), "ns": float(ns),
+            "rotation": Vt.DoubleArray(shapes.rotation(r).ravel().tolist()), "translate": Vt.DoubleArray(t),
+            "check": int(zlib.crc32(np.ascontiguousarray(points, dtype=np.float32).tobytes()))}
 
 
 def _spow(v: np.ndarray, e: float) -> np.ndarray:
@@ -152,6 +175,8 @@ def execute(node: chunk.Chunk) -> None:
     mesh.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
     st = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.faceVarying)
     st.Set(Vt.Vec2fArray.FromNumpy(np.ascontiguousarray(uv, dtype=np.float32)))
+    prim = mesh.GetPrim()
+    prim.SetCustomDataByKey(SHAPE_KEY, shape_data(size, ew, ns, node, vt))
     name = preset if PRESETS.get(preset) else f"exponents {ew:g}, {ns:g}"
     readout.value = f"{name}: {len(counts)} faces at {path}"
 

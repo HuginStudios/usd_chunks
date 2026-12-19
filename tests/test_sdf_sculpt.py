@@ -298,6 +298,71 @@ def test_a_changed_profile_solid_is_read_as_its_triangles(scene):
     assert shape["kind"] == "Mesh"
 
 
+def _superellipsoid(scene, name, **params):
+    above = getattr(scene, "_last_shape", None)
+    args = (above,) if above is not None else ()
+    node = scene.add("superellipsoid", *args, prim_path=f"/sculpt_shapes/{name}", **params)
+    scene._last_shape = node
+    return node
+
+
+@pytest.mark.parametrize("preset, turn, stretch", [("Rounded Cube", (0.0, 30.0, 10.0), (1.0, 1.0, 1.0)),
+                                                   ("Sphere", (0.0, 0.0, 0.0), (1.0, 1.0, 1.0)),
+                                                   ("Star", (0.0, 90.0, 0.0), (1.2, 0.8, 1.0))])
+def test_a_superellipsoid_fuses_as_its_formula(scene, preset, turn, stretch):
+    """Superellipsoid notes its formula: the sculpt reads it as one, its zero where the mesh's
+    points are, turned and stretched along its axes."""
+    sdf_sculpt = _module()
+    _superellipsoid(scene, "blob", preset=preset, size=(0.5, 0.3, 0.4), translate=(0.2, 0.1, -0.1), rotate=turn,
+                    segments=32)
+    stage = scene.get_stage()
+    prim = stage.GetPrimAtPath("/sculpt_shapes/blob")
+    UsdGeom.XformCommonAPI(prim).SetScale(Gf.Vec3f(*stretch))
+    shape = sdf_sculpt.read_shape(stage, prim.GetPath(), Sdf.Path("/sculpt"), UsdGeom.XformCache())
+    assert shape["kind"] == "Superellipsoid"
+    pts = _points(stage, "/sculpt_shapes/blob")[0] * np.asarray(stretch)
+    formula, order = sdf_sculpt._implicit_local(shape)
+    q = (pts - shape["t"]) @ shape["rot"].T
+    assert np.abs(formula(q[:, order])).max() < 2e-3          # the mesh's points are on its surface
+    assert formula(np.zeros((1, 3)))[0] < 0                    # inside at its middle
+    far = (np.array([[5.0, 0.0, 0.0]]) - shape["t"]) @ shape["rot"].T
+    d = formula(far)[0]
+    assert 0.0 < d < 5.0                                        # a bound out there: never past the shape
+    if preset != "Star":
+        assert d > 4.0                                          # and close for a convex one (a star's cusps slow it)
+
+
+def test_a_sphere_superellipsoid_measures_as_a_sphere(scene):
+    sdf_sculpt = _module()
+    q = np.random.default_rng(1).uniform(-2, 2, (500, 3))
+    d = sdf_sculpt.sdf_superellipsoid(q, (0.5, 0.5, 0.5), 1.0, 1.0)
+    assert np.abs(d - (np.linalg.norm(q, axis=1) - 0.5)).max() < 1e-3
+
+
+def test_superellipsoids_fused_leave_their_field_on_the_mesh(scene):
+    _superellipsoid(scene, "a", preset="Rounded Cube", size=(0.5, 0.5, 0.5))
+    _superellipsoid(scene, "b", preset="Sphere", size=(0.3, 0.3, 0.3), translate=(0.5, 0.5, 0.0))
+    _sculpt(scene, resolution=40)
+    note = _note(scene.get_stage())
+    assert note is not None and [s["kind"] for s in note["shapes"]] == ["Superellipsoid", "Superellipsoid"]
+    assert note["shapes"][0]["size"] == pytest.approx([0.5, 0.5, 0.5]) and note["shapes"][0]["ew"] == 0.35
+    pts = _points(scene.get_stage(), "/sculpt")[0]
+    assert np.abs(_field_from_note(note, pts)).max() < 0.03     # the mesh lies on the noted field
+
+
+def test_a_changed_superellipsoid_is_read_as_its_triangles(scene):
+    sdf_sculpt = _module()
+    _superellipsoid(scene, "blob")
+    stage = scene.get_stage()
+    mesh = UsdGeom.Mesh(stage.GetPrimAtPath("/sculpt_shapes/blob"))
+    pts = np.array(mesh.GetPointsAttr().Get(), dtype=np.float32)
+    pts[0, 0] += 0.2
+    with Usd.EditContext(stage, stage.GetSessionLayer()):
+        mesh.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(pts))
+    shape = sdf_sculpt.read_shape(stage, mesh.GetPath(), Sdf.Path("/sculpt"), UsdGeom.XformCache())
+    assert shape["kind"] == "Mesh"
+
+
 # -- the field note: what the mesh was made from, for a renderer to draw exactly -------------------
 
 

@@ -10,7 +10,8 @@ a fillet, a soft groove, a rounded cut.
 
 A Shape-chunk shape's field is exact, from its formula: a sphere is round to the last cell,
 a cube's edges are crisp, and a Transform's scale stretches it (a sphere scaled in Y is an
-ellipsoid). A mesh's field is its exact distance to its triangles near its surface, and which
+ellipsoid). So is a Superellipsoid's and a sharp-edged Profile Solid's: each leaves its formula on
+its mesh, and while the mesh is as it was made the sculpt uses that, not its triangles. A mesh's field is its exact distance to its triangles near its surface, and which
 side a cell is on is found by flooding the outside in from the grid's edge: a mesh must be
 closed to have an inside, and one that isn't is skipped and said so.
 
@@ -23,7 +24,7 @@ you work, at Final Resolution with Detail on Final, for an export. It is closed 
 smooth normals. With Remove Shapes on, the shapes fused are deactivated, so only the fused
 mesh goes on down the network; turn it off to see and move them in the viewport.
 
-When every shape fused is a Shape-chunk shape, the mesh carries the field itself as a note
+When every shape fused is a Shape-chunk shape or a Superellipsoid, the mesh carries the field itself as a note
 (customData `sdf:field`, see field_note), so a renderer can draw the exact surface instead of
 the triangles.
 """
@@ -59,6 +60,10 @@ _COLUMNS = ("mesh", "op", "blend")
 IMPLICIT = ("Cube", "Sphere", "Cylinder", "Cone", "Capsule")
 #: The note Profile Solid leaves on its mesh: the exact prism it is (see profile_solid.prism_data).
 PRISM_KEY = "sdf:prism"
+#: The note Superellipsoid leaves on its mesh: the exact superellipsoid it is (see superellipsoid.shape_data).
+SUPER_KEY = "sdf:superellipsoid"
+#: The shapes with a formula: the shape prims and a Superellipsoid's mesh.
+FORMULA = (*IMPLICIT, "Superellipsoid")
 #: The note this chunk leaves on its mesh: the field it meshed (see field_note).
 FIELD_KEY = "sdf:field"
 #: Voxels past which a field is not built (about 1.3 GB of float32 working memory).
@@ -183,6 +188,36 @@ def sdf_cone(q, radius, half_height):
     return s * np.sqrt(np.minimum(ca_x * ca_x + ca_y * ca_y, cb_x * cb_x + cb_y * cb_y))
 
 
+def superellipsoid_gauge(q, size, ew, ns):
+    """g(q): below 1 inside, 1 on the surface, and g(t q) = t g(q). Poles on Y, Size its half extents.
+
+    ((|x/sx|^(2/ew) + |z/sz|^(2/ew))^(ew/ns) + |y/sy|^(2/ns))^(ns/2), worked as ratios of the
+    largest part so that no power overflows (an exponent of 0.01 raises to the 200th).
+    """
+    a = np.abs(q) / size
+    x, y, z = a[:, 0], a[:, 1], a[:, 2]
+    m = np.maximum(x, z)
+    mm = np.maximum(m, 1e-30)
+    h = m * ((x / mm) ** (2.0 / ew) + (z / mm) ** (2.0 / ew)) ** (ew / 2.0)   # round the poles
+    top = np.maximum(h, y)
+    tt = np.maximum(top, 1e-30)
+    return top * ((h / tt) ** (2.0 / ns) + (y / tt) ** (2.0 / ns)) ** (ns / 2.0)
+
+
+def sdf_superellipsoid(q, size, ew, ns):
+    """A superellipsoid's distance: (g - 1) / |grad g|, exact on its surface and a close bound
+    near it (g as superellipsoid_gauge; never more than the distance along the line to the middle)."""
+    size = np.asarray(size, dtype=np.float64)
+    h = 1e-4 * float(size.min())
+    g = superellipsoid_gauge(q, size, ew, ns)
+    grad = np.empty_like(q)
+    for i in range(3):
+        step = q.copy()
+        step[:, i] += h
+        grad[:, i] = (superellipsoid_gauge(step, size, ew, ns) - g) / h
+    return (g - 1.0) / np.maximum(_length(grad), 1e-12)
+
+
 #: Axis to Y: the order to read a point's coordinates in so the shape's axis is the second.
 _TO_Y = {"X": [1, 0, 2], "Y": [0, 1, 2], "Z": [0, 2, 1]}
 
@@ -267,6 +302,9 @@ def read_shape(stage, path, out_path, cache):
     prism = _prism(prim, raw, m, points)
     if prism is not None:
         return prism
+    formula = _superellipsoid(prim, raw, m)
+    if formula is not None:
+        return formula
     counts = np.asarray(mesh.GetFaceVertexCountsAttr().Get() or [], dtype=np.int64)
     indices = np.asarray(mesh.GetFaceVertexIndicesAttr().Get() or [], dtype=np.int64)
     if not len(points) or not len(counts) or counts.sum() != len(indices):
@@ -316,6 +354,34 @@ def _prism(prim, raw, m, points):
             "points": points @ m[:3, :3] + m[3, :3]}
 
 
+def _superellipsoid(prim, raw, m):
+    """A Superellipsoid's mesh as its formula, or None: when it has no note, was changed since it
+    was made, or is sheared (stretched along its own axes it is still one, its Size stretched)."""
+    data = prim.GetCustomDataByKey(SUPER_KEY)
+    if not data or not len(raw):
+        return None
+    try:
+        if int(data["check"]) != zlib.crc32(np.ascontiguousarray(raw, dtype=np.float32).tobytes()):
+            return None
+        size = np.asarray(data["size"], dtype=np.float64).reshape(3)
+        ew, ns = float(data["ew"]), float(data["ns"])
+        place = np.asarray(data["rotation"], dtype=np.float64).reshape(3, 3)   # column vectors
+        move = np.asarray(data["translate"], dtype=np.float64).reshape(3)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if size.min() <= 0 or min(ew, ns) <= 0:
+        return None
+    lin = place.T @ m[:3, :3]   # each row: where a built axis goes in the sculpt
+    scale = np.linalg.norm(lin, axis=1)
+    if scale.min() <= 1e-12:
+        return None
+    rot = lin / scale[:, None]
+    if np.abs(rot @ rot.T - np.eye(3)).max() > 1e-6:
+        return None
+    return {"kind": "Superellipsoid", "rot": rot, "t": move @ m[:3, :3] + m[3, :3], "scale": scale,
+            "size": size.tolist(), "ew": ew, "ns": ns}
+
+
 def _implicit_local(shape):
     """(formula, its sizes, axis order): the shape's sizes in its own frame, scale applied."""
     kind, s = shape["kind"], shape["scale"]
@@ -326,6 +392,9 @@ def _implicit_local(shape):
         return (lambda q: sdf_box(q, shape["size"] / 2.0 * s)), [0, 1, 2]
     if kind == "Sphere":
         return (lambda q: sdf_sphere(q, shape["radius"] * s)), [0, 1, 2]
+    if kind == "Superellipsoid":
+        size = np.asarray(shape["size"]) * s
+        return (lambda q: sdf_superellipsoid(q, size, shape["ew"], shape["ns"])), [0, 1, 2]
     order = _TO_Y.get(shape["axis"], _TO_Y["Y"])
     sy = s[order]
     radius = shape["radius"] * float(np.sqrt(sy[0] * sy[2]))    # an unevenly scaled round: its mean radius
@@ -346,6 +415,8 @@ def shape_bounds(shape):
         e = shape["size"] / 2.0 * s
     elif kind == "Sphere":
         e = shape["radius"] * s
+    elif kind == "Superellipsoid":
+        e = np.asarray(shape["size"]) * s
     else:
         r, h = shape["radius"], shape["height"] / 2.0
         local = np.array([r, h + (r if kind == "Capsule" else 0.0), r])
@@ -655,10 +726,11 @@ def field_note(shapes, rows, used, resolution, points):
     in the order they are joined, each as read_shape gives it (kind, rot: rows its axes, t,
     scale, and its sizes) with its row's op and blend. The joins and formulas are this
     module's: smooth_union, smooth_subtract and smooth_intersect, sdf_box, sdf_sphere,
-    sdf_cylinder, sdf_capsule and sdf_cone, a round's radius scaled by its mean (_implicit_local).
+    sdf_cylinder, sdf_capsule, sdf_cone and sdf_superellipsoid (size: its three half extents, ew and
+    ns its exponents), a round's radius scaled by its mean (_implicit_local).
     """
     picked = [(shapes[i], rows[i]) for i in used]
-    if not picked or any(s is None or s["kind"] not in IMPLICIT for s, _ in picked):
+    if not picked or any(s is None or s["kind"] not in FORMULA for s, _ in picked):
         return None
     grid = grid_of(shapes, rows, resolution)
     if grid is None:
@@ -669,7 +741,7 @@ def field_note(shapes, rows, used, resolution, points):
         item = {"kind": shape["kind"], "rot": shape["rot"].reshape(-1).tolist(), "t": shape["t"].tolist(),
                 "scale": np.asarray(shape["scale"], dtype=np.float64).tolist(),
                 "op": row["op"], "blend": max(float(row["blend"]), 0.0)}
-        for key in ("size", "radius", "height", "axis"):
+        for key in ("size", "radius", "height", "axis", "ew", "ns"):
             if key in shape:
                 item[key] = shape[key]
         out.append(item)
