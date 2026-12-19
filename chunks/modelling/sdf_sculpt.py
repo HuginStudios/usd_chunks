@@ -52,6 +52,8 @@ DETAILS = ["Preview", "Final"]
 _COLUMNS = ("mesh", "op", "blend")
 #: The shape prims with a formula of their own (the Shape chunk's, less Plane: it has no inside).
 IMPLICIT = ("Cube", "Sphere", "Cylinder", "Cone", "Capsule")
+#: The note Profile Solid leaves on its mesh: the exact prism it is (see profile_solid.prism_data).
+PRISM_KEY = "sdf:prism"
 #: Voxels past which a field is not built (about 1.3 GB of float32 working memory).
 MAX_VOXELS = 400 ** 3
 #: Points evaluated at once, to keep one shape's temporaries small.
@@ -99,6 +101,36 @@ _JOIN = {"Add": smooth_union, "Subtract": smooth_subtract, "Intersect": smooth_i
 
 # -- the shapes' formulas ------------------------------------------------------------
 # Each takes points in the shape's own frame (unscaled; its axis along Y) and its sizes there.
+
+
+def sdf_polygon(p, loops):
+    """Signed distance in 2D from points p (n, 2) to the region inside the loops (even-odd: holes work)."""
+    best = np.full(len(p), np.inf)
+    inside = np.zeros(len(p), dtype=bool)
+    for loop in loops:
+        a, b = loop, np.roll(loop, -1, axis=0)
+        e = b - a
+        ee = np.maximum((e * e).sum(axis=1), 1e-30)
+        step = max(1, _BATCH // max(len(a), 1))
+        for s0 in range(0, len(p), step):
+            q = p[s0:s0 + step, None, :]
+            w = q - a[None]
+            h = np.clip((w * e[None]).sum(axis=2) / ee[None], 0.0, 1.0)
+            d = w - e[None] * h[..., None]
+            best[s0:s0 + step] = np.minimum(best[s0:s0 + step], (d * d).sum(axis=2).min(axis=1))
+            y = q[..., 1]
+            cross = (a[None, :, 1] > y) != (b[None, :, 1] > y)
+            x_at = a[None, :, 0] + (y - a[None, :, 1]) * e[None, :, 0] / np.where(e[None, :, 1] == 0, 1e-30, e[None, :, 1])
+            inside[s0:s0 + step] ^= (np.count_nonzero(cross & (q[..., 0] < x_at), axis=1) % 2).astype(bool)
+    return np.where(inside, -1.0, 1.0) * np.sqrt(best)
+
+
+def sdf_prism(q, loops, uvw, lo, hi):
+    """An outline pushed along axis w from lo to hi: exact (Quilez's extrusion)."""
+    u, v, w = uvw
+    d2 = sdf_polygon(q[:, [u, v]], loops)
+    dz = np.abs(q[:, w] - (lo + hi) / 2.0) - (hi - lo) / 2.0
+    return np.hypot(np.maximum(d2, 0.0), np.maximum(dz, 0.0)) + np.minimum(np.maximum(d2, dz), 0.0)
 
 
 def _length(v):
@@ -159,20 +191,25 @@ def _is_shape(prim):
     return prim.IsA(UsdGeom.Mesh) or prim.GetTypeName() in IMPLICIT
 
 
-def find_shapes(stage, text, out_path=None):
+def find_shapes(stage, text, out_path=None, ours=()):
     """The shapes named by Shapes, in order: each path's shape, or the shapes under it.
 
     Invisible ones are left out, and so is the sculpt's own output. Inactive ones are left
-    out too, except those this chunk deactivated (Remove Shapes): it reads them through.
+    out too, except those this chunk deactivated (Remove Shapes), named in `ours` (its rows'
+    shapes): it reads them through. Leaving them out would empty the list on the next cook,
+    and lose each row's Op and Blend.
     """
+    ours = {str(p) for p in ours}
     found = []
     for path in _paths(text):
         if not Sdf.Path.IsValidPathString(path):
             continue
         root = stage.GetPrimAtPath(path)
-        if not root or not root.IsActive():
+        if not root or not (root.IsActive() or path in ours):
             continue
-        for prim in Usd.PrimRange(root):
+        for prim in Usd.PrimRange(root, Usd.PrimAllPrimsPredicate):
+            if not prim.IsActive() and str(prim.GetPath()) not in ours:
+                continue
             if not _is_shape(prim) or (out_path is not None and prim.GetPath() == out_path):
                 continue
             if UsdGeom.Imageable(prim).ComputeVisibility() == UsdGeom.Tokens.invisible:
@@ -218,7 +255,11 @@ def read_shape(stage, path, out_path, cache):
                 shape["axis"] = str(api.GetAxisAttr().Get() or "Y")
         return shape
     mesh = UsdGeom.Mesh(prim)
-    points = np.asarray(mesh.GetPointsAttr().Get() or [], dtype=np.float64).reshape(-1, 3)
+    raw = mesh.GetPointsAttr().Get() or []
+    points = np.asarray(raw, dtype=np.float64).reshape(-1, 3)
+    prism = _prism(prim, raw, m, points)
+    if prism is not None:
+        return prism
     counts = np.asarray(mesh.GetFaceVertexCountsAttr().Get() or [], dtype=np.int64)
     indices = np.asarray(mesh.GetFaceVertexIndicesAttr().Get() or [], dtype=np.int64)
     if not len(points) or not len(counts) or counts.sum() != len(indices):
@@ -232,9 +273,48 @@ def read_shape(stage, path, out_path, cache):
     return {"kind": "Mesh", "points": points, "tris": np.concatenate(tris)}
 
 
+def _prism(prim, raw, m, points):
+    """A Profile Solid's mesh as its exact prism, or None: when it has no prism note, when the mesh was
+    changed since it was made, or when it is stretched unevenly (no longer a prism's exact distance)."""
+    data = prim.GetCustomDataByKey(PRISM_KEY)
+    if not data or not len(points):
+        return None
+    try:
+        if int(data["check"]) != zlib.crc32(np.ascontiguousarray(raw, dtype=np.float32).tobytes()):
+            return None
+        counts = [int(c) for c in data["counts"]]
+        flat = np.asarray(data["loops"], dtype=np.float64).reshape(-1, 2)
+        place = np.asarray(data["rotation"], dtype=np.float64).reshape(3, 3)   # column vectors
+        move = np.asarray(data["translate"], dtype=np.float64)
+        uvw, lo, hi = [int(a) for a in data["uvw"]], float(data["lo"]), float(data["hi"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if sum(counts) != len(flat) or sorted(uvw) != [0, 1, 2]:
+        return None
+    # Built point b -> sculpt space: (b @ place.T + move) @ m3 + mt = b @ L + T. Each row of L is where a
+    # built axis goes; stretched along its own axes (rows at right angles) it is still a prism, the
+    # stretch put into the outline and the depth. Sheared, it is not: read as triangles.
+    lin = place.T @ m[:3, :3]
+    scale = np.linalg.norm(lin, axis=1)
+    if scale.min() <= 1e-12:
+        return None
+    rot = lin / scale[:, None]
+    if np.abs(rot @ rot.T - np.eye(3)).max() > 1e-6:
+        return None
+    u, v, w = uvw
+    starts = np.concatenate([[0], np.cumsum(counts)[:-1]])
+    loops = [flat[a:a + c] * scale[[u, v]] for a, c in zip(starts, counts) if c >= 3]
+    return {"kind": "Prism", "rot": rot, "t": move @ m[:3, :3] + m[3, :3], "scale": 1.0,
+            "loops": loops, "uvw": uvw, "lo": lo * scale[w], "hi": hi * scale[w],
+            "points": points @ m[:3, :3] + m[3, :3]}
+
+
 def _implicit_local(shape):
     """(formula, its sizes, axis order): the shape's sizes in its own frame, scale applied."""
     kind, s = shape["kind"], shape["scale"]
+    if kind == "Prism":
+        args = (shape["loops"], shape["uvw"], shape["lo"], shape["hi"])
+        return (lambda q: s * sdf_prism(q / s, *args)), [0, 1, 2]
     if kind == "Cube":
         return (lambda q: sdf_box(q, shape["size"] / 2.0 * s)), [0, 1, 2]
     if kind == "Sphere":
@@ -252,7 +332,7 @@ def _implicit_local(shape):
 
 def shape_bounds(shape):
     """(lo, hi) of the shape in the sculpt's space."""
-    if shape["kind"] == "Mesh":
+    if shape["kind"] in ("Mesh", "Prism"):
         return shape["points"].min(axis=0), shape["points"].max(axis=0)
     kind, s = shape["kind"], shape["scale"]
     if kind == "Cube":
@@ -282,8 +362,33 @@ def _region(shape, k, lo, voxel, dims):
     return (a0, a1) if np.all(a1 > a0) else None
 
 
+def _prism_on_axes(shape, lo, voxel, a0, a1):
+    """A prism lying along the grid's axes on cells a0..a1: its outline's distance once per column
+    down its depth, not once per cell. None when it lies across them."""
+    rot = shape["rot"]
+    axis = np.abs(rot).argmax(axis=1)                 # the grid axis each built axis runs along
+    if sorted(axis) != [0, 1, 2] or np.abs(np.abs(rot[np.arange(3), axis]) - 1).max() > 1e-9:
+        return None
+    u, v, w = shape["uvw"]
+    sign = np.sign(rot[np.arange(3), axis])
+    # Built coordinate i along its grid axis: (grid - t) . rot[i] = sign * (grid[axis] - t[axis]).
+    along = [sign[i] * (lo[axis[i]] + np.arange(a0[axis[i]], a1[axis[i]]) * voxel - shape["t"][axis[i]])
+             for i in range(3)]
+    gu, gv = np.meshgrid(along[u], along[v], indexing="ij")
+    d2 = sdf_polygon(np.stack([gu.ravel(), gv.ravel()], axis=1), shape["loops"]).reshape(gu.shape)
+    dz = np.abs(along[w] - (shape["lo"] + shape["hi"]) / 2.0) - (shape["hi"] - shape["lo"]) / 2.0
+    d2, dz = d2[:, :, None], dz[None, None, :]
+    d = np.hypot(np.maximum(d2, 0.0), np.maximum(dz, 0.0)) + np.minimum(np.maximum(d2, dz), 0.0)
+    # (u, v, w) order -> the grid's (x, y, z).
+    return np.transpose(d, np.argsort([axis[u], axis[v], axis[w]])).astype(np.float32)
+
+
 def implicit_field(shape, lo, voxel, a0, a1):
     """The shape's signed distance on the grid cells a0..a1, by its formula, a slab at a time."""
+    if shape["kind"] == "Prism":
+        fast = _prism_on_axes(shape, lo, voxel, a0, a1)
+        if fast is not None:
+            return fast
     formula, order = _implicit_local(shape)
     ys = lo[1] + np.arange(a0[1], a1[1]) * voxel
     zs = lo[2] + np.arange(a0[2], a1[2]) * voxel
@@ -619,9 +724,9 @@ def sync_rows(node, found):
 def _key_of(shape):
     if shape is None:
         return 0
-    if shape["kind"] == "Mesh":
+    if shape["kind"] in ("Mesh", "Prism"):
         tag = zlib.crc32(np.ascontiguousarray(shape["points"]).tobytes())
-        return zlib.crc32(np.ascontiguousarray(shape["tris"]).tobytes(), tag)
+        return zlib.crc32(np.ascontiguousarray(shape.get("tris", np.zeros(0))).tobytes(), tag)
     return hash(repr({k: (v.round(9).tolist() if isinstance(v, np.ndarray) else v) for k, v in shape.items()}))
 
 
@@ -673,7 +778,8 @@ def execute(node: chunk.Chunk) -> None:
         readout.value = "give the sculpt a valid prim path, e.g. /sculpt"
         return
     stage = node.get_stage()
-    found = find_shapes(stage, node.get_param("shapes_path").value, out_path)
+    ours = [_cell(node, "mesh", i).value for i in range(_rows(node).size)]
+    found = find_shapes(stage, node.get_param("shapes_path").value, out_path, ours)
     sync_rows(node, found)
     verts, faces, normals, notes, used = _result(node, stage, out_path, found)
     _write_mesh(stage, out_path, verts, faces, normals)

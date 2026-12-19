@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from pxr import Gf, Usd, UsdGeom
+from pxr import Gf, Sdf, Usd, UsdGeom, Vt
 
 from usd_chunks import chunk
 from usd_chunks.chunk_script import Scene
@@ -233,3 +233,66 @@ def test_a_mesh_of_long_thin_faces_fuses_flat(scene):
     side = (np.abs(pts[:, 0]) < 0.5) & (pts[:, 2] > 0.5) & (np.abs(pts[:, 1]) < 0.12)
     assert side.sum() > 50
     assert np.ptp(pts[side, 2]) < 0.004       # flat, as the slab is (was 0.01 of ripple)
+
+
+def _module():
+    import importlib.util
+    from pathlib import Path
+
+    source = Path(__file__).parents[1] / "chunks" / "modelling" / "sdf_sculpt.py"
+    spec = importlib.util.spec_from_file_location("sdf_sculpt_under_test", source)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_ELL = "0 0, 1.2 0, 1.2 0.3, 0.4 0.3, 0.4 1.0, 0 1.0"
+
+
+def _profile(scene, name, **params):
+    above = getattr(scene, "_last_shape", None)
+    args = (above,) if above is not None else ()
+    node = scene.add("profile_solid", *args, prim_path=f"/sculpt_shapes/{name}", **params)
+    scene._last_shape = node
+    return node
+
+
+@pytest.mark.parametrize("turn, stretch", [((0.0, 30.0, 0.0), (1.0, 1.0, 1.0)),     # across the grid
+                                           ((0.0, 90.0, 0.0), (1.1, 0.8, 1.3))])    # along it, stretched
+def test_a_profile_solid_fuses_as_its_exact_prism(scene, turn, stretch):
+    """Profile Solid notes the prism it made: the sculpt takes its field from that, exactly, and it
+    comes out the same as from its triangles -- turned, or stretched along its axes."""
+    sdf_sculpt = _module()
+    _profile(scene, "ell", outline=_ELL, plane="ZX", depth=0.5, translate=(0.3, -0.2, 0.1), rotate=turn)
+    stage = scene.get_stage()
+    prim = stage.GetPrimAtPath("/sculpt_shapes/ell")
+    UsdGeom.XformCommonAPI(prim).SetScale(Gf.Vec3f(*stretch))
+    assert prim.GetCustomDataByKey(sdf_sculpt.PRISM_KEY)
+    out = Sdf.Path("/sculpt")
+    shape = sdf_sculpt.read_shape(stage, prim.GetPath(), out, UsdGeom.XformCache())
+    assert shape["kind"] == "Prism"
+    as_mesh = dict(shape, kind="Mesh", tris=_points(stage, "/sculpt_shapes/ell")[1])
+    lo, voxel = shape["points"].min(axis=0) - 0.1, 0.01
+    dims = np.ceil((shape["points"].max(axis=0) + 0.1 - lo) / voxel).astype(int) + 1
+    exact = sdf_sculpt.implicit_field(shape, lo, voxel, np.zeros(3, int), dims)
+    a0, a1, by_tris = sdf_sculpt.mesh_field(as_mesh, lo, voxel, dims, reach=0.05)
+    exact = exact[a0[0]:a1[0], a0[1]:a1[1], a0[2]:a1[2]]
+    near = np.abs(by_tris) < 0.02     # the triangles' field is exact this near (its reach), approximate past it
+    assert near.sum() > 1000
+    assert np.abs(exact[near] - by_tris[near]).max() < 1e-4
+    clear = near & (np.abs(by_tris) > 1e-4)     # cells on the surface may fall either side
+    assert np.array_equal(exact[clear] < 0, by_tris[clear] < 0)
+
+
+def test_a_changed_profile_solid_is_read_as_its_triangles(scene):
+    """Once something moves the made points, the prism note no longer says what the mesh is."""
+    sdf_sculpt = _module()
+    _profile(scene, "ell", outline=_ELL, plane="XY", depth=0.5)
+    stage = scene.get_stage()
+    mesh = UsdGeom.Mesh(stage.GetPrimAtPath("/sculpt_shapes/ell"))
+    pts = np.array(mesh.GetPointsAttr().Get(), dtype=np.float32)
+    pts[0, 0] += 0.2
+    with Usd.EditContext(stage, stage.GetSessionLayer()):
+        mesh.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(pts))
+    shape = sdf_sculpt.read_shape(stage, mesh.GetPath(), Sdf.Path("/sculpt"), UsdGeom.XformCache())
+    assert shape["kind"] == "Mesh"

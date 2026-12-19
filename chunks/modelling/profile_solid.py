@@ -18,6 +18,7 @@ import importlib.util
 import logging
 import re
 import sys
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -46,6 +47,24 @@ _LABELED = _PF.LABELED
 PLANES = {"XY": (0, 1, 2), "YZ": (1, 2, 0), "ZX": (2, 0, 1)}
 CUSTOM = "Custom"
 _NUMBER = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+
+
+#: customData key on the made mesh: the exact prism it is, for SDF Sculpt to use in place of its triangles.
+PRISM_KEY = "sdf:prism"
+
+
+def prism_data(loops, plane: str, depth: float, centred: bool, node, points) -> dict:
+    """The solid as a prism: its loops in (u, v), pushed along w between lo and hi, then turned and moved
+    by the node's Rotate and Translate. `check` is the made points' crc32, so a reader can tell the mesh
+    has not been changed since."""
+    r = [float(v) for v in node.get_param("rotate").value] if node.get_param("rotate") else [0.0, 0.0, 0.0]
+    t = [float(v) for v in node.get_param("translate").value] if node.get_param("translate") else [0.0] * 3
+    lo, hi = (-depth / 2, depth / 2) if centred else (0.0, depth)
+    return {"uvw": Vt.IntArray(list(PLANES[plane])), "lo": float(lo), "hi": float(hi),
+            "counts": Vt.IntArray([len(loop) for loop in loops]),
+            "loops": Vt.DoubleArray(np.concatenate(loops).ravel().tolist()),
+            "rotation": Vt.DoubleArray(shapes.rotation(r).ravel().tolist()), "translate": Vt.DoubleArray(t),
+            "check": int(zlib.crc32(np.ascontiguousarray(points, dtype=np.float32).tobytes()))}
 
 
 class OutlineError(ValueError):
@@ -353,6 +372,10 @@ def execute(node: chunk.Chunk) -> None:
     mesh.GetFaceVertexIndicesAttr().Set(Vt.IntArray(indices))
     mesh.GetSubdivisionSchemeAttr().Set(UsdGeom.Tokens.none)
     mesh.GetExtentAttr().Set(UsdGeom.Mesh.ComputeExtent(vt_points))
+    prim = mesh.GetPrim()
+    prim.ClearCustomDataByKey(PRISM_KEY)
+    if radius <= 0 and node.get_param("plane").value != CUSTOM:
+        prim.SetCustomDataByKey(PRISM_KEY, prism_data(loops, plane, depth, centred, node, points))
     mesh_edit.write_groups(stage, path, {name: mesh_edit.Group(mesh_edit.FACE, np.asarray(ids))
                                          for name, ids in groups.items()}, None)
     readout.value = f"{len(outline)} corners, {len(counts)} faces at {path}"
