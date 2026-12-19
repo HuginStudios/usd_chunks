@@ -377,13 +377,15 @@ def _list_array_of(chunk, param_path: str) -> tuple | None:
     return None
 
 
-def _store_row_expressions(attr: Usd.Attribute, list_group, template_name: str) -> None:
+def _store_row_expressions(attr: Usd.Attribute, list_group, template_name: str, rows: list | None = None) -> None:
     """Keep a list group's row expressions with its array, one entry per row.
 
     The array holds resolved values, like any typed attr, so the text goes to customData
     under the same key chunk_utils.store_expression_text uses. A row with none gets "".
+    rows: each row's param at template_name, when the caller has them already.
     """
-    rows = [_row_field(list_group, template_name, i) for i in range(list_group.size)]
+    if rows is None:
+        rows = [_row_field(list_group, template_name, i) for i in range(list_group.size)]
     texts = [r.raw_value if r is not None and chunk_utils.is_expression_text(r.raw_value) else "" for r in rows]
     if any(texts):
         attr.SetCustomDataByKey(chunk_utils.EXPR_TEXT_KEY, Vt.StringArray(texts))
@@ -528,20 +530,41 @@ def _adopt_cooked_inputs(chunk: core.ChunkBase) -> None:
 _gizmos_synced: set[int] = set()
 
 
+def _lacks_gizmo_records(chunk: core.ChunkBase) -> bool:
+    """Whether the chunk declares a handle its prim has no record of (a newer chunk than the file)."""
+    gizmos = chunk_gizmo.get_gizmos(chunk)
+    if not gizmos:
+        return False
+    sync = ChunkStageSync()
+    path = getattr(sync, "_chunk_prim_paths", {}).get(id(chunk))
+    prim = sync._stage.GetPrimAtPath(Sdf.Path(path)) if path and getattr(sync, "_stage", None) else None
+    if not (prim and prim.IsValid()):
+        return False
+    have = set(chunk_gizmo._gizmo_names(prim))
+    return any(g.name not in have for g in gizmos)
+
+
 def _sync_hook_gizmos(chunk: core.ChunkBase) -> None:
-    """chunk_cook.after_cook's hook: a chunk whose handles come from its gizmos() hook gets its
-    records brought in line with them after its first cook.
+    """chunk_cook.after_cook's hook: a chunk that declares handles gets its records brought in
+    line with them after its first cook.
 
     A network saved by an older version of the chunk keeps the handle records that version
     wrote, and only a change to an anchor param or a list's size re-syncs them -- so a reopened
-    network whose chunk has since moved a handle (another anchor, a flat box) drew the old one.
-    Once per chunk: the sync is cheap but a drag cooks every tick, and after the first cook the
-    records only change through those paths.
+    network whose chunk has since moved a handle (another anchor, a flat box) drew the old one,
+    and one whose chunk has since gained a handle drew none. Once per chunk: the sync is cheap
+    but a drag cooks every tick, and after the first cook the records only change through those
+    paths.
     """
-    if id(chunk) in _gizmos_synced or chunk._module_hook(chunk_gizmo.GIZMOS_HOOK) is None:
+    if id(chunk) in _gizmos_synced:
         return
-    _gizmos_synced.add(id(chunk))
-    ChunkStageSync()._refresh_gizmo_anchors(chunk)
+    if chunk._module_hook(chunk_gizmo.GIZMOS_HOOK) is None and not _lacks_gizmo_records(chunk):
+        # A plain chunk whose records are all there is left be: refreshing them would write
+        # them again, and in a referenced network that writes into the file referencing it.
+        return
+    # Marked only once it ran: opening a network cooks a chunk before its prim is registered,
+    # and a sync tried then does nothing -- marked anyway, it would never be tried again.
+    if ChunkStageSync()._refresh_gizmo_anchors(chunk):
+        _gizmos_synced.add(id(chunk))
 
 
 # (file metersPerUnit, stage metersPerUnit) pairs _warn_unit_mismatch has already warned about.
@@ -775,6 +798,37 @@ def _key_layer_time(layer: Sdf.Layer, offset: Sdf.LayerOffset, attr: Usd.Attribu
             if (error := abs(offset * time - frame)) < best_error:
                 best, best_error = time, error
     return best
+
+
+# id(chunk) -> (ref to chunk, {id(param): (ref to param, its path in the chunk, or None)}).
+# Finding an unbound param's path walks all of the chunk's params; key lookups ask that of
+# every param of a chunk on each of its cooks, which made a chunk with many params (a list of
+# hundreds of rows) quadratic per cook. Built once, and again when a param is new to it (a row
+# added). Weak: a deleted chunk's teardown runs when it is collected.
+_PARAM_PATHS: dict = {}
+
+
+def _param_path_in(chunk: core.ChunkBase, param: core.ChunkParamBase) -> str | None:
+    """param's path among chunk's params and vectors (as _iter_chunk_params gives it), or None."""
+    held = _PARAM_PATHS.get(id(chunk))
+    if held is not None and held[0]() is chunk:
+        hit = held[1].get(id(param))
+        if hit is not None and hit[0]() is param:
+            return hit[1]
+    else:
+        held = None
+    if len(_PARAM_PATHS) > 1024:   # chunks long gone
+        _PARAM_PATHS.clear()
+        held = None
+    # The params with no path stay so (a list row's are not among them): keep them.
+    paths = {k: v for k, v in held[1].items() if v[1] is None and v[0]() is not None} if held is not None else {}
+    paths.update((id(q), (weakref.ref(q), p))
+                 for p, q in itertools.chain(_iter_chunk_params(chunk), _iter_chunk_vectors(chunk)))
+    hit = paths.get(id(param))
+    if hit is None or hit[0]() is not param:
+        hit = paths[id(param)] = (weakref.ref(param), None)
+    _PARAM_PATHS[id(chunk)] = (weakref.ref(chunk), paths)
+    return hit[1]
 
 
 class ChunkStageSync(metaclass=RegistrySingleton):
@@ -2368,9 +2422,11 @@ class ChunkStageSync(metaclass=RegistrySingleton):
             return
         if not isinstance(proxy_param, core.ChunkParamBase):
             return  # a vector row: no array type holds its tuples
+        # Once: the values and the rows' expression text are both read from them.
+        rows = [_row_field(list_group, template_name, i) for i in range(list_group.size)]
         values = [
-            v for i in range(list_group.size)
-            if (px := _row_field(list_group, template_name, i)) is not None
+            v for px in rows
+            if px is not None
             # In the param's own number type: the array's type is taken from its values, and
             # a float row holding a whole number (or wired to an int) would make it int[].
             for v in [px._as_own_number(px.value)] if v is not None
@@ -2395,7 +2451,7 @@ class ChunkStageSync(metaclass=RegistrySingleton):
             with ctx:
                 attr = prim.CreateAttribute(attr_name, sdf_type, custom=False)
                 attr.Set(usd_value)
-                _store_row_expressions(attr, list_group, template_name)
+                _store_row_expressions(attr, list_group, template_name, rows)
         finally:
             chunk_notice._usd_write_active = prev_write
 
@@ -2599,28 +2655,33 @@ class ChunkStageSync(metaclass=RegistrySingleton):
                         # don't misfire into a stale variant scope.
                         vector._var_selections = ()
 
-    def _refresh_gizmo_anchors(self, chunk: core.ChunkBase) -> None:
+    def _refresh_gizmo_anchors(self, chunk: core.ChunkBase) -> bool:
         """Keep every gizmo's anchor rel pointing at the prim the chunk currently targets.
 
         Hangs off the generic param-changed path rather than watching the anchor param
         specifically: which param is the anchor is per-gizmo and can be inferred, so there is
         no single name to watch. Cheap enough to sit here because chunk_gizmo returns
         immediately for a chunk that declares no gizmos, which is nearly all of them.
+
+        Returns:
+            True if the records were refreshed; False when there was nothing to do or the
+            chunk's prim is not there yet.
         """
         # A chunk with handles per row may have none right now (no rows) and still have records
         # to take down, so it is not let off here.
         if not chunk_gizmo.get_gizmos(chunk) and chunk._module_hook(chunk_gizmo.GIZMOS_HOOK) is None:
-            return
+            return False
         prim_path = self._chunk_prim_paths.get(id(chunk))
         if not prim_path:
-            return
+            return False
         prim = self._stage.GetPrimAtPath(Sdf.Path(prim_path))
         if not (prim and prim.IsValid()):
-            return
+            return False
         home = chunk_utils.get_bookkeeping_layer(self._stage, chunk)
         ctx = Usd.EditContext(self._stage, home) if home else contextlib.nullcontext()
         with ctx:
             chunk_gizmo.refresh_gizmo_anchors(self._stage, prim, chunk)
+        return True
 
     def _sync_param_input(self, chunk: core.ChunkBase, param: core.ChunkParamBase, force: bool = False) -> None:
         """Create and wire a single param's chunk-prim input attr on first non-default change.
@@ -2783,12 +2844,13 @@ class ChunkStageSync(metaclass=RegistrySingleton):
             return None
         path = getattr(param, "_param_attr_path", None)
         if not path:
+            # Vectors too: a Vector param made at runtime can be keyed.
+            param_path = _param_path_in(chunk, param)
+            if param_path is None:
+                return None
             # Not _chunk_prim_paths: a chunk cooking as the network opens is not in it yet.
             prim_path = get_chunk_prim_path(chunk)
-            # Vectors too: a Vector param made at runtime can be keyed.
-            param_path = next((p for p, q in itertools.chain(_iter_chunk_params(chunk), _iter_chunk_vectors(chunk))
-                               if q is param), None)
-            if not prim_path or param_path is None:
+            if not prim_path:
                 return None
             path = f"{prim_path}.{_INPUTS_PREFIX}{param_path.replace('.', ':')}"
         attr = self._stage.GetAttributeAtPath(Sdf.Path(path))
@@ -8947,6 +9009,11 @@ def _load_chunks(
                 if getattr(sync, "_chunk_prim_paths", None) is not None:
                     for prim, added in deferred:
                         sync._chunk_prim_paths.track(added, str(prim.GetPath()))
+                    # Their handle records too, now that each has its prim: the cooks above ran
+                    # before it was tracked, and a network saved before its chunk gained a
+                    # handle would otherwise never show it.
+                    for _prim, added in deferred:
+                        _sync_hook_gizmos(added)
 
                 # A chunk wired to a param made in CHUNK_LOADED cooked above without it: a
                 # chunk baking frames, wired to a keyed param another chunk makes at load, baked

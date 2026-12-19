@@ -932,11 +932,37 @@ def input_paths(chunk) -> set[Sdf.Path]:
     chunk reads that are not a selection, like a Render Product's vars.
     """
     paths: set[Sdf.Path] = set()
+    for param in _prim_path_params(chunk):
+        paths.update(_paths_in(getattr(param, "value", None)))
+    return paths
+
+
+# id(chunk) -> (ref to chunk, params_generation then, refs to its prim path params). Which
+# params name prim paths is fixed by their type, name and flags; finding them walks every
+# param (every field of every row of a list), and a cook asks twice. Kept until a param
+# anywhere comes or goes; their values are read each time.
+_PRIM_PATH_PARAMS: dict = {}
+
+
+def _prim_path_params(chunk) -> list:
+    """chunk's params that name prim paths (input_paths)."""
+    from usd_chunks.chunk_core import NameSyncedContainer  # noqa: PLC0415 -- chunk_core imports this
+
+    generation = NameSyncedContainer.params_generation
+    held = _PRIM_PATH_PARAMS.get(id(chunk))
+    if held is not None and held[1] == generation and held[0]() is chunk:
+        params = [ref() for ref in held[2]]
+        if all(p is not None for p in params):
+            return params
+    params = []
     for param in _iter_params(chunk):
         is_prim_path = getattr(param, "_is_prim_path_param", None)
         if (is_prim_path is not None and is_prim_path()) or param.has_flag(ChunkFlags.ParamFlags.PRIM_PATHS):
-            paths.update(_paths_in(getattr(param, "value", None)))
-    return paths
+            params.append(param)
+    if len(_PRIM_PATH_PARAMS) > 1024:
+        _PRIM_PATH_PARAMS.clear()
+    _PRIM_PATH_PARAMS[id(chunk)] = (weakref.ref(chunk), generation, [weakref.ref(p) for p in params])
+    return params
 
 
 def output_paths(layer: Sdf.Layer) -> set[Sdf.Path]:

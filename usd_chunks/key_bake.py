@@ -105,14 +105,35 @@ def holds(node) -> bool:
     return node in _holding
 
 
+# id(node) -> (ref to node, params_generation then, refs to its own valued params). Which
+# params are node's own is fixed until a param comes or goes; walking them all (every field
+# of every row of a list) is most of what keyed_params costs, and it runs on every cook.
+_OWN_PARAMS: dict = {}
+
+
+def _own_params(node) -> list:
+    """node's own params that hold a value, in its hierarchy (keyed_params' candidates)."""
+    from usd_chunks.chunk_core import NameSyncedContainer  # noqa: PLC0415 -- see _assign
+
+    generation = NameSyncedContainer.params_generation
+    held = _OWN_PARAMS.get(id(node))
+    if held is not None and held[1] == generation and held[0]() is node:
+        params = [ref() for ref in held[2]]
+        if all(p is not None for p in params):
+            return params
+    params = [param for _, param in node.iter_hierarchy()
+              if param is not node and getattr(param, "get_chunk", None) is not None
+              and param.get_chunk() is node and hasattr(param, "raw_value")]
+    if len(_OWN_PARAMS) > 1024:
+        _OWN_PARAMS.clear()
+    _OWN_PARAMS[id(node)] = (weakref.ref(node), generation, [weakref.ref(p) for p in params])
+    return params
+
+
 def keyed_params(node, get_keys: Callable, key_source: Callable) -> list:
     """(param, keys) for each of node's own params that is keyed, itself or through a wire."""
     out = []
-    for _, param in node.iter_hierarchy():
-        if param is node or getattr(param, "get_chunk", None) is None or param.get_chunk() is not node:
-            continue
-        if not hasattr(param, "raw_value"):
-            continue
+    for param in _own_params(node):
         try:
             keys = get_keys(key_source(param))
         except Exception:  # noqa: BLE001 -- a param with nowhere to keep keys has none
