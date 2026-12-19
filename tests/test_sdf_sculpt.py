@@ -1,0 +1,221 @@
+"""SDF Sculpt: shapes fused into one as signed distance fields -- added, subtracted, intersected,
+blended -- by a list that fills itself, with the meshes fused taken out of the scene."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from pxr import Gf, Usd, UsdGeom
+
+from usd_chunks import chunk
+from usd_chunks.chunk_script import Scene
+
+pytest.importorskip("skimage")
+pytest.importorskip("scipy")
+
+
+@pytest.fixture
+def scene():
+    s = Scene(Usd.Stage.CreateInMemory(), "pytest")
+    yield s
+    s.close()
+
+
+def _points(stage, path):
+    m = UsdGeom.Mesh(stage.GetPrimAtPath(path))
+    pts = np.asarray(m.GetPointsAttr().Get() or [], dtype=np.float64).reshape(-1, 3)
+    counts = list(m.GetFaceVertexCountsAttr().Get() or [])
+    idx = np.asarray(m.GetFaceVertexIndicesAttr().Get() or [], dtype=np.int64)
+    tris, at = [], 0
+    for c in counts:
+        tris += [(idx[at], idx[at + k], idx[at + k + 1]) for k in range(1, c - 1)]
+        at += c
+    return pts, np.asarray(tris, dtype=np.int64).reshape(-1, 3)
+
+
+def _volume(pts, tris):
+    a, b, c = pts[tris[:, 0]], pts[tris[:, 1]], pts[tris[:, 2]]
+    return float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum() / 6.0)
+
+
+def _is_closed(tris):
+    half = np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
+    keys = {tuple(e) for e in half.tolist()}
+    return len(keys) == len(half) and all((b, a) in keys for a, b in keys)
+
+
+def _shape(scene, name, kind="cube", at=(0.0, 0.0, 0.0), scale=(1.0, 1.0, 1.0), **params):
+    # Chained, as in the graph: each shape below the last, so the sculpt below them sees them all.
+    above = getattr(scene, "_last_shape", None)
+    args = (above,) if above is not None else ()
+    node = scene.add("mesh", *args, mesh_type=kind, prim_path=f"/sculpt_shapes/{name}", **params)
+    scene._last_shape = node
+    api = UsdGeom.XformCommonAPI(scene.get_stage().GetPrimAtPath(f"/sculpt_shapes/{name}"))
+    api.SetTranslate(Gf.Vec3d(*at))
+    api.SetScale(Gf.Vec3f(*scale))
+    return node
+
+
+def _prim_shape(scene, name, kind, at=(0.0, 0.0, 0.0), scale=(1.0, 1.0, 1.0), **params):
+    """One of the Shape chunk's USD shapes (Cube, Sphere, ...), chained like _shape."""
+    above = getattr(scene, "_last_shape", None)
+    args = (above,) if above is not None else ()
+    node = scene.add("shape", *args, shape_type=kind, prim_path=f"/sculpt_shapes/{name}", **params)
+    scene._last_shape = node
+    api = UsdGeom.XformCommonAPI(scene.get_stage().GetPrimAtPath(f"/sculpt_shapes/{name}"))
+    api.SetTranslate(Gf.Vec3d(*at))
+    api.SetScale(Gf.Vec3f(*scale))
+    return node
+
+
+def _sculpt(scene, ops=None, **params):
+    params.setdefault("shapes_path", "/sculpt_shapes")
+    node = scene.add("sdf_sculpt", scene._last_shape, prim_path="/sculpt", **params)
+    if ops:
+        rows = node.get_param("shapes")
+        with chunk.change_block():
+            for i, (op, blend) in enumerate(ops):
+                rows.get_indexed_param("op", i).value = op
+                rows.get_indexed_param("blend", i).value = blend
+    return node
+
+
+def _rows(node):
+    rows = node.get_param("shapes")
+    return [(rows.get_indexed_param("mesh", i).value, rows.get_indexed_param("op", i).value) for i in range(rows.size)]
+
+
+def test_one_cube_fuses_to_a_closed_mesh_of_its_size_and_is_taken_out(scene):
+    _shape(scene, "a")
+    stage = scene.get_stage()
+    cube_volume = _volume(*_points(stage, "/sculpt_shapes/a"))
+    node = _sculpt(scene, blend=0.0)
+
+    assert _rows(node) == [("/sculpt_shapes/a", "Add")]
+    pts, tris = _points(stage, "/sculpt")
+    assert _is_closed(tris)
+    assert _volume(pts, tris) == pytest.approx(cube_volume, rel=0.05)
+    assert not stage.GetPrimAtPath("/sculpt_shapes/a").IsActive()      # Remove Shapes is on
+    assert "triangles (preview) at /sculpt" in node.get_param("readout").value
+
+
+def test_remove_shapes_off_leaves_the_meshes(scene):
+    _shape(scene, "a")
+    _sculpt(scene, remove=False)
+    assert scene.get_stage().GetPrimAtPath("/sculpt_shapes/a").IsActive()
+
+
+def test_subtract_carves_the_second_mesh_out_of_the_first(scene):
+    _shape(scene, "a")
+    stage = scene.get_stage()
+    pts_a, _t = _points(stage, "/sculpt_shapes/a")
+    size = float(np.ptp(pts_a[:, 0]))
+    whole = size ** 3
+    # The second cube moved half a side along X, and taller and deeper than the first (no faces
+    # shared with it, which leave slivers in any boolean): half of the first is cut away.
+    _shape(scene, "b", at=(size / 2, -0.2 * size, 0.0), scale=(1.0, 1.4, 1.4))
+    _sculpt(scene, ops=[("Add", 0.0), ("Subtract", 0.0)])
+    fused = _volume(*_points(stage, "/sculpt"))
+    assert fused == pytest.approx(whole / 2, rel=0.06)
+    assert _points(stage, "/sculpt")[0][:, 0].max() <= pts_a[:, 0].min() + size / 2 + 0.03 * size
+
+
+def test_intersect_keeps_only_the_overlap(scene):
+    _shape(scene, "a")
+    stage = scene.get_stage()
+    size = float(np.ptp(_points(stage, "/sculpt_shapes/a")[0][:, 0]))
+    _shape(scene, "b", at=(size / 2, -0.2 * size, 0.0), scale=(1.0, 1.4, 1.4))
+    _sculpt(scene, ops=[("Add", 0.0), ("Intersect", 0.0)])
+    assert _volume(*_points(stage, "/sculpt")) == pytest.approx(size ** 3 / 2, rel=0.06)
+
+
+def test_blend_fills_a_fillet_where_two_meshes_meet(scene):
+    _shape(scene, "a")
+    size = float(np.ptp(_points(scene.get_stage(), "/sculpt_shapes/a")[0][:, 0]))
+    _shape(scene, "b", at=(size * 0.9, size * 0.5, 0.0))
+    node = _sculpt(scene, ops=[("Add", 0.0), ("Add", 0.0)])
+    hard = _volume(*_points(scene.get_stage(), "/sculpt"))
+    node.get_param("shapes").get_indexed_param("blend", 1).value = 0.3 * size
+    soft = _volume(*_points(scene.get_stage(), "/sculpt"))
+    assert soft > hard * 1.01
+
+
+def test_the_list_follows_the_meshes_and_keeps_each_ones_op(scene):
+    _shape(scene, "a")
+    _shape(scene, "b", at=(0.3, 0.0, 0.0))
+    _shape(scene, "c", at=(0.0, 1.5, 0.0))
+    node = _sculpt(scene, shapes_path="/sculpt_shapes/a, /sculpt_shapes/b")
+    node.get_param("shapes").get_indexed_param("op", 1).value = "Subtract"
+    assert _rows(node) == [("/sculpt_shapes/a", "Add"), ("/sculpt_shapes/b", "Subtract")]
+    node.get_param("shapes_path").value = "/sculpt_shapes"       # c comes in, b keeps its op
+    assert _rows(node) == [("/sculpt_shapes/a", "Add"), ("/sculpt_shapes/b", "Subtract"),
+                           ("/sculpt_shapes/c", "Add")]
+    # A cook after the shapes were taken out still finds them: nothing drops out.
+    node.get_param("resolution").value = 40
+    assert len(_rows(node)) == 3
+    assert "skipped" not in node.get_param("readout").value
+
+
+def test_final_detail_meshes_finer(scene):
+    _shape(scene, "a", kind="sphere")
+    node = _sculpt(scene, resolution=24, final_resolution=96)
+    _p, coarse = _points(scene.get_stage(), "/sculpt")
+    node.get_param("detail").value = "Final"
+    _p, fine = _points(scene.get_stage(), "/sculpt")
+    assert len(fine) > 4 * len(coarse)
+    assert "(final)" in node.get_param("readout").value
+
+
+def test_an_open_mesh_is_skipped_and_said(scene):
+    _shape(scene, "a")
+    _shape(scene, "flat", kind="grid", at=(3.0, 0.0, 0.0))
+    node = _sculpt(scene)
+    assert "flat: skipped, not closed" in node.get_param("readout").value
+    assert scene.get_stage().GetPrimAtPath("/sculpt_shapes/flat").IsActive()   # not fused, not taken out
+
+
+# -- the Shape chunk's shapes: exact fields ------------------------------------------------
+
+
+def test_a_shape_sphere_is_round_to_the_cell(scene):
+    _prim_shape(scene, "ball", "Sphere", at=(1.0, 0.0, 0.0), sphere_radius=0.5)
+    _sculpt(scene)
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    radius = np.linalg.norm(pts - [1.0, 0.0, 0.0], axis=1)
+    assert np.abs(radius - 0.5).max() < 0.004          # no pits: exact, not sampled
+    assert _volume(pts, tris) == pytest.approx(4 / 3 * np.pi * 0.5 ** 3, rel=0.02)
+    assert _is_closed(tris)
+
+
+def test_a_scaled_shape_cube_is_a_box_of_that_size(scene):
+    _prim_shape(scene, "box", "Cube", scale=(2.0, 1.0, 0.5), cube_size=1.0)
+    _sculpt(scene)
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    assert pts.min(axis=0) == pytest.approx([-1.0, -0.5, -0.25], abs=0.01)
+    assert pts.max(axis=0) == pytest.approx([1.0, 0.5, 0.25], abs=0.01)
+    assert _volume(pts, tris) == pytest.approx(2.0 * 1.0 * 0.5, rel=0.02)
+
+
+def test_a_cylinder_follows_its_axis_and_a_cone_points_up_it(scene):
+    _prim_shape(scene, "rod", "Cylinder", axis="X", round_radius=0.2, round_height=2.0)
+    _prim_shape(scene, "cap", "Cone", at=(0.0, 2.0, 0.0), round_radius=0.5, round_height=1.0)
+    _sculpt(scene, ops=[("Add", 0.0), ("Add", 0.0)])
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    rod = pts[pts[:, 1] < 1.0]
+    assert rod[:, 0].min() == pytest.approx(-1.0, abs=0.03) and rod[:, 0].max() == pytest.approx(1.0, abs=0.03)
+    cone = pts[pts[:, 1] > 1.0]
+    assert cone[:, 1].max() == pytest.approx(2.5, abs=0.04)       # its point, half its height up
+    expected = np.pi * 0.2 ** 2 * 2.0 + np.pi * 0.5 ** 2 * 1.0 / 3.0
+    assert _volume(pts, tris) == pytest.approx(expected, rel=0.04)
+
+
+def test_a_shape_sphere_subtracted_from_a_mesh_cube(scene):
+    _shape(scene, "a")
+    stage = scene.get_stage()
+    corner = _points(stage, "/sculpt_shapes/a")[0].max(axis=0)
+    _prim_shape(scene, "bite", "Sphere", at=tuple(corner), sphere_radius=0.4)
+    _sculpt(scene, ops=[("Add", 0.0), ("Subtract", 0.0)])
+    pts, tris = _points(stage, "/sculpt")
+    expected = 1.0 - (4 / 3 * np.pi * 0.4 ** 3) / 8
+    assert _volume(pts, tris) == pytest.approx(expected, rel=0.03)
+    assert np.linalg.norm(pts - corner, axis=1).min() > 0.38
