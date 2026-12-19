@@ -140,7 +140,9 @@ def smooth_union(a, b, k):
     if k <= 0:
         return np.minimum(a, b)
     h = np.clip(0.5 + 0.5 * (b - a) / k, 0.0, 1.0)
-    return b + (a - b) * h - k * h * (1.0 - h)
+    # Weighted, not b + (a - b) h: with b _FAR that keeps a whole, where float32 would round it
+    # to a sixteenth (a far cell next to a shape's own).
+    return h * a + (1.0 - h) * b - k * h * (1.0 - h)
 
 
 def smooth_subtract(a, b, k):
@@ -148,7 +150,7 @@ def smooth_subtract(a, b, k):
     if k <= 0:
         return np.maximum(a, -b)
     h = np.clip(0.5 - 0.5 * (a + b) / k, 0.0, 1.0)
-    return a + (-b - a) * h + k * h * (1.0 - h)
+    return (1.0 - h) * a - h * b + k * h * (1.0 - h)          # weighted: see smooth_union
 
 
 def smooth_intersect(a, b, k):
@@ -156,7 +158,7 @@ def smooth_intersect(a, b, k):
     if k <= 0:
         return np.maximum(a, b)
     h = np.clip(0.5 - 0.5 * (b - a) / k, 0.0, 1.0)
-    return b + (a - b) * h + k * h * (1.0 - h)
+    return h * a + (1.0 - h) * b + k * h * (1.0 - h)          # weighted: see smooth_union
 
 
 _HALF = float(np.sqrt(0.5))
@@ -309,16 +311,54 @@ def bezier(ctrl, t):
     return u * u * u * ctrl[0] + 3 * u * u * t * ctrl[1] + 3 * u * t * t * ctrl[2] + t * t * t * ctrl[3]
 
 
+#: Points a bin of sdf_tube holds, about: a bin is skipped by every piece that cannot be nearest.
+TUBE_BIN = 512
+
+
+def _to_pieces(q, a, e):
+    """(distance, h): q's (n x 3) distance to each straight piece a + h e, h in 0..1 (n x pieces)."""
+    d = q[:, None, :] - a[None, :, :]
+    h = np.clip(np.einsum("npk,pk->np", d, e) / np.maximum(np.einsum("pk,pk->p", e, e), 1e-30), 0.0, 1.0)
+    v = d - h[:, :, None] * e[None, :, :]
+    return np.sqrt(np.einsum("npk,npk->np", v, v)), h
+
+
 def sdf_tube(q, ctrl, r0, r1, segments=CURVE_SEGMENTS):
     """A tube along the cubic Bezier ctrl, r0 thick at its start and r1 at its end: the distance
-    to the nearest of `segments` straight pieces of it, less the radius there."""
+    to the nearest of `segments` straight pieces of it, less the radius there.
+
+    Many points are put in bins, and a piece is worked out only in the bins where it can be the
+    nearest (its distance from the bin's middle, less the bin's half diagonal and its radius,
+    under the most any piece can be there): a long cable lying across its box costs the cells
+    near it, not the box's. The same answer as working out every piece everywhere."""
     knots = bezier(ctrl, np.linspace(0.0, 1.0, segments + 1))
+    a, e = knots[:-1], np.diff(knots, axis=0)
+    ends = r0 + (r1 - r0) * np.arange(segments + 1) / segments
     best = np.full(len(q), np.inf)
+    if len(q) < 4 * TUBE_BIN:
+        everywhere = np.arange(len(q))
+        todo = [everywhere] * segments
+    else:
+        lo, hi = q.min(axis=0), q.max(axis=0)
+        size = max(float(np.prod(np.maximum(hi - lo, 1e-9)) * TUBE_BIN / len(q)) ** (1.0 / 3.0), 1e-9)
+        span = np.floor((hi - lo) / size).astype(np.int64) + 1
+        cells = np.minimum(np.floor((q - lo) / size).astype(np.int64), span - 1)
+        which = (cells[:, 0] * span[1] + cells[:, 1]) * span[2] + cells[:, 2]        # every bin, empty ones too
+        bins = np.stack(np.unravel_index(np.arange(int(np.prod(span))), tuple(span)), axis=1)
+        dist, _h = _to_pieces(lo + (bins + 0.5) * size, a, e)
+        half = size * np.sqrt(3.0) / 2.0
+        r_min, r_max = np.minimum(ends[:-1], ends[1:]), np.maximum(ends[:-1], ends[1:])
+        most = (dist + half - r_min).min(axis=1)                      # every point in the bin is at most this
+        can = dist - half - r_max <= most[:, None]                     # bins x pieces: may be the nearest there
+        todo = [np.flatnonzero(can[which, i]) for i in range(segments)]
     for i in range(segments):
-        a, e = knots[i], knots[i + 1] - knots[i]
-        h = np.clip(((q - a) @ e) / max(float(e @ e), 1e-30), 0.0, 1.0)
+        at = todo[i]
+        if not len(at):
+            continue
+        here = q[at]
+        h = np.clip(((here - a[i]) @ e[i]) / max(float(e[i] @ e[i]), 1e-30), 0.0, 1.0)
         r = r0 + (r1 - r0) * (i + h) / segments
-        best = np.minimum(best, _length(q - a - h[:, None] * e) - r)
+        best[at] = np.minimum(best[at], _length(here - a[i] - h[:, None] * e[i]) - r)
     return best
 
 
@@ -702,13 +742,30 @@ def _prism_on_axes(shape, lo, voxel, a0, a1):
     return np.transpose(d, np.argsort([axis[u], axis[v], axis[w]])).astype(np.float32)
 
 
-def implicit_field(shape, lo, voxel, a0, a1):
+def implicit_field(shape, lo, voxel, a0, a1, reach=None):
     """The shape's signed distance on the grid cells a0..a1, by its formula, a slab at a time;
-    the nearest of it and its mirror images."""
-    out = None
-    for one in mirrored(shape):
-        d = _implicit_one(one, lo, voxel, a0, a1)
-        out = d if out is None else np.minimum(out, d)
+    the nearest of it and its mirror images.
+
+    With reach (a length: the Blend and a few cells), each mirror image is worked out only
+    within reach of its own box, and the cells past it are left _FAR: the box of a pair of
+    cups holds the gap between them, where neither changes anything."""
+    copies = mirrored(shape)
+    if reach is None or len(copies) == 1:
+        out = None
+        for one in copies:
+            d = _implicit_one(one, lo, voxel, a0, a1)
+            out = d if out is None else np.minimum(out, d)
+        return out
+    out = np.full(tuple(a1 - a0), _FAR, dtype=np.float32)
+    pad = reach + float(shape.get("bevel", 0.0)) + max(float(shape.get("inflate", 0.0)), 0.0)
+    for one in copies:
+        b_lo, b_hi = _bounds_one(one)
+        b0 = np.maximum(np.floor((b_lo - pad - lo) / voxel).astype(int), a0)
+        b1 = np.minimum(np.ceil((b_hi + pad - lo) / voxel).astype(int) + 1, a1)
+        if np.any(b1 <= b0):
+            continue
+        sl = tuple(slice(int(x0 - y0), int(x1 - y0)) for x0, x1, y0 in zip(b0, b1, a0))
+        out[sl] = np.minimum(out[sl], _implicit_one(one, lo, voxel, b0, b1))
     return out
 
 
@@ -1063,7 +1120,7 @@ def fuse(shapes, rows, resolution, reduce=0.0):
         else:
             region = _region(shape, k, lo, voxel, dims)
             a0, a1 = region if region is not None else (np.zeros(3, int), np.zeros(3, int))
-            d = implicit_field(shape, lo, voxel, a0, a1) if region is not None else None
+            d = implicit_field(shape, lo, voxel, a0, a1, k + 3 * voxel) if region is not None else None
         if d is not None and d.size:
             d = finish(d, shape)
         sl = tuple(slice(int(x0), int(x1)) for x0, x1 in zip(a0, a1))
@@ -1150,6 +1207,8 @@ _SNAP_LIMIT = 0.5
 #: How near (in cells) a shape's box a point must be for field_at to work the shape out there
 #: when snapping: past the cells fuse fills for it (two), and the steps the snap takes.
 SNAP_REACH = 4.0
+#: A step shorter than this share of a cell leaves a point snapped: it takes no more.
+SNAP_DONE = 1e-4
 
 
 def snap_to_surface(verts, shapes, rows, voxel):
@@ -1167,16 +1226,23 @@ def snap_to_surface(verts, shapes, rows, voxel):
     h = 1e-3 * voxel
     nudge = np.concatenate([np.zeros((1, 3)), h * np.eye(3), -h * np.eye(3)])
     reach = SNAP_REACH * voxel
+    cap = _SNAP_LIMIT * voxel
+    still = np.arange(n)            # the points not on the surface yet
     for _step in range(SNAP_STEPS):
-        both = field_at((p[None, :, :] + nudge[:, None, :]).reshape(-1, 3), shapes, rows, reach).reshape(7, n)
+        here = p[still]
+        m = len(here)
+        both = field_at((here[None, :, :] + nudge[:, None, :]).reshape(-1, 3), shapes, rows, reach).reshape(7, m)
         f = both[0]
         grad = ((both[1:4] - both[4:7]) / (2 * h)).T
         g2 = np.einsum("ij,ij->i", grad, grad)
         move = (f / np.maximum(g2, 1e-12))[:, None] * grad
-        length = _length(move)
-        cap = _SNAP_LIMIT * voxel
-        move *= np.minimum(1.0, cap / np.maximum(length, 1e-30))[:, None]
-        p -= np.where((g2 > 1e-12)[:, None], move, 0.0)
+        move *= np.minimum(1.0, cap / np.maximum(_length(move), 1e-30))[:, None]
+        move[g2 <= 1e-12] = 0.0
+        p[still] = here - move
+        # Where the step left was tiny the point is on it: the next steps go to the rest only.
+        still = still[_length(move) > SNAP_DONE * voxel]
+        if not len(still):
+            break
     return p
 
 

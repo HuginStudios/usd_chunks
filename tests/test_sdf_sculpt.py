@@ -642,3 +642,25 @@ def test_materials_as_meshes_makes_a_mesh_each(scene):
     assert stage.GetPrimAtPath("/sculpt").IsA(UsdGeom.Xform)
     assert {c.GetName() for c in stage.GetPrimAtPath("/sculpt").GetChildren()} == {"plastic", "rubber"}
     assert len(_points(stage, "/sculpt/rubber")[1]) > 50
+
+
+def test_a_tube_worked_out_in_bins_is_the_tube_worked_out_everywhere():
+    m = _module()
+    ctrl = np.array([[0.0, 0.0, 0.0], [1.0, 2.0, 0.5], [2.0, -1.0, 1.0], [3.0, 0.5, 2.0]])
+    q = np.random.default_rng(3).uniform(-1.0, 4.0, (20000, 3))     # enough points for bins
+    binned = m.sdf_tube(q, ctrl, 0.05, 0.2)
+    # A thousand at a time is too few for bins: every piece at every point.
+    every = np.concatenate([m.sdf_tube(q[k:k + 1000], ctrl, 0.05, 0.2) for k in range(0, len(q), 1000)])
+    assert np.allclose(binned, every, atol=1e-12)
+
+
+def test_snapped_points_lie_on_the_surface():
+    m = _module()
+    rows = [{"form": "Sphere", "op": "Add", "blend": 0.0, "on": True,
+             **dict.fromkeys(("tx", "ty", "tz", "rx", "ry", "rz"), 0.0), **dict.fromkeys(("sx", "sy", "sz"), 1.0)}]
+    shape = m.row_shape(rows[0])
+    dirs = np.random.default_rng(0).normal(size=(500, 3))
+    dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+    near = dirs * (0.5 + np.random.default_rng(1).uniform(-0.01, 0.01, (500, 1)))
+    snapped = m.snap_to_surface(near, [shape], rows, 0.02)
+    assert np.abs(np.linalg.norm(snapped, axis=1) - 0.5).max() < 1e-6
