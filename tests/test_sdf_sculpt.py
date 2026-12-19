@@ -614,3 +614,31 @@ def test_a_drag_meshes_rough_and_the_release_in_full(scene):
     node.stop_gizmo()
     after = len(_points(scene.get_stage(), "/sculpt")[1])
     assert rough < 0.3 * full and after == pytest.approx(full, rel=0.05)
+
+
+def test_materials_make_face_subsets_coloured_and_a_cut_takes_its_neighbour_s(scene):
+    rows = [_row_of("Cube", material="plastic", color=(0.1, 0.1, 0.1), sx=2.0),
+            _row_of("Sphere", material="rubber", color=(0.8, 0.2, 0.2), tx=1.0, sx=0.8, sy=0.8, sz=0.8),
+            _row_of("Cube", op="Subtract", tx=-1.0, sx=0.2)]          # a cut, no material: the plastic's
+    _own(scene, rows)
+    mesh = UsdGeom.Mesh(scene.get_stage().GetPrimAtPath("/sculpt"))
+    subsets = {s.GetPrim().GetName(): s for s in UsdGeom.Subset.GetGeomSubsets(mesh, UsdGeom.Tokens.face, "materialBind")}
+    assert set(subsets) == {"plastic", "rubber"}
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    middles = pts[tris].mean(axis=1)
+    rubber = np.asarray(subsets["rubber"].GetIndicesAttr().Get())
+    plastic = np.asarray(subsets["plastic"].GetIndicesAttr().Get())
+    assert len(rubber) + len(plastic) == len(tris)
+    assert middles[rubber][:, 0].min() > 0.3                   # the ball's faces, out to the right
+    assert np.all(middles[plastic][:, 0] < 1.2)
+    colors = np.asarray(UsdGeom.PrimvarsAPI(mesh).GetPrimvar("displayColor").Get())
+    assert colors.shape == (len(tris), 3) and np.allclose(colors[rubber[0]], (0.8, 0.2, 0.2))
+
+
+def test_materials_as_meshes_makes_a_mesh_each(scene):
+    rows = [_row_of("Cube", material="plastic"), _row_of("Sphere", material="rubber", tx=0.8, sx=0.6, sy=0.6, sz=0.6)]
+    _own(scene, rows, parts="Meshes")
+    stage = scene.get_stage()
+    assert stage.GetPrimAtPath("/sculpt").IsA(UsdGeom.Xform)
+    assert {c.GetName() for c in stage.GetPrimAtPath("/sculpt").GetChildren()} == {"plastic", "rubber"}
+    assert len(_points(stage, "/sculpt/rubber")[1]) > 50

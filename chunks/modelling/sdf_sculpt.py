@@ -55,7 +55,7 @@ import logging
 import zlib
 
 import numpy as np
-from pxr import Gf, Sdf, Usd, UsdGeom, Vt
+from pxr import Gf, Sdf, Tf, Usd, UsdGeom, Vt
 
 from usd_chunks import chunk
 from usd_chunks.gizmo import runtime as chunk_gizmo
@@ -88,8 +88,16 @@ _TRANSLATE = ("tx", "ty", "tz")
 _ROTATE = ("rx", "ry", "rz")
 _SCALE = ("sx", "sy", "sz")
 _MIRROR = ("mirror_x", "mirror_y", "mirror_z")
-_COLUMNS = ("name", "form", "on", "mesh", "op", "blend", "blend_mode", *_TRANSLATE, *_ROTATE, *_SCALE,
+_COLUMNS = ("name", "form", "on", "material", "color", "mesh", "op", "blend", "blend_mode", *_TRANSLATE, *_ROTATE, *_SCALE,
             "ew", "ns", "radius", "radius_end", "curve", "bevel", "shell", "inflate", *_MIRROR)
+#: How the parts' materials come out: face subsets of the one mesh, or a mesh each.
+PARTS = ["Subsets", "Meshes"]
+#: The subsets' family: what UsdShade binds a material to a subset by.
+MATERIAL_FAMILY = "materialBind"
+#: A row's Colour before it is given one: it then says nothing about the faces' colour.
+DEFAULT_COLOR = (0.7, 0.7, 0.7)
+#: Faces no row with a Material or a Colour is nearest to, as a subset or mesh name.
+REST = "rest"
 #: A new Curve: an S in the shape's own frame, from its foot to its top.
 CURVE = "0,-0.5,0  0.35,-0.15,0  -0.35,0.15,0  0,0.5,0"
 #: Cells along the longest side while a handle is dragged (chunk.preview_cook): a third of
@@ -1222,7 +1230,7 @@ def row_name(row, i):
 
 def _defaults(node, form):
     """A new row of `form`: at the sculpt's middle, one unit across, Add, the New Blend."""
-    return {"name": "", "form": form, "on": True, "mesh": "", "op": "Add", "blend": float(node.get_param("blend").value),
+    return {"name": "", "form": form, "on": True, "material": "", "color": DEFAULT_COLOR, "mesh": "", "op": "Add", "blend": float(node.get_param("blend").value),
             "blend_mode": "Smooth", **{n: 0.0 for n in (*_TRANSLATE, *_ROTATE)}, **{n: 1.0 for n in _SCALE},
             "ew": 0.3, "ns": 0.3, "radius": 0.15 if form == "Torus" else 0.1, "radius_end": 0.1, "curve": CURVE,
             "bevel": 0.0, "shell": 0.0, "inflate": 0.0, **{n: False for n in _MIRROR}}
@@ -1316,6 +1324,71 @@ def owners(shapes, rows, verts, faces):
         nearer = d < best
         best[nearer], out[nearer] = d[nearer], i
     return out
+
+
+def _dressed(row):
+    """Whether a row says what its faces are: a Material, or a Colour of its own."""
+    color = tuple(round(float(c), 4) for c in (row.get("color") or DEFAULT_COLOR))
+    return bool((row.get("material") or "").strip()) or color != DEFAULT_COLOR
+
+
+def dress(shapes, rows, verts, faces):
+    """The row each triangle takes its Material and Colour from: the nearest shape with one
+    (owners), so a cut or a groove with neither is its neighbour's. -1 with none at all."""
+    return owners([s if _dressed(r) else None for s, r in zip(shapes, rows)], rows, verts, faces)
+
+
+def _part_name(row):
+    return Tf.MakeValidIdentifier((row.get("material") or "").strip()) if (row.get("material") or "").strip() else ""
+
+
+def _colors(rows, whose):
+    table = np.asarray([tuple(r.get("color") or DEFAULT_COLOR) for r in rows] + [DEFAULT_COLOR], dtype=np.float32)
+    return table[np.where(whose >= 0, whose, len(rows))]
+
+
+def write_parts(stage, out_path, verts, faces, normals, rows, whose, mode):
+    """The parts the rows' Materials make: face subsets (family materialBind) of the mesh at
+    out_path, named for them, or (Meshes) a mesh each under out_path, an Xform; a face no
+    Material is nearest to goes in REST. Each face is coloured its row's Colour
+    (primvars:displayColor), so the parts show before any material is bound."""
+    names = [_part_name(r) for r in rows] + [""]
+    face_names = np.asarray(names, dtype=object)[np.where(whose >= 0, whose, len(rows))]
+    colors = _colors(rows, whose)
+    groups = {}
+    for i, name in enumerate(face_names):
+        groups.setdefault(name, []).append(i)
+    if mode == "Meshes":
+        for parent in reversed(out_path.GetPrefixes()[:-1]):
+            if not stage.GetPrimAtPath(parent):
+                UsdGeom.Xform.Define(stage, parent)
+        UsdGeom.Xform.Define(stage, out_path)
+        for name, picked in groups.items():
+            picked = np.asarray(picked)
+            used, local = np.unique(faces[picked], return_inverse=True)
+            child = out_path.AppendChild(name or REST)
+            _write_mesh(stage, child, verts[used], local.reshape(-1, 3), normals[used])
+            _color_faces(UsdGeom.Mesh(stage.GetPrimAtPath(child)), colors[picked])
+        return len(groups)
+    _write_mesh(stage, out_path, verts, faces, normals)
+    mesh = UsdGeom.Mesh(stage.GetPrimAtPath(out_path))
+    _color_faces(mesh, colors)
+    count = 0
+    for name, picked in groups.items():
+        if not name:
+            continue
+        UsdGeom.Subset.CreateGeomSubset(mesh, name, UsdGeom.Tokens.face, Vt.IntArray(picked), MATERIAL_FAMILY,
+                                        UsdGeom.Tokens.nonOverlapping)
+        count += 1
+    if count:
+        UsdGeom.Subset.SetFamilyType(mesh, MATERIAL_FAMILY, UsdGeom.Tokens.nonOverlapping)
+    return count
+
+
+def _color_faces(mesh, colors):
+    primvar = UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("displayColor", Sdf.ValueTypeNames.Color3fArray,
+                                                     UsdGeom.Tokens.uniform)
+    primvar.Set(Vt.Vec3fArray.FromNumpy(np.ascontiguousarray(colors, dtype=np.float32)))
 
 
 def _result(node, stage, out_path, found):
@@ -1485,7 +1558,20 @@ def execute(node: chunk.Chunk) -> None:
     sync_rows(node, found)
     _label_rows(node)
     verts, faces, normals, notes, used, note = _result(node, stage, out_path, found)
-    _write_mesh(stage, out_path, verts, faces, normals)
+    rows = [_row(node, i) for i in range(_rows(node).size)]
+    mode = node.get_param("parts").value
+    parts = 0
+    if verts is not None and any(_dressed(r) and r["on"] for r in rows):
+        extra = _CACHE[id(node)][2]
+        if "dress" not in extra:
+            extra["dress"] = dress(extra["shapes"], extra["rows"], verts, faces)
+        parts = write_parts(stage, out_path, verts, faces, normals, rows, extra["dress"], mode)
+        if mode == "Meshes":
+            note = None    # the field is the whole form's, and no one mesh is it
+    else:
+        _write_mesh(stage, out_path, verts, faces, normals)
+    if parts:
+        notes = [*notes, f"{parts} {'meshes' if mode == 'Meshes' else 'material subsets'}"]
     prim = stage.GetPrimAtPath(out_path)
     if note:
         prim.SetCustomDataByKey(FIELD_KEY, note)
@@ -1696,6 +1782,12 @@ def main():
     columns = [
         chunk.LineEdit("name", "Name", tooltip="What the shape is: ear, mug, handle. Its row's header and its handle say it.\n"
                                                 "Empty: its Form and number."),
+        chunk.LineEdit("material", "Material",
+                       tooltip="What the shape is made of: plastic, rubber, cord. The faces nearest it go in a\n"
+                               "face subset of that name (or a mesh, Materials As Meshes) to bind a material to.\n"
+                               "Empty: its faces are its neighbour's (a cut, a groove)."),
+        chunk.ColorPicker("color", "Colour", default_value=DEFAULT_COLOR,
+                          tooltip="The colour its faces show in the viewport (displayColor), before a material."),
         chunk.Menu("form", "Form", menu_items=FORMS, default_value="Mesh",
                    tooltip="The shape. Mesh: the shape on the stage that Mesh names (found under Shapes)."),
         chunk.Checkbox("on", "On", default_value=True, tooltip="Off: left out, as if it were not there."),
@@ -1761,6 +1853,9 @@ def main():
                      tooltip="At most this share of the meshed triangles is taken away, flat sides first (as\n"
                              "Poly Reduce), and only as much as keeps the mesh within a cell of the true surface.\n"
                              "0: every cell's triangles."),
+        chunk.Menu("parts", "Materials As", menu_items=PARTS, default_value="Subsets", flags=_LABELED,
+                   tooltip="Subsets: one mesh, a face subset per Material (bind each with Bind Material).\n"
+                           "Meshes: a mesh per Material under Prim Path."),
         chunk.Slider("active", "Edit Shape", default_value=-1, min_value=-1, max_value=500, is_int=True,
                      flags=_LABELED, tooltip="The row the viewport's handle moves. -1: the last one."),
         chunk.Label("how", "", default_value=HOW),
