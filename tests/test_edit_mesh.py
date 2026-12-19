@@ -455,9 +455,9 @@ def _top_y(scene):
 
 
 @needs_keys
-def test_the_dots_answer_e_s_g_r_k(scene):
+def test_the_dots_answer_e_s_g_r_k_l(scene):
     node = _picked_top(scene)
-    assert chunk_gizmo.handle_keys(node, "pick_0") == ["E", "S", "G", "R", "K"]
+    assert chunk_gizmo.handle_keys(node, "pick_0") == ["E", "S", "G", "R", "K", "L"]
 
 
 @needs_keys
@@ -722,3 +722,43 @@ def test_the_node_says_its_keys(scene):
     node = _picked_top(scene)
     text = node.get_param("shortcuts").value
     assert "E extrude" in text and "R rotate" in text and "Esc" in text
+
+
+@needs_keys
+def test_l_starts_a_loop_cut_whose_new_edges_stay_picked_for_s(scene):
+    """L as Blender's Ctrl+R: a Loop Cut step waiting for its edge; the click cuts, and the new
+    loop is what is picked after it, so S scales the loop."""
+    hooks = _edit_mesh_module()
+    node = _picked_top(scene)
+    node.start_gizmo()
+    assert chunk_gizmo.press_key(node, "pick_0", "L") is None       # no drag: the click is the cut
+    node.stop_gizmo()
+    assert _ops(node) == ["Move", "Loop Cut"]
+    chunk_gizmo.press_key(node, "pick_1", "L")                        # again: still the one step
+    assert _ops(node) == ["Move", "Loop Cut"]
+
+    assert hooks.gizmo_changed(node, "pick_1", "points 0")           # click the edge, as the viewport does
+    picked = list(hooks.gizmo_picked(node, "pick_1"))
+    assert len(picked) == 4                                           # the loop round the cube, lit
+    _pts, pairs = hooks.gizmo_edges(node, "pick_1")
+    points = np.asarray(_pts)
+    ys = {round(float(points[pairs[e]][:, 1].mean()), 6) for e in picked}
+    assert len(ys) == 1 or len({round(float(points[pairs[e]][:, 0].mean()), 6) for e in picked}) == 1
+
+    spec = _drag(node, "S", (2.0, 2.0, 2.0), name="pick_1")
+    assert spec["kind"] == "scale"
+    assert _ops(node) == ["Move", "Loop Cut", "Move"]
+    assert node.get_param("steps").get_indexed_param("pick", 2).value == "loop_cut"
+    assert "moved 4 points" in node.get_param("readout").value
+
+
+def test_edges_and_faces_are_lit_whole_not_as_dots(scene):
+    """In Edges and Faces mode the viewport is told what each dot is, to light the element itself."""
+    node = _edit(scene, [{"op": "Loop Cut"}])
+    kind, points, corners, owner = chunk_gizmo.handle_elements(node, "pick_0")
+    assert kind == "edges" and len(corners) == 24 and list(owner) == list(range(12))
+    node = _edit(scene, [{"op": "Extrude", "mode": "Faces"}], path="/other")
+    kind, points, corners, owner = chunk_gizmo.handle_elements(node, "pick_0")
+    assert kind == "faces" and len(corners) == 36 and sorted(set(owner)) == list(range(6))
+    node = _edit(scene, [{"op": "Move", "mode": "Points"}], path="/third")
+    assert chunk_gizmo.handle_elements(node, "pick_0") is None
