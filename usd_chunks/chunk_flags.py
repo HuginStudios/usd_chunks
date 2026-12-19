@@ -57,6 +57,9 @@ class ChunkFlags:
             LIST: Parameters on this group is treated as a list that can be extended and shrunk
             CONTEXT: The group should be displayed as a context rather than a node/chunk. A chunk 
                 context only displays the children of said chunk. In the QT plugin, this is a tab
+            FOLD_ROWS: For a LIST: each row has a header that folds it, and starts folded. The
+                header is the row's label (its number until the chunk names it): a list of
+                many long rows (the steps of an Edit Mesh) reads as one line per row.
         """
 
         NONE = 0
@@ -65,6 +68,7 @@ class ChunkFlags:
         FRAMED = auto()
         LIST = auto()
         CONTEXT = auto()
+        FOLD_ROWS = auto()
 
     class ParamFlags(_FlagRepr):
         """Flags for chunk params.
