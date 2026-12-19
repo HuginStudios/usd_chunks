@@ -796,9 +796,13 @@ def fuse(shapes, rows, resolution):
             volume[sl] = _JOIN[row["op"]](volume[sl], d, k)
         started = True
         used.append(i)
+    np.nan_to_num(volume, copy=False, nan=_FAR, posinf=_FAR, neginf=-_FAR)   # a degenerate shape: no surface of its own
     if not started or volume.min() >= 0 or volume.max() <= 0:
         return None, None, None, notes + ["no surface: everything is cut away"], used
-    verts, faces, _n, _v = marching_cubes(volume, 0.0, spacing=(voxel, voxel, voxel), allow_degenerate=False)
+    try:
+        verts, faces, _n, _v = marching_cubes(volume, 0.0, spacing=(voxel, voxel, voxel), allow_degenerate=False)
+    except RuntimeError:   # skimage finds no crossing (a surface only touching the grid's cells)
+        return None, None, None, notes + ["no surface: everything is cut away"], used
     verts = verts.astype(np.float64) + lo
     faces, normals = _orient(verts, faces.astype(np.int64))
     return verts, faces, normals, notes, used
