@@ -8,8 +8,10 @@ what is done to it: Bevel rounds its edges, Thickness hollows it to a shell that
 grows it, Mirror X/Y/Z adds its mirror image across the sculpt's own axes. A Curve is a tube
 along a cubic Bezier (Curve: its four points, in the shape's own frame), Radius at its start
 and Radius End at its end; a Torus's tube is Radius thick. The row being edited (Edit Shape,
--1 the last) has a transform handle in the viewport, and every shape a dot at its middle:
-click one to edit it. Each row folds to one line.
+-1 the last) has a transform handle in the viewport; the part of the mesh each shape made
+lights under the mouse, and a click on it edits that shape. Name a row (ear, mug) to know
+it by; each row folds to one line, its name first. While a handle is dragged the mesh is
+rough (DRAG_RESOLUTION, no Reduce), to keep up; it is meshed in full when it is let go.
 
 Shapes from the stage work too, as rows of Form Mesh:
 Build the form out of shapes: USD's own Cube, Sphere, Cylinder, Cone and Capsule (the Shape
@@ -84,10 +86,13 @@ _TRANSLATE = ("tx", "ty", "tz")
 _ROTATE = ("rx", "ry", "rz")
 _SCALE = ("sx", "sy", "sz")
 _MIRROR = ("mirror_x", "mirror_y", "mirror_z")
-_COLUMNS = ("form", "on", "mesh", "op", "blend", "blend_mode", *_TRANSLATE, *_ROTATE, *_SCALE,
+_COLUMNS = ("name", "form", "on", "mesh", "op", "blend", "blend_mode", *_TRANSLATE, *_ROTATE, *_SCALE,
             "ew", "ns", "radius", "radius_end", "curve", "bevel", "shell", "inflate", *_MIRROR)
 #: A new Curve: an S in the shape's own frame, from its foot to its top.
 CURVE = "0,-0.5,0  0.35,-0.15,0  -0.35,0.15,0  0,0.5,0"
+#: Cells along the longest side while a handle is dragged (chunk.preview_cook): a third of
+#: Resolution at most, and no Reduce, so the mesh keeps up with the mouse. Full on release.
+DRAG_RESOLUTION = 56
 #: Segments a Curve is followed along (its tube's distance: to the nearest of them).
 CURVE_SEGMENTS = 24
 #: The shape prims with a formula of their own (the Shape chunk's, less Plane: it has no inside).
@@ -1145,7 +1150,9 @@ def _set_row(node, i, values):
 
 
 def row_name(row, i):
-    """A row's shape in a word or two: its Form and number, or its Mesh's name."""
+    """A row's shape in a word or two: its Name, else its Form and number, or its Mesh's name."""
+    if (row.get("name") or "").strip():
+        return row["name"].strip()
     if row["form"] == "Mesh":
         return Sdf.Path(row["mesh"]).name if row["mesh"] and Sdf.Path.IsValidPathString(row["mesh"]) else f"row {i}"
     return f"{row['form']} {i}"
@@ -1153,7 +1160,7 @@ def row_name(row, i):
 
 def _defaults(node, form):
     """A new row of `form`: at the sculpt's middle, one unit across, Add, the New Blend."""
-    return {"form": form, "on": True, "mesh": "", "op": "Add", "blend": float(node.get_param("blend").value),
+    return {"name": "", "form": form, "on": True, "mesh": "", "op": "Add", "blend": float(node.get_param("blend").value),
             "blend_mode": "Smooth", **{n: 0.0 for n in (*_TRANSLATE, *_ROTATE)}, **{n: 1.0 for n in _SCALE},
             "ew": 0.3, "ns": 0.3, "radius": 0.15 if form == "Torus" else 0.1, "radius_end": 0.1, "curve": CURVE,
             "bevel": 0.0, "shell": 0.0, "inflate": 0.0, **{n: False for n in _MIRROR}}
@@ -1221,14 +1228,44 @@ def shape_of(stage, row, out_path, cache, by_path):
     return shape
 
 
+def shape_distance(shape, points):
+    """How far points are from a shape's surface (unsigned), its Bevel, Mirror, Inflate and
+    Thickness done; a triangle mesh's by its nearest point."""
+    if shape["kind"] == "Mesh":
+        return np.abs(cKDTree(shape["points"]).query(points)[0] - float(shape.get("inflate", 0.0)))
+    best = None
+    for one in mirrored(shape):
+        formula, order = _implicit_local(one)
+        d = formula(((points - one["t"]) @ one["rot"].T)[:, order])
+        best = d if best is None else np.minimum(best, d)
+    return np.abs(finish(best, shape))
+
+
+def owners(shapes, rows, verts, faces):
+    """The row each triangle is the surface of: the shape it lies nearest, by its middle -- an
+    added shape's skin, a subtracted one's cut. -1 where no shape is on."""
+    middles = verts[faces].mean(axis=1)
+    best = np.full(len(faces), np.inf)
+    out = np.full(len(faces), -1, dtype=np.int64)
+    for i, (shape, row) in enumerate(zip(shapes, rows)):
+        if shape is None or not row.get("on", True):
+            continue
+        d = shape_distance(shape, middles)
+        nearer = d < best
+        best[nearer], out[nearer] = d[nearer], i
+    return out
+
+
 def _result(node, stage, out_path, found):
     rows = [_row(node, i) for i in range(_rows(node).size)]
     final = node.get_param("detail").value == "Final"
     resolution = int(node.get_param("final_resolution" if final else "resolution").value)
+    amount = float(node.get_param("reduce").value)
+    if chunk.preview_cook(node):   # a handle is dragged: rough, and cooked in full on release
+        resolution, amount = min(resolution, max(DRAG_RESOLUTION, resolution // 3)), 0.0
     cache = UsdGeom.XformCache()
     by_path = {str(p): read_shape(stage, p, out_path, cache) for p in found}
     shapes = [shape_of(stage, r, out_path, cache, by_path) if r["on"] else None for r in rows]
-    amount = float(node.get_param("reduce").value)
     key = (repr(rows), resolution, amount, tuple(_key_of(s) for s in shapes))
     cached = _CACHE.get(id(node))
     if cached is not None and cached[0] == key:
@@ -1237,7 +1274,7 @@ def _result(node, stage, out_path, found):
     verts, used = result[0], result[4]
     note = field_note(shapes, rows, used, resolution, verts) if verts is not None else None
     result = (*result, note)
-    _CACHE[id(node)] = (key, result)
+    _CACHE[id(node)] = (key, result, {"shapes": shapes, "rows": rows})
     return result
 
 
@@ -1421,6 +1458,23 @@ def gizmo_points(node, gizmo):
     return np.asarray([m if m is not None else (0.0, 0.0, 0.0) for m in middles], dtype=np.float64).reshape(-1, 3)
 
 
+def gizmo_elements(node, gizmo):
+    """What each dot stands for: the part of the mesh its shape made, lit whole under the mouse
+    and when picked, and picked by a click anywhere on it."""
+    if gizmo != "pick":
+        return None
+    held = _CACHE.get(id(node))
+    if held is None or held[1][0] is None:
+        return None
+    verts, faces = held[1][0], held[1][1]
+    extra = held[2]
+    if "owners" not in extra:
+        extra["owners"] = owners(extra["shapes"], extra["rows"], verts, faces)
+    whose = extra["owners"]
+    keep = whose >= 0
+    return "faces", verts, np.full(int(keep.sum()), 3), faces[keep].reshape(-1), whose[keep]
+
+
 def gizmo_picked(node, gizmo):
     """The dot lit: the shape being edited."""
     if gizmo != "pick":
@@ -1513,7 +1567,7 @@ _LABELED = chunk.ChunkFlags.ParamFlags.LABELED
 
 #: What the node says about the viewport.
 HOW = ("+ a shape, then move it with its handle (W move, E rotate, R scale)\n"
-       "Click a shape's dot to edit it; each row folds to a line")
+       "Click a shape on the mesh to edit it; name it in its row")
 
 
 def main():
@@ -1529,6 +1583,8 @@ def main():
                                      "+ buttons add the sculpt's own; shapes under Shapes come in as Mesh rows.",
                              flags=groups.LABELED | groups.FRAMED | groups.LIST | groups.COLLAPSABLE | fold)
     columns = [
+        chunk.LineEdit("name", "Name", tooltip="What the shape is: ear, mug, handle. Its row's header and its handle say it.\n"
+                                                "Empty: its Form and number."),
         chunk.Menu("form", "Form", menu_items=FORMS, default_value="Mesh",
                    tooltip="The shape. Mesh: the shape on the stage that Mesh names (found under Shapes)."),
         chunk.Checkbox("on", "On", default_value=True, tooltip="Off: left out, as if it were not there."),
@@ -1621,7 +1677,7 @@ def config():
         The quick way: + Cube, + Sphere, + Superellipsoid, + Cylinder, + Cone, + Torus, + Curve
         add the sculpt's own shapes, one row each, with no chunks or prims of their own. Move
         the one being edited (Edit Shape, -1 the last) with its transform handle; click a
-        shape's dot to edit it. Each row has its Translate, Rotate, Scale (1: one unit
+        shape on the mesh to edit it, and Name it (ear, mug). Each row has its Translate, Rotate, Scale (1: one unit
         across), Bevel (round edges), Thickness (hollow it), Inflate, Mirror X/Y/Z. A Curve is
         a tube along a Bezier (Curve: four points; Radius, Radius End).
 

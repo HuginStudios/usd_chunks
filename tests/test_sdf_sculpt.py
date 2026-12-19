@@ -588,3 +588,29 @@ def test_normals_follow_the_field_not_the_cells(scene):
     radial = pts / np.linalg.norm(pts, axis=1, keepdims=True)
     off = np.degrees(np.arccos(np.clip((normals * radial).sum(axis=1), -1, 1)))
     assert off.mean() < 0.65 and off.max() < 1.8       # averaged from the triangles: 0.87 and 2.1
+
+
+def test_a_named_row_says_its_name_and_a_click_on_its_part_picks_it(scene):
+    node = _own(scene, [_row_of("Cube", name="mug"), _row_of("Sphere", name="ear", tx=1.0, sx=0.6, sy=0.6, sz=0.6)])
+    group = node.get_param("shapes").proxy_params[1]
+    assert group.label.startswith("1  ear  Add")
+    from usd_chunks.gizmo import runtime
+
+    kind, points, corners, whose = runtime.handle_elements(node, "pick")
+    whose = np.asarray(whose)
+    assert kind == "faces" and len(corners) == 3 * len(whose)
+    middles = np.asarray(points)[np.asarray(corners).reshape(-1, 3)].mean(axis=1)
+    assert np.all(whose[middles[:, 0] > 1.1] == 1)      # the far side of the ear: the ear
+    assert np.all(whose[middles[:, 0] < -0.3] == 0)     # the far side of the mug: the mug
+    assert set(whose.tolist()) == {0, 1}
+
+
+def test_a_drag_meshes_rough_and_the_release_in_full(scene):
+    node = _own(scene, [_row_of("Sphere")], resolution=160, reduce=0.0)
+    full = len(_points(scene.get_stage(), "/sculpt")[1])
+    node.start_gizmo()
+    node.get_param("shapes").get_indexed_param("tx", 0).value = 0.5
+    rough = len(_points(scene.get_stage(), "/sculpt")[1])
+    node.stop_gizmo()
+    after = len(_points(scene.get_stage(), "/sculpt")[1])
+    assert rough < 0.3 * full and after == pytest.approx(full, rel=0.05)
