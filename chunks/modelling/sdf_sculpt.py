@@ -22,10 +22,15 @@ Only the result is a mesh (marching cubes): at Resolution cells along its longes
 you work, at Final Resolution with Detail on Final, for an export. It is closed triangles with
 smooth normals. With Remove Shapes on, the shapes fused are deactivated, so only the fused
 mesh goes on down the network; turn it off to see and move them in the viewport.
+
+When every shape fused is a Shape-chunk shape, the mesh carries the field itself as a note
+(customData `sdf:field`, see field_note), so a renderer can draw the exact surface instead of
+the triangles.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import zlib
 
@@ -54,6 +59,8 @@ _COLUMNS = ("mesh", "op", "blend")
 IMPLICIT = ("Cube", "Sphere", "Cylinder", "Cone", "Capsule")
 #: The note Profile Solid leaves on its mesh: the exact prism it is (see profile_solid.prism_data).
 PRISM_KEY = "sdf:prism"
+#: The note this chunk leaves on its mesh: the field it meshed (see field_note).
+FIELD_KEY = "sdf:field"
 #: Voxels past which a field is not built (about 1.3 GB of float32 working memory).
 MAX_VOXELS = 400 ** 3
 #: Points evaluated at once, to keep one shape's temporaries small.
@@ -616,16 +623,12 @@ def _orient(verts, faces):
     return np.ascontiguousarray(faces), normals
 
 
-def fuse(shapes, rows, resolution):
-    """(verts, faces, normals, notes, used) of the shapes joined by their rows' ops.
-
-    shapes[i] is row i's shape as read_shape gives it (or None); verts is None when there is
-    no surface. `used` are the rows whose shape went into the result.
-    """
-    notes, used = [], []
+def grid_of(shapes, rows, resolution):
+    """(lo, hi, voxel, dims, capped): the grid the shapes are fused on, round the added shapes'
+    box padded by the largest Blend and three cells; None with nothing added."""
     adds = [s for s, r in zip(shapes, rows) if s is not None and r["op"] == "Add"]
     if not adds:
-        return None, None, None, ["add a shape under Shapes"], used
+        return None
     boxes = [shape_bounds(s) for s in adds]
     lo = np.min([b[0] for b in boxes], axis=0)
     hi = np.max([b[1] for b in boxes], axis=0)
@@ -635,9 +638,57 @@ def fuse(shapes, rows, resolution):
     lo = lo - blend - 3 * voxel
     hi = hi + blend + 3 * voxel
     dims = np.ceil((hi - lo) / voxel).astype(int) + 1
-    if int(np.prod(dims)) > MAX_VOXELS:
+    capped = int(np.prod(dims)) > MAX_VOXELS
+    if capped:
         voxel *= (np.prod(dims) / MAX_VOXELS) ** (1.0 / 3.0)
         dims = np.ceil((hi - lo) / voxel).astype(int) + 1
+    return lo, hi, voxel, dims, capped
+
+
+def field_note(shapes, rows, used, resolution, points):
+    """The field the mesh was made from, as JSON, for a renderer to draw it exactly; None when a
+    shape fused has no formula (a mesh, a prism).
+
+    In the mesh's own space: lo and hi (the box the field is meshed in: there is no surface
+    outside it), voxel (its cell: the mesh lies within half of one of the surface), check (the
+    CRC-32 of the mesh's points as float32: a mesh changed since no longer matches) and shapes,
+    in the order they are joined, each as read_shape gives it (kind, rot: rows its axes, t,
+    scale, and its sizes) with its row's op and blend. The joins and formulas are this
+    module's: smooth_union, smooth_subtract and smooth_intersect, sdf_box, sdf_sphere,
+    sdf_cylinder, sdf_capsule and sdf_cone, a round's radius scaled by its mean (_implicit_local).
+    """
+    picked = [(shapes[i], rows[i]) for i in used]
+    if not picked or any(s is None or s["kind"] not in IMPLICIT for s, _ in picked):
+        return None
+    grid = grid_of(shapes, rows, resolution)
+    if grid is None:
+        return None
+    lo, hi, voxel, _dims, _capped = grid
+    out = []
+    for shape, row in picked:
+        item = {"kind": shape["kind"], "rot": shape["rot"].reshape(-1).tolist(), "t": shape["t"].tolist(),
+                "scale": np.asarray(shape["scale"], dtype=np.float64).tolist(),
+                "op": row["op"], "blend": max(float(row["blend"]), 0.0)}
+        for key in ("size", "radius", "height", "axis"):
+            if key in shape:
+                item[key] = shape[key]
+        out.append(item)
+    check = zlib.crc32(np.ascontiguousarray(points, dtype=np.float32).tobytes())
+    return json.dumps({"lo": lo.tolist(), "hi": hi.tolist(), "voxel": float(voxel), "check": check, "shapes": out})
+
+
+def fuse(shapes, rows, resolution):
+    """(verts, faces, normals, notes, used) of the shapes joined by their rows' ops.
+
+    shapes[i] is row i's shape as read_shape gives it (or None); verts is None when there is
+    no surface. `used` are the rows whose shape went into the result.
+    """
+    notes, used = [], []
+    grid = grid_of(shapes, rows, resolution)
+    if grid is None:
+        return None, None, None, ["add a shape under Shapes"], used
+    lo, hi, voxel, dims, capped = grid
+    if capped:
         notes.append(f"resolution capped at {int(dims.max())} cells")
     # Every cell starts far from everything; each shape changes only the cells it can reach
     # (its box padded by its Blend), so a small shape costs little on a big form.
@@ -742,6 +793,9 @@ def _result(node, stage, out_path, found):
     if cached is not None and cached[0] == key:
         return cached[1]
     result = fuse(shapes, rows, resolution)
+    verts, used = result[0], result[4]
+    note = field_note(shapes, rows, used, resolution, verts) if verts is not None else None
+    result = (*result, note)
     _CACHE[id(node)] = (key, result)
     return result
 
@@ -781,8 +835,13 @@ def execute(node: chunk.Chunk) -> None:
     ours = [_cell(node, "mesh", i).value for i in range(_rows(node).size)]
     found = find_shapes(stage, node.get_param("shapes_path").value, out_path, ours)
     sync_rows(node, found)
-    verts, faces, normals, notes, used = _result(node, stage, out_path, found)
+    verts, faces, normals, notes, used, note = _result(node, stage, out_path, found)
     _write_mesh(stage, out_path, verts, faces, normals)
+    prim = stage.GetPrimAtPath(out_path)
+    if note:
+        prim.SetCustomDataByKey(FIELD_KEY, note)
+    elif prim.HasCustomDataKey(FIELD_KEY):
+        prim.ClearCustomDataByKey(FIELD_KEY)
     if node.get_param("remove").value:
         for i in used:
             stage.OverridePrim(_row(node, i)["mesh"]).SetActive(False)

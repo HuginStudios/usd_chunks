@@ -296,3 +296,61 @@ def test_a_changed_profile_solid_is_read_as_its_triangles(scene):
         mesh.GetPointsAttr().Set(Vt.Vec3fArray.FromNumpy(pts))
     shape = sdf_sculpt.read_shape(stage, mesh.GetPath(), Sdf.Path("/sculpt"), UsdGeom.XformCache())
     assert shape["kind"] == "Mesh"
+
+
+# -- the field note: what the mesh was made from, for a renderer to draw exactly -------------------
+
+
+def _note(stage, path="/sculpt"):
+    import json
+
+    raw = stage.GetPrimAtPath(path).GetCustomDataByKey("sdf:field")
+    return json.loads(raw) if raw else None
+
+
+def _field_from_note(note, p):
+    """The field at points p, from the note alone, as a renderer would build it."""
+    import importlib
+
+    m = importlib.import_module("chunks.modelling.sdf_sculpt")
+
+    d = np.full(len(p), 1.0e6)
+    for s in note["shapes"]:
+        shape = {k: (np.asarray(v, dtype=np.float64) if k in ("rot", "t", "scale") else v) for k, v in s.items()}
+        shape["rot"] = shape["rot"].reshape(3, 3)
+        formula, order = m._implicit_local(shape)
+        q = (p - shape["t"]) @ shape["rot"].T
+        d = m._JOIN[s["op"]](d, formula(q[:, order]), s["blend"])
+    return d
+
+
+def test_shapes_fused_leave_their_field_on_the_mesh(scene):
+    _prim_shape(scene, "ball", "Sphere", at=(0.4, 0.0, 0.0), scale=(1.0, 1.5, 1.0), sphere_radius=0.5)
+    _prim_shape(scene, "rod", "Capsule", axis="X", round_radius=0.2, round_height=1.0)
+    _prim_shape(scene, "hole", "Cylinder", at=(0.4, 0.0, 0.0), round_radius=0.15, round_height=3.0)
+    _sculpt(scene, ops=[("Add", 0.0), ("Add", 0.15), ("Subtract", 0.05)])
+    stage = scene.get_stage()
+    note = _note(stage)
+    assert [s["kind"] for s in note["shapes"]] == ["Sphere", "Capsule", "Cylinder"]
+    assert [s["op"] for s in note["shapes"]] == ["Add", "Add", "Subtract"]
+    pts, _ = _points(stage, "/sculpt")
+    assert np.all(pts >= np.asarray(note["lo"]) - 1e-9) and np.all(pts <= np.asarray(note["hi"]) + 1e-9)
+    # the mesh lies on the note's field, within a cell
+    assert np.abs(_field_from_note(note, pts)).max() < note["voxel"]
+
+
+def test_a_mesh_shape_leaves_no_field(scene):
+    _shape(scene, "a", at=(0.0, 0.0, 0.0))
+    _prim_shape(scene, "ball", "Sphere", at=(0.8, 0.0, 0.0), sphere_radius=0.5)
+    _sculpt(scene, ops=[("Add", 0.0), ("Add", 0.1)])
+    assert _note(scene.get_stage()) is None
+
+
+def test_the_field_names_the_points_it_was_made_with(scene):
+    import zlib
+
+    _prim_shape(scene, "ball", "Sphere", sphere_radius=0.5)
+    _sculpt(scene)
+    stage = scene.get_stage()
+    raw = UsdGeom.Mesh(stage.GetPrimAtPath("/sculpt")).GetPointsAttr().Get()
+    assert _note(stage)["check"] == zlib.crc32(np.ascontiguousarray(raw, dtype=np.float32).tobytes())
