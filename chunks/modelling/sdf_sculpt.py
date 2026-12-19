@@ -7,7 +7,7 @@ one unit across), how it joins (Op, Blend, Blend Mode: a smooth fillet or a flat
 what is done to it: Bevel rounds its edges, Thickness hollows it to a shell that deep, Inflate
 grows it, Mirror X/Y/Z adds its mirror image across the sculpt's own axes. A Curve is a tube
 along a cubic Bezier (Curve: its four points, in the shape's own frame), Radius at its start
-and Radius End at its end; a Torus's tube is Radius thick. The row being edited (Edit Shape,
+and Radius End at its end, or a radius on each point ('x,y,z,r') to swell and pinch it; a Torus's tube is Radius thick. The row being edited (Edit Shape,
 -1 the last) has a transform handle in the viewport; the part of the mesh each shape made
 lights under the mouse, and a click on it edits that shape. Name a row (ear, mug) to know
 it by; each row folds to one line, its name first. While a handle is dragged the mesh is
@@ -315,9 +315,22 @@ def _to_pieces(q, a, e):
     return np.sqrt(np.einsum("npk,npk->np", v, v)), h
 
 
-def sdf_tube(q, ctrl, r0, r1, segments=CURVE_SEGMENTS):
-    """A tube along the cubic Bezier ctrl, r0 thick at its start and r1 at its end: the distance
-    to the nearest of `segments` straight pieces of it, less the radius there.
+def tube_radii(r0, r1, radii=None, segments=CURVE_SEGMENTS):
+    """The tube's radius at each of its `segments` + 1 knots: by the Bezier of `radii` (one per
+    control point, eased along as the points are: it swells or pinches between them) when
+    given, else from r0 to r1 evenly."""
+    t = np.linspace(0.0, 1.0, segments + 1)
+    if radii is None:
+        return r0 + (r1 - r0) * t
+    r = np.asarray(radii, dtype=np.float64)
+    u = 1.0 - t
+    return u * u * u * r[0] + 3 * u * u * t * r[1] + 3 * u * t * t * r[2] + t * t * t * r[3]
+
+
+def sdf_tube(q, ctrl, r0, r1, segments=CURVE_SEGMENTS, radii=None):
+    """A tube along the cubic Bezier ctrl, r0 thick at its start and r1 at its end (or by
+    `radii`, one per control point: tube_radii): the distance to the nearest of `segments`
+    straight pieces of it, less the radius there, which runs evenly along each piece.
 
     Many points are put in bins, and a piece is worked out only in the bins where it can be the
     nearest (its distance from the bin's middle, less the bin's half diagonal and its radius,
@@ -325,7 +338,7 @@ def sdf_tube(q, ctrl, r0, r1, segments=CURVE_SEGMENTS):
     near it, not the box's. The same answer as working out every piece everywhere."""
     knots = bezier(ctrl, np.linspace(0.0, 1.0, segments + 1))
     a, e = knots[:-1], np.diff(knots, axis=0)
-    ends = r0 + (r1 - r0) * np.arange(segments + 1) / segments
+    ends = tube_radii(r0, r1, radii, segments)
     best = np.full(len(q), np.inf)
     if len(q) < 4 * TUBE_BIN:
         everywhere = np.arange(len(q))
@@ -349,24 +362,27 @@ def sdf_tube(q, ctrl, r0, r1, segments=CURVE_SEGMENTS):
             continue
         here = q[at]
         h = np.clip(((here - a[i]) @ e[i]) / max(float(e[i] @ e[i]), 1e-30), 0.0, 1.0)
-        r = r0 + (r1 - r0) * (i + h) / segments
+        r = ends[i] + (ends[i + 1] - ends[i]) * h
         best[at] = np.minimum(best[at], _length(here - a[i] - h[:, None] * e[i]) - r)
     return best
 
 
 def parse_curve(text):
-    """A Curve's four points from its text ('x,y,z  x,y,z  x,y,z  x,y,z'); the default S if it
-    does not read as four."""
+    """(points, radii): a Curve's four points from its text, 'x,y,z  x,y,z  x,y,z  x,y,z', and
+    with a fourth number on every point ('x,y,z,r') its tube's radius there, else None for
+    radii. The default S if it reads as neither."""
     try:
         values = [float(v) for v in (text or "").replace(",", " ").split()]
     except ValueError:
         values = []
+    if len(values) == 16:
+        both = np.asarray(values, dtype=np.float64).reshape(4, 4)
+        return both[:, :3].copy(), np.maximum(both[:, 3], 1e-4)
     if len(values) != 12:
         values = [float(v) for v in CURVE.replace(",", " ").split()]
-    return np.asarray(values, dtype=np.float64).reshape(4, 3)
+    return np.asarray(values, dtype=np.float64).reshape(4, 3), None
 
 
-#: Axis to Y: the order to read a point's coordinates in so the shape's axis is the second.
 _TO_Y = {"X": [1, 0, 2], "Y": [0, 1, 2], "Z": [0, 2, 1]}
 
 
@@ -459,8 +475,10 @@ def row_shape(row):
         radius = min(max(float(row["radius"]), 1e-4), 0.5)
         shape.update(radius=radius, ring=0.5 - radius)
     elif form == "Curve":
-        shape.update(ctrl=parse_curve(row["curve"]), r0=max(float(row["radius"]), 1e-4),
-                     r1=max(float(row["radius_end"]), 1e-4))
+        ctrl, radii = parse_curve(row["curve"])
+        shape.update(ctrl=ctrl, r0=max(float(row["radius"]), 1e-4), r1=max(float(row["radius_end"]), 1e-4))
+        if radii is not None:
+            shape.update(radii=radii.tolist(), r0=float(radii[0]), r1=float(radii[3]))
     else:
         return None
     return shape
@@ -470,7 +488,7 @@ def _local_box(shape):
     """(lo, hi): a formula shape's box in its own frame, Scale applied."""
     kind, s = shape["kind"], np.asarray(shape["scale"], dtype=np.float64)
     if kind == "Curve":
-        c, r = shape["ctrl"] * s, max(shape["r0"], shape["r1"]) * float(np.cbrt(np.prod(s)))
+        c, r = shape["ctrl"] * s, float(np.max(tube_radii(shape["r0"], shape["r1"], shape.get("radii")))) * float(np.cbrt(np.prod(s)))
         return c.min(axis=0) - r, c.max(axis=0) + r
     if kind == "Cube":
         e = shape["size"] / 2.0 * s
@@ -652,7 +670,8 @@ def _implicit_raw(shape):
     if kind == "Curve":
         s3 = np.asarray(s, dtype=np.float64)
         ctrl, mean = shape["ctrl"] * s3, float(np.cbrt(np.prod(s3)))
-        return (lambda q: sdf_tube(q, ctrl, shape["r0"] * mean, shape["r1"] * mean)), [0, 1, 2]
+        radii = None if shape.get("radii") is None else np.asarray(shape["radii"]) * mean
+        return (lambda q: sdf_tube(q, ctrl, shape["r0"] * mean, shape["r1"] * mean, radii=radii)), [0, 1, 2]
     if kind == "Prism":
         args = (shape["loops"], shape["uvw"], shape["lo"], shape["hi"])
         return (lambda q: s * sdf_prism(q / s, *args)), [0, 1, 2]
@@ -1043,7 +1062,7 @@ def field_note(shapes, rows, used, resolution, points):
     module's: smooth_union, smooth_subtract and smooth_intersect (chamfer_* when chamfer),
     sdf_box, sdf_sphere, sdf_cylinder, sdf_capsule, sdf_cone, sdf_superellipsoid (size: its three
     half extents, ew and ns its exponents), sdf_torus (ring, radius) and sdf_tube (ctrl: four
-    points, r0, r1), a round's radius scaled by its mean (_implicit_local). Then, when there: less
+    points, r0, r1, and radii when it has one per point: see tube_radii), a round's radius scaled by its mean (_implicit_local). Then, when there: less
     bevel; mirror (per axis: the nearest of it and its reflections across the sculpt's axes,
     see mirrored); less inflate; shell (max(d, -d - shell)), see finish.
     """
@@ -1060,7 +1079,7 @@ def field_note(shapes, rows, used, resolution, points):
                 "scale": np.asarray(shape["scale"], dtype=np.float64).tolist(),
                 "op": row["op"], "blend": max(float(row["blend"]), 0.0),
                 "chamfer": row.get("blend_mode") == "Chamfer"}
-        for key in ("size", "radius", "height", "axis", "ew", "ns", "ring", "r0", "r1", "bevel", "shell", "inflate"):
+        for key in ("size", "radius", "height", "axis", "ew", "ns", "ring", "r0", "r1", "radii", "bevel", "shell", "inflate"):
             if key in shape:
                 item[key] = shape[key]
         if "ctrl" in shape:
@@ -1729,7 +1748,9 @@ def main():
                      tooltip="Curve: the tube's radius at its end."),
         chunk.LineEdit("curve", "Curve", default_value=CURVE,
                        tooltip="Curve: the Bezier's four points 'x,y,z  x,y,z  x,y,z  x,y,z', in the shape's own\n"
-                               "frame (a Scale of 1: one unit across). It starts at the first, ends at the last."),
+                               "frame (a Scale of 1: one unit across). It starts at the first, ends at the last.\n"
+                               "A radius on every point, 'x,y,z,r', sets the tube's thickness there instead of\n"
+                               "Radius and Radius End: it swells and pinches smoothly between them."),
         chunk.Slider("bevel", "Bevel", default_value=0.0, min_value=0.0, max_value=1.0,
                      tooltip="Rounds the shape's edges over this distance (Cube, Cylinder, Cone, ...)."),
         chunk.Slider("shell", "Thickness", default_value=0.0, min_value=0.0, max_value=1.0,

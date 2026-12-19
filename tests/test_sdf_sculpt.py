@@ -643,3 +643,20 @@ def test_a_tube_worked_out_in_bins_is_the_tube_worked_out_everywhere():
     # A thousand at a time is too few for bins: every piece at every point.
     every = np.concatenate([m.sdf_tube(q[k:k + 1000], ctrl, 0.05, 0.2) for k in range(0, len(q), 1000)])
     assert np.allclose(binned, every, atol=1e-12)
+
+
+def test_a_curve_with_a_radius_on_each_point_swells_between_them(scene):
+    # Straight up Y, thin at the ends and fat in the middle: the radius eases along as a
+    # Bezier through 0.05, 0.3, 0.3, 0.05, so 0.2375 at the middle.
+    curve = "0,-0.6,0,0.05  0,-0.2,0,0.3  0,0.2,0,0.3  0,0.6,0,0.05"
+    _own(scene, [_row_of("Curve", curve=curve)], resolution=120)
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    assert _is_closed(tris)
+    middle = pts[np.abs(pts[:, 1]) < 0.02]
+    assert np.hypot(middle[:, 0], middle[:, 2]).max() == pytest.approx(0.2375, abs=0.015)
+    near_end = pts[np.abs(pts[:, 1] - 0.55) < 0.01]
+    assert np.hypot(near_end[:, 0], near_end[:, 2]).max() < 0.1
+    m = _module()
+    ctrl, radii = m.parse_curve(curve)
+    assert ctrl.shape == (4, 3) and np.allclose(radii, [0.05, 0.3, 0.3, 0.05])
+    assert m.parse_curve("0,0,0 0,1,0 1,1,0 1,2,0")[1] is None      # without: Radius and Radius End
