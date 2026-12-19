@@ -561,3 +561,30 @@ def test_a_mesh_row_moves_its_shape_on_about_its_middle(scene):
     pts, _tris = _points(scene.get_stage(), "/sculpt")
     assert np.ptp(pts[:, 1]) == pytest.approx(2.0 * np.ptp(_points(scene.get_stage(), "/sculpt_shapes/a")[0][:, 1]), rel=0.05)
     assert (pts[:, 0].min() + pts[:, 0].max()) / 2 == pytest.approx(5.0, abs=0.05)
+
+
+def test_an_intersect_shrinks_the_cells_to_its_box(scene):
+    """A small shape intersected last with a big one: the cells span the small one only, so it
+    meshes at its own fine size, not the big one's."""
+    sdf_sculpt = _module()
+    big = {"kind": "Cube", "rot": np.eye(3), "t": np.zeros(3), "scale": np.ones(3), "size": 10.0}
+    small = {"kind": "Cube", "rot": np.eye(3), "t": np.array([1.0, 0.0, 0.0]), "scale": np.ones(3), "size": 0.5}
+    rows = [{"op": "Add", "blend": 0.0, "mesh": "/a"}, {"op": "Intersect", "blend": 0.0, "mesh": "/b"}]
+    lo, hi = sdf_sculpt._extent([big, small], rows)
+    assert np.allclose(lo, [0.75, -0.25, -0.25]) and np.allclose(hi, [1.25, 0.25, 0.25])
+    rows[1]["op"] = "Subtract"
+    lo, hi = sdf_sculpt._extent([big, small], rows)
+    assert np.allclose(hi - lo, 10.0)
+
+
+def test_normals_follow_the_field_not_the_cells(scene):
+    """A sphere's normals point straight out from its centre: the field's gradient, smooth, where
+    normals averaged from marching cubes' triangles show the grid's steps."""
+    _prim_shape(scene, "ball", "sphere")
+    _sculpt(scene, resolution=40)
+    mesh = UsdGeom.Mesh(scene.get_stage().GetPrimAtPath("/sculpt"))
+    pts = np.asarray(mesh.GetPointsAttr().Get(), dtype=np.float64)
+    normals = np.asarray(mesh.GetNormalsAttr().Get(), dtype=np.float64)
+    radial = pts / np.linalg.norm(pts, axis=1, keepdims=True)
+    off = np.degrees(np.arccos(np.clip((normals * radial).sum(axis=1), -1, 1)))
+    assert off.mean() < 0.65 and off.max() < 1.8       # averaged from the triangles: 0.87 and 2.1

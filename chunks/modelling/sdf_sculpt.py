@@ -929,15 +929,31 @@ def _orient(verts, faces):
     return np.ascontiguousarray(faces), normals
 
 
+def _extent(shapes, rows):
+    """(lo, hi): the box the result can fill, or (None, None) when it is empty. Adds grow it;
+    an Intersect shrinks it to that shape's box, as nothing outside it is kept -- a lamp
+    intersected last with a whole car's silhouettes gets cells round the lamp only."""
+    lo = hi = None
+    for shape, row in zip(shapes, rows):
+        if shape is None or not row.get("on", True) or row["op"] == "Subtract" or (lo is None and row["op"] != "Add"):
+            continue
+        b_lo, b_hi = shape_bounds(shape)
+        if row["op"] == "Add":
+            lo = b_lo if lo is None else np.minimum(lo, b_lo)
+            hi = b_hi if hi is None else np.maximum(hi, b_hi)
+        else:
+            lo, hi = np.maximum(lo, b_lo), np.minimum(hi, b_hi)
+            if np.any(hi <= lo):
+                return None, None
+    return lo, hi
+
+
 def grid_of(shapes, rows, resolution):
-    """(lo, hi, voxel, dims, capped): the grid the shapes are fused on, round the added shapes'
-    box padded by the largest Blend and three cells; None with nothing added."""
-    adds = [s for s, r in zip(shapes, rows) if s is not None and r["op"] == "Add" and r.get("on", True)]
-    if not adds:
+    """(lo, hi, voxel, dims, capped): the grid the shapes are fused on, round the box the result
+    can fill (_extent) padded by the largest Blend and three cells; None when it is empty."""
+    lo, hi = _extent(shapes, rows)
+    if lo is None:
         return None
-    boxes = [shape_bounds(s) for s in adds]
-    lo = np.min([b[0] for b in boxes], axis=0)
-    hi = np.max([b[1] for b in boxes], axis=0)
     blend = max((max(float(r["blend"]), 0.0) for r in rows), default=0.0)
     size = float((hi - lo).max()) or 1.0
     voxel = size / max(int(resolution), 4)
@@ -992,16 +1008,18 @@ def field_note(shapes, rows, used, resolution, points):
     return json.dumps({"lo": lo.tolist(), "hi": hi.tolist(), "voxel": float(voxel), "check": check, "shapes": out})
 
 
-def fuse(shapes, rows, resolution):
+def fuse(shapes, rows, resolution, reduce=0.0):
     """(verts, faces, normals, notes, used) of the shapes joined by their rows' ops.
 
     shapes[i] is row i's shape as read_shape gives it (or None); verts is None when there is
     no surface. `used` are the rows whose shape went into the result.
     """
     notes, used = [], []
+    if not any(s is not None and r["op"] == "Add" and r.get("on", True) for s, r in zip(shapes, rows)):
+        return None, None, None, ["add a shape: + Cube, + Sphere, ... or one under Shapes"], used
     grid = grid_of(shapes, rows, resolution)
     if grid is None:
-        return None, None, None, ["add a shape under Shapes"], used
+        return None, None, None, ["no surface: everything is cut away"], used
     lo, hi, voxel, dims, capped = grid
     if capped:
         notes.append(f"resolution capped at {int(dims.max())} cells")
@@ -1049,12 +1067,47 @@ def fuse(shapes, rows, resolution):
     if not started or volume.min() >= 0 or volume.max() <= 0:
         return None, None, None, notes + ["no surface: everything is cut away"], used
     try:
-        verts, faces, _n, _v = marching_cubes(volume, 0.0, spacing=(voxel, voxel, voxel), allow_degenerate=False)
+        verts, faces, field_n, _v = marching_cubes(volume, 0.0, spacing=(voxel, voxel, voxel), allow_degenerate=False)
     except RuntimeError:   # skimage finds no crossing (a surface only touching the grid's cells)
         return None, None, None, notes + ["no surface: everything is cut away"], used
     verts = verts.astype(np.float64) + lo
     faces, normals = _orient(verts, faces.astype(np.int64))
+    normals = _field_normals(field_n, normals)
+    if reduce > 0:
+        less, fewer, area_n, said = reduce_mesh(verts, faces, reduce)
+        if said:
+            notes.append(said)
+        if area_n is not None:
+            verts, faces = less, fewer
+            normals = _field_normals(_gradient_at(volume, (verts - lo) / voxel), area_n)
     return verts, faces, normals, notes, used
+
+
+def _gradient_at(volume, cells):
+    """The field's gradient at points given in grid cells (fractional), by central differences
+    of its trilinear interpolation: the normals of points marching cubes did not put there."""
+    grad = np.empty_like(cells)
+    for axis in range(3):
+        step = np.zeros(3)
+        step[axis] = 0.5
+        up = ndimage.map_coordinates(volume, (cells + step).T, order=1, mode="nearest")
+        down = ndimage.map_coordinates(volume, (cells - step).T, order=1, mode="nearest")
+        grad[:, axis] = up - down
+    return grad
+
+
+def _field_normals(field_n, area_n):
+    """The field's own gradient as the normals: smooth on a glossy surface, where normals averaged
+    from marching cubes' triangles show the grid's steps. Turned outward (as the triangles face);
+    the triangles' own where the gradient vanishes."""
+    n = np.asarray(field_n, dtype=np.float64)
+    length = _length(n)
+    good = length > 1e-12
+    n[good] /= length[good, None]
+    if np.einsum("ij,ij->i", n[good], area_n[good]).sum() < 0:
+        n = -n
+    n[~good] = area_n[~good]
+    return n
 
 
 # -- the chunk ---------------------------------------------------------------------------
@@ -1180,13 +1233,7 @@ def _result(node, stage, out_path, found):
     cached = _CACHE.get(id(node))
     if cached is not None and cached[0] == key:
         return cached[1]
-    result = fuse(shapes, rows, resolution)
-    if result[0] is not None:
-        verts, faces, normals, said = reduce_mesh(result[0], result[1], amount)
-        if normals is not None:
-            result = (verts, faces, normals, result[3], result[4])
-        if said:
-            result = (*result[:3], [*result[3], said], result[4])
+    result = fuse(shapes, rows, resolution, reduce=amount)
     verts, used = result[0], result[4]
     note = field_note(shapes, rows, used, resolution, verts) if verts is not None else None
     result = (*result, note)
