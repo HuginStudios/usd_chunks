@@ -11,7 +11,7 @@ and Radius End at its end; a Torus's tube is Radius thick. The row being edited 
 -1 the last) has a transform handle in the viewport; the part of the mesh each shape made
 lights under the mouse, and a click on it edits that shape. Name a row (ear, mug) to know
 it by; each row folds to one line, its name first. While a handle is dragged the mesh is
-rough (DRAG_RESOLUTION, no Reduce), to keep up; it is meshed in full when it is let go.
+rough (DRAG_RESOLUTION), to keep up; it is meshed in full when it is let go.
 
 Shapes from the stage work too, as rows of Form Mesh:
 Build the form out of shapes: USD's own Cube, Sphere, Cylinder, Cone and Capsule (the Shape
@@ -34,12 +34,9 @@ Blend and the rest while it stays; a shape that goes loses its row. A Mesh row's
 Rotate and Scale move the shape on from where it stands, about its middle.
 
 Only the result is a mesh (marching cubes): at Resolution cells along its longest side while
-you work, at Final Resolution with Detail on Final, for an export. Its points are then put on
-the true surface (snap_to_surface), and Reduce takes up to that share of its triangles away,
-flat sides first (quadric-error decimation, as Poly Reduce), as much as keeps it within a
-cell (REDUCE_TOLERANCE) of that surface: a flat side is a few big triangles, a curve keeps
-its detail. It is closed triangles with smooth
-normals. With Remove Shapes on, the shapes fused are deactivated, so only the fused
+you work, at Final Resolution with Detail on Final, for an export. It is closed triangles with
+smooth normals, every cell's: for fewer, wire a Poly Reduce below. With Remove Shapes on,
+the shapes fused are deactivated, so only the fused
 mesh goes on down the network; turn it off to see and move them in the viewport.
 
 When every shape fused has a formula (the sculpt's own shapes, a Shape-chunk shape, a
@@ -70,11 +67,6 @@ except ImportError:  # pragma: no cover - only on a machine without the wheels
     ndimage = cKDTree = marching_cubes = None
     _HAS_DEPS = False
 
-try:
-    import fast_simplification
-except ImportError:  # pragma: no cover - Reduce then says so, and the mesh stays as meshed
-    fast_simplification = None
-
 logger = logging.getLogger(f"usd_chunks.{__name__}")
 
 LIST = "shapes"
@@ -101,7 +93,7 @@ REST = "rest"
 #: A new Curve: an S in the shape's own frame, from its foot to its top.
 CURVE = "0,-0.5,0  0.35,-0.15,0  -0.35,0.15,0  0,0.5,0"
 #: Cells along the longest side while a handle is dragged (chunk.preview_cook): a third of
-#: Resolution at most, and no Reduce, so the mesh keeps up with the mouse. Full on release.
+#: Resolution at most, so the mesh keeps up with the mouse. Full on release.
 DRAG_RESOLUTION = 56
 #: Segments a Curve is followed along (its tube's distance: to the nearest of them).
 CURVE_SEGMENTS = 24
@@ -1080,7 +1072,7 @@ def field_note(shapes, rows, used, resolution, points):
     return json.dumps({"lo": lo.tolist(), "hi": hi.tolist(), "voxel": float(voxel), "check": check, "shapes": out})
 
 
-def fuse(shapes, rows, resolution, reduce=0.0):
+def fuse(shapes, rows, resolution):
     """(verts, faces, normals, notes, used) of the shapes joined by their rows' ops.
 
     shapes[i] is row i's shape as read_shape gives it (or None); verts is None when there is
@@ -1145,118 +1137,7 @@ def fuse(shapes, rows, resolution, reduce=0.0):
     verts = verts.astype(np.float64) + lo
     faces, normals = _orient(verts, faces.astype(np.int64))
     normals = _field_normals(field_n, normals)
-    if reduce > 0:
-        verts = snap_to_surface(verts, shapes, rows, voxel)
-        exact = field_at(verts[:1], shapes, rows) is not None
-
-        def near(points, tris):
-            limit = REDUCE_TOLERANCE * voxel
-            reach = SNAP_REACH * voxel
-            return (np.abs(field_at(points, shapes, rows, reach)).max() <= limit
-                    and np.abs(field_at(points[tris].mean(axis=1), shapes, rows, reach)).max() <= limit)
-
-        less, fewer, area_n, said = reduce_mesh(verts, faces, reduce, near if exact else None)
-        if said:
-            notes.append(said)
-        if area_n is not None:
-            verts, faces = less, fewer
-            if exact:   # a collapse puts its point where the planes it joins cross: back on the surface
-                verts = snap_to_surface(verts, shapes, rows, voxel)
-            normals = _field_normals(_gradient_at(volume, (verts - lo) / voxel), area_n)
     return verts, faces, normals, notes, used
-
-
-def field_at(points, shapes, rows, reach=None):
-    """The fused field at points, from the shapes' formulas joined as fuse joins them (not the
-    grid's interpolation of it); None when a shape fused has no formula (a triangle mesh).
-
-    With reach (a length), a shape is worked out only at the points within reach of its box
-    grown by its Blend, as fuse fills only the cells it can change: beyond that an Add or a
-    Subtract leaves the field as it is. Far cheaper on a mesh's points, each near a few shapes
-    only; an Intersect, which clears everything outside it, is worked out everywhere."""
-    value = np.full(len(points), _FAR)
-    started = False
-    for shape, row in zip(shapes, rows):
-        if shape is None or not row.get("on", True) or (not started and row["op"] != "Add"):
-            continue
-        if shape["kind"] == "Mesh":
-            return None
-        k = max(float(row["blend"]), 0.0)
-        at = slice(None)
-        if reach is not None and row["op"] != "Intersect":
-            b_lo, b_hi = shape_bounds(shape)
-            pad = k + reach
-            at = np.flatnonzero(np.all((points >= b_lo - pad) & (points <= b_hi + pad), axis=1))
-            started = True
-            if not len(at):
-                continue
-        here = points[at]
-        d = None
-        for one in mirrored(shape):
-            formula, order = _implicit_local(one)
-            got = formula(((here - one["t"]) @ one["rot"].T)[:, order])
-            d = got if d is None else np.minimum(d, got)
-        value[at] = join_of(row)(value[at], finish(d, shape), k)
-        started = True
-    return value if started else None
-
-
-#: Newton steps snap_to_surface takes, each at most this share of a cell.
-SNAP_STEPS = 3
-_SNAP_LIMIT = 0.5
-#: How near (in cells) a shape's box a point must be for field_at to work the shape out there
-#: when snapping: past the cells fuse fills for it (two), and the steps the snap takes.
-SNAP_REACH = 4.0
-#: A step shorter than this share of a cell leaves a point snapped: it takes no more.
-SNAP_DONE = 1e-4
-
-
-def snap_to_surface(verts, shapes, rows, voxel):
-    """The meshed points moved onto the fused surface itself (Newton steps along the formulas'
-    gradient, each at most half a cell): marching cubes leaves a flat side rippled by its
-    cells, and a flat side made flat is one a Reduce takes down to a few triangles at no cost.
-    As they were when a shape has no formula.
-
-    Each shape is worked out only near its box (field_at's reach), and the field and its six
-    nudges for the gradient in one call a step."""
-    if field_at(verts[:1], shapes, rows) is None:
-        return verts
-    p = verts.copy()
-    n = len(p)
-    h = 1e-3 * voxel
-    nudge = np.concatenate([np.zeros((1, 3)), h * np.eye(3), -h * np.eye(3)])
-    reach = SNAP_REACH * voxel
-    cap = _SNAP_LIMIT * voxel
-    still = np.arange(n)            # the points not on the surface yet
-    for _step in range(SNAP_STEPS):
-        here = p[still]
-        m = len(here)
-        both = field_at((here[None, :, :] + nudge[:, None, :]).reshape(-1, 3), shapes, rows, reach).reshape(7, m)
-        f = both[0]
-        grad = ((both[1:4] - both[4:7]) / (2 * h)).T
-        g2 = np.einsum("ij,ij->i", grad, grad)
-        move = (f / np.maximum(g2, 1e-12))[:, None] * grad
-        move *= np.minimum(1.0, cap / np.maximum(_length(move), 1e-30))[:, None]
-        move[g2 <= 1e-12] = 0.0
-        p[still] = here - move
-        # Where the step left was tiny the point is on it: the next steps go to the rest only.
-        still = still[_length(move) > SNAP_DONE * voxel]
-        if not len(still):
-            break
-    return p
-
-
-def _gradient_at(volume, cells):
-    """The field's gradient at points given in grid cells (fractional), by central differences
-    of its trilinear interpolation: the normals of points marching cubes did not put there."""
-    grad = np.empty_like(cells)
-    for axis in range(3):
-        step = np.zeros(3)
-        step[axis] = 0.5
-        up = ndimage.map_coordinates(volume, (cells + step).T, order=1, mode="nearest")
-        down = ndimage.map_coordinates(volume, (cells - step).T, order=1, mode="nearest")
-        grad[:, axis] = up - down
-    return grad
 
 
 def _field_normals(field_n, area_n):
@@ -1483,110 +1364,21 @@ def _result(node, stage, out_path, found):
     rows = [_row(node, i) for i in range(_rows(node).size)]
     final = node.get_param("detail").value == "Final"
     resolution = int(node.get_param("final_resolution" if final else "resolution").value)
-    amount = float(node.get_param("reduce").value)
     if chunk.preview_cook(node):   # a handle is dragged: rough, and cooked in full on release
-        resolution, amount = min(resolution, max(DRAG_RESOLUTION, resolution // 3)), 0.0
+        resolution = min(resolution, max(DRAG_RESOLUTION, resolution // 3))
     cache = UsdGeom.XformCache()
     by_path = {str(p): read_shape(stage, p, out_path, cache) for p in found}
     shapes = [shape_of(stage, r, out_path, cache, by_path) if r["on"] else None for r in rows]
-    key = (repr(rows), resolution, amount, tuple(_key_of(s) for s in shapes))
+    key = (repr(rows), resolution, tuple(_key_of(s) for s in shapes))
     cached = _CACHE.get(id(node))
     if cached is not None and cached[0] == key:
         return cached[1]
-    result = fuse(shapes, rows, resolution, reduce=amount)
+    result = fuse(shapes, rows, resolution)
     verts, used = result[0], result[4]
     note = field_note(shapes, rows, used, resolution, verts) if verts is not None else None
     result = (*result, note)
     _CACHE[id(node)] = (key, result, {"shapes": shapes, "rows": rows})
     return result
-
-
-def is_manifold(faces):
-    """Whether every edge has two triangles: a collapse across a sharp crease can pinch two
-    sheets together on one edge, and then the mesh is closed no longer."""
-    edges = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), axis=1)
-    _u, counts = np.unique(edges, axis=0, return_counts=True)
-    return bool(len(counts)) and bool(np.all(counts == 2))
-
-
-def unpinch(points, faces):
-    """(points, faces) with each pinch undone: where two sheets of the surface touch on one edge
-    (an edge of four triangles), the edge's points are split, one for each sheet, by the fans
-    of triangles round them that hold together through edges of two. None when one is left."""
-    edges = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), axis=1)
-    keys, counts = np.unique(edges, axis=0, return_counts=True)
-    bad = keys[counts != 2]
-    if not len(bad):
-        return points, faces
-    good = {tuple(k) for k in keys[counts == 2].tolist()}
-    points, faces = list(map(tuple, points)), faces.copy()
-    for v in np.unique(bad):
-        around = np.flatnonzero((faces == v).any(axis=1))
-        parent = {int(f): int(f) for f in around}
-
-        def root(f):
-            while parent[f] != f:
-                parent[f] = parent[parent[f]]
-                f = parent[f]
-            return f
-
-        by_edge = {}
-        for f in around:
-            for w in faces[f]:
-                if w != v and tuple(sorted((int(v), int(w)))) in good:
-                    by_edge.setdefault(int(w), []).append(int(f))
-        for pair in by_edge.values():
-            if len(pair) == 2:
-                parent[root(pair[0])] = root(pair[1])
-        groups = {}
-        for f in around:
-            groups.setdefault(root(int(f)), []).append(int(f))
-        for members in list(groups.values())[1:]:     # the first keeps the point; the rest a copy each
-            points.append(points[v])
-            for f in members:
-                faces[f][faces[f] == v] = len(points) - 1
-    points = np.asarray(points, dtype=np.float64)
-    return (points, faces) if is_manifold(faces) else None
-
-
-#: Shares tried below Reduce, from the most, when a try pinches the mesh or strays from the surface.
-_REDUCE_TRIES = (0.0, 0.03, 0.05, 0.1, 0.15, 0.25, 0.4)
-#: How far a reduced mesh may stray from the true surface, in cells (when the shapes have formulas).
-REDUCE_TOLERANCE = 1.0
-
-
-def reduce_mesh(verts, faces, amount, near=None):
-    """(verts, faces, normals, note) with up to `amount` of the triangles taken away by
-    quadric-error edge collapses (fast_simplification, as Poly Reduce): flat sides first, down
-    to a few big triangles, curves and edges last. Unchanged with an amount of 0, or without
-    the library.
-
-    Each try is checked: it must stay closed (a collapse across a sharp crease or a thin part
-    can pinch it, an edge of four triangles: unpinch splits it) and, given `near(points, triangles)`, near the true surface.
-    The first that is, from the most, is kept; with none, the mesh as it was.
-    """
-    if amount <= 0 or verts is None or len(faces) < 64:
-        return verts, faces, None, None
-    if fast_simplification is None:
-        return verts, faces, None, "Reduce: needs fast-simplification"
-    points = np.ascontiguousarray(verts, dtype=np.float64)
-    tris = np.ascontiguousarray(faces, dtype=np.int64).astype(np.int32)
-    for less in _REDUCE_TRIES:
-        share = min(amount, 0.99) - less
-        if share <= 0:
-            break
-        out, got = fast_simplification.simplify(points, tris, target_reduction=float(share), agg=7.0)
-        got = np.asarray(got, dtype=np.int64)
-        out = np.asarray(out, dtype=np.float64)
-        if len(got) >= 4 and not is_manifold(got):
-            fixed = unpinch(out, got)
-            if fixed is None:
-                continue
-            out, got = fixed
-        if len(got) >= 4 and (near is None or near(out, got)):
-            got, normals = _orient(out, got)
-            return out, got, normals, None
-    return verts, faces, None, "Reduce: left as meshed, reducing pinched it or strayed from the surface"
 
 
 def _write_mesh(stage, out_path, verts, faces, normals):
@@ -1937,10 +1729,6 @@ def main():
                      flags=_LABELED, tooltip="Preview: cells along the form's longest side."),
         chunk.Slider("final_resolution", "Final Resolution", default_value=200, min_value=16, max_value=400,
                      is_int=True, flags=_LABELED, tooltip="Final: cells along the form's longest side."),
-        chunk.Slider("reduce", "Reduce", default_value=0.95, min_value=0.0, max_value=0.98, flags=_LABELED,
-                     tooltip="At most this share of the meshed triangles is taken away, flat sides first (as\n"
-                             "Poly Reduce), and only as much as keeps the mesh within a cell of the true surface.\n"
-                             "0: every cell's triangles."),
         chunk.Menu("parts", "Materials As", menu_items=PARTS, default_value="Subsets", flags=_LABELED,
                    tooltip="Subsets: one mesh, a face subset per Material (bind each with Bind Material).\n"
                            "Meshes: a mesh per Material under Prim Path."),

@@ -85,15 +85,6 @@ def _rows(node):
     return [(rows.get_indexed_param("mesh", i).value, rows.get_indexed_param("op", i).value) for i in range(rows.size)]
 
 
-def test_reduce_takes_flat_sides_down_and_keeps_the_mesh_closed(scene):
-    _own(scene, [{"form": "Cube", "bevel": 0.2, "blend": 0.0}], reduce=0.0, prim_path="/full")
-    _own(scene, [{"form": "Cube", "bevel": 0.2, "blend": 0.0}], reduce=0.9, prim_path="/less")
-    full, less = _points(scene.get_stage(), "/full"), _points(scene.get_stage(), "/less")
-    assert len(less[1]) < 0.15 * len(full[1])
-    assert _is_closed(less[1])
-    assert _volume(*less) == pytest.approx(_volume(*full), rel=0.01)
-
-
 def test_one_cube_fuses_to_a_closed_mesh_of_its_size_and_is_taken_out(scene):
     _shape(scene, "a")
     stage = scene.get_stage()
@@ -606,7 +597,7 @@ def test_a_named_row_says_its_name_and_a_click_on_its_part_picks_it(scene):
 
 
 def test_a_drag_meshes_rough_and_the_release_in_full(scene):
-    node = _own(scene, [_row_of("Sphere")], resolution=160, reduce=0.0)
+    node = _own(scene, [_row_of("Sphere")], resolution=160)
     full = len(_points(scene.get_stage(), "/sculpt")[1])
     node.start_gizmo()
     node.get_param("shapes").get_indexed_param("tx", 0).value = 0.5
@@ -652,15 +643,3 @@ def test_a_tube_worked_out_in_bins_is_the_tube_worked_out_everywhere():
     # A thousand at a time is too few for bins: every piece at every point.
     every = np.concatenate([m.sdf_tube(q[k:k + 1000], ctrl, 0.05, 0.2) for k in range(0, len(q), 1000)])
     assert np.allclose(binned, every, atol=1e-12)
-
-
-def test_snapped_points_lie_on_the_surface():
-    m = _module()
-    rows = [{"form": "Sphere", "op": "Add", "blend": 0.0, "on": True,
-             **dict.fromkeys(("tx", "ty", "tz", "rx", "ry", "rz"), 0.0), **dict.fromkeys(("sx", "sy", "sz"), 1.0)}]
-    shape = m.row_shape(rows[0])
-    dirs = np.random.default_rng(0).normal(size=(500, 3))
-    dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
-    near = dirs * (0.5 + np.random.default_rng(1).uniform(-0.01, 0.01, (500, 1)))
-    snapped = m.snap_to_surface(near, [shape], rows, 0.02)
-    assert np.abs(np.linalg.norm(snapped, axis=1) - 0.5).max() < 1e-6
