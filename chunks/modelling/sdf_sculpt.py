@@ -1348,6 +1348,46 @@ def is_manifold(faces):
     return bool(len(counts)) and bool(np.all(counts == 2))
 
 
+def unpinch(points, faces):
+    """(points, faces) with each pinch undone: where two sheets of the surface touch on one edge
+    (an edge of four triangles), the edge's points are split, one for each sheet, by the fans
+    of triangles round them that hold together through edges of two. None when one is left."""
+    edges = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), axis=1)
+    keys, counts = np.unique(edges, axis=0, return_counts=True)
+    bad = keys[counts != 2]
+    if not len(bad):
+        return points, faces
+    good = {tuple(k) for k in keys[counts == 2].tolist()}
+    points, faces = list(map(tuple, points)), faces.copy()
+    for v in np.unique(bad):
+        around = np.flatnonzero((faces == v).any(axis=1))
+        parent = {int(f): int(f) for f in around}
+
+        def root(f):
+            while parent[f] != f:
+                parent[f] = parent[parent[f]]
+                f = parent[f]
+            return f
+
+        by_edge = {}
+        for f in around:
+            for w in faces[f]:
+                if w != v and tuple(sorted((int(v), int(w)))) in good:
+                    by_edge.setdefault(int(w), []).append(int(f))
+        for pair in by_edge.values():
+            if len(pair) == 2:
+                parent[root(pair[0])] = root(pair[1])
+        groups = {}
+        for f in around:
+            groups.setdefault(root(int(f)), []).append(int(f))
+        for members in list(groups.values())[1:]:     # the first keeps the point; the rest a copy each
+            points.append(points[v])
+            for f in members:
+                faces[f][faces[f] == v] = len(points) - 1
+    points = np.asarray(points, dtype=np.float64)
+    return (points, faces) if is_manifold(faces) else None
+
+
 #: Shares tried below Reduce, from the most, when a try pinches the mesh or strays from the surface.
 _REDUCE_TRIES = (0.0, 0.03, 0.05, 0.1, 0.15, 0.25, 0.4)
 #: How far a reduced mesh may stray from the true surface, in cells (when the shapes have formulas).
@@ -1360,8 +1400,8 @@ def reduce_mesh(verts, faces, amount, near=None):
     to a few big triangles, curves and edges last. Unchanged with an amount of 0, or without
     the library.
 
-    Each try is checked: it must stay closed (a collapse across a sharp crease can pinch it,
-    an edge of four triangles) and, given `near(points, triangles)`, near the true surface.
+    Each try is checked: it must stay closed (a collapse across a sharp crease or a thin part
+    can pinch it, an edge of four triangles: unpinch splits it) and, given `near(points, triangles)`, near the true surface.
     The first that is, from the most, is kept; with none, the mesh as it was.
     """
     if amount <= 0 or verts is None or len(faces) < 64:
@@ -1377,7 +1417,12 @@ def reduce_mesh(verts, faces, amount, near=None):
         out, got = fast_simplification.simplify(points, tris, target_reduction=float(share), agg=7.0)
         got = np.asarray(got, dtype=np.int64)
         out = np.asarray(out, dtype=np.float64)
-        if len(got) >= 4 and is_manifold(got) and (near is None or near(out, got)):
+        if len(got) >= 4 and not is_manifold(got):
+            fixed = unpinch(out, got)
+            if fixed is None:
+                continue
+            out, got = fixed
+        if len(got) >= 4 and (near is None or near(out, got)):
             got, normals = _orient(out, got)
             return out, got, normals, None
     return verts, faces, None, "Reduce: left as meshed, reducing pinched it or strayed from the surface"
