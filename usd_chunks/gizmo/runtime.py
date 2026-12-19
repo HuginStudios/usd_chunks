@@ -1796,6 +1796,7 @@ def apply_falloff(chunk: core.ChunkBase, name: str, radius: float) -> bool:
 GIZMO_KEYS_HOOK = "gizmo_keys"
 GIZMO_KEY_HOOK = "gizmo_key"
 GIZMO_KEY_DONE_HOOK = "gizmo_key_done"
+GIZMO_KEY_AFTER_PICK_HOOK = "gizmo_key_after_pick"
 
 #: What a key drag changes as the mouse moves, and how the host turns the mouse into it:
 #: distance: a number, how far the mouse has gone along `axis` through `origin`;
@@ -1808,7 +1809,7 @@ KEY_DRAG_KINDS = ("distance", "scale", "move", "rotate", "line")
 
 
 def handle_keys(chunk: core.ChunkBase, name: str) -> list[str]:
-    """The keys a `points` handle answers in the viewport, as Blender's E, S, K: upper case.
+    """The keys a `points` handle answers in the viewport, as Blender's E, S, 1: letters upper case, or digits.
 
     From the chunk's ``gizmo_keys`` hook::
 
@@ -1910,6 +1911,33 @@ def press_key(chunk: core.ChunkBase, name: str, key: str) -> dict | None:
     if hook is None:
         return None
     return _key_drag(chunk, hook(chunk, name, str(key).upper()))
+
+
+def key_after_pick(chunk: core.ChunkBase, name: str) -> str | None:
+    """The key drag a click on a `points` handle starts by itself, or None.
+
+    Asked by the host after a click it sent with `apply_points`; a key it answers goes to
+    `press_key` as a pressed key would (open the drag bracket first). From the chunk's
+    ``gizmo_key_after_pick`` hook, Blender's loop cut sliding after the click that cuts::
+
+        def gizmo_key_after_pick(node, gizmo):
+            return "SLIDE" if just_cut(node) else None
+
+    The key need not be one `handle_keys` lists: it never comes from the keyboard.
+    """
+    try:
+        chunk = _key_chunk(chunk)
+    except ValueError:
+        return None
+    hook = chunk._module_hook(GIZMO_KEY_AFTER_PICK_HOOK)
+    if hook is None:
+        return None
+    try:
+        key = hook(chunk, name)
+    except Exception:  # noqa: BLE001 - a click must not fail on what comes after it
+        logger.exception("%s hook failed on chunk %r", GIZMO_KEY_AFTER_PICK_HOOK, getattr(chunk, "name", chunk))
+        return None
+    return str(key).upper() if key else None
 
 
 def _write_entries(chunk: core.ChunkBase, entries: tuple, value: Any) -> None:

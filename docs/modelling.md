@@ -74,7 +74,7 @@ needs in its `requirements`, and usdview asks before installing it (see
 | Delete | Removes a group of faces, keeps only it, or hides it as holes | |
 | Move Points | Moves, rotates, scales or pushes a group along its normals, about a pivot you pick, with a soft falloff measured to its points, its surface or along one axis; one handle | |
 | Nudge | Sculpt brush: push, pull, smooth; strokes kept by position | |
-| Edit Mesh | Box modelling as in Blender's edit mode, kept as a stack of steps (move, extrude, delete, loop cut, knife), with Blender's E, S, G, R, K keys in the viewport, and L for a loop cut. Each step picks points, edges or faces; Extrude goes along the normals or X, Y, Z with a scale (E, E Z, then S), or freely with a transform handle, and edges extrude as a strip of quads. Scripts and agents write the steps as rows: see [Edit Mesh](#edit-mesh) | `extruded`, `extrude_sides`, `cut_edges`, `loop_cut` |
+| Edit Mesh | Box modelling as in Blender's edit mode, kept as a stack of steps (move, extrude, delete, loop cut), with Blender's E, S, G, R, X keys in the viewport, 1, 2, 3 for points, edges, faces, and L for a loop cut. Each step picks points, edges or faces; Extrude goes along the normals or X, Y, Z with a scale (E, E Z, then S), or freely with a transform handle, and edges extrude as a strip of quads. Scripts and agents write the steps as rows: see [Edit Mesh](#edit-mesh) | `extruded`, `extrude_sides`, `loop_cut` |
 | SDF Sculpt | Fuses meshes (cubes, spheres, any closed mesh, placed with Transform) into one: each a signed distance field, joined in a list that fills itself from the meshes under Shapes, each row Add, Subtract or Intersect with a Blend that rounds the join; meshed once, at a preview resolution or finer with Detail on Final. Remove Shapes (on) deactivates the meshes fused | the fused mesh |
 | Extrude | Pushes faces out along their normals, with inset, end scale (an even taper) and divisions, spaced evenly or at the rows of the mesh round them (a lining inside planking) | `extruded`, `extrude_sides` |
 | Inset | Shrinks faces inward with a border ring | `inset`, `inset_border` |
@@ -116,9 +116,14 @@ them, move them, cut loops across them. It is the chunk for a shape no other chu
 no file has: a stool, a bottle, a banana. Each edit is a row of **Steps**, replayed in order on
 every cook, so the model saves with the scene, can be changed at any step, and reads as text.
 
-**In usdview**, select the chunk and its mesh shows as dots: on points, edge middles or face
-middles, by the step's Mode (Blender's 1, 2, 3). Click a dot to pick it, Shift adds, Ctrl
-toggles, C brushes. Then, over the dots:
+**In usdview**, select the chunk and its mesh shows by the step's Mode: a dot on each point,
+or the edges or faces themselves, lit under the mouse and white when picked. Click one to pick
+it, Shift adds, Ctrl toggles, C brushes, a click on nothing lets go.
+
+**Points, edges or faces:** press 1, 2 or 3 over the mesh, as Blender's select modes. What is
+picked comes along as the new kind: faces picked, then 2, picks their edges (points to edges
+or faces keeps only those whose points are all picked). The step's Mode column does the same
+by hand. Then, over the mesh:
 
 | Key | Does |
 | --- | --- |
@@ -126,7 +131,9 @@ toggles, C brushes. Then, over the dots:
 | S | Scale the pick (after E: the extrude's end scale) |
 | G | Move the pick |
 | R | Rotate the pick |
-| K | Knife: click across the mesh, Enter |
+| X | Delete the pick: faces, or the faces a picked edge or point is on |
+| 1, 2, 3 | Pick points, edges or faces from now on |
+| L | Loop Cut: hover an edge to see the loop, click to cut, move the mouse to slide it along the edges, click to settle (Esc: back to the middle); its new edges stay picked, so S scales them |
 | X, Y, Z | Lock a running E, S, G or R to an axis |
 | click, Enter / Esc | Keep / drop |
 
@@ -140,13 +147,12 @@ not a smoothed one further down, unless the viewport is in wireframe.
 
 | Column | For |
 | --- | --- |
-| `op` | `Move`, `Extrude`, `Delete`, `Loop Cut`, `Knife` |
+| `op` | `Move`, `Extrude`, `Delete`, `Loop Cut` |
 | `pick` | What it works on: a group name (`top`, `extruded`), `faces 0-3 8`, `points 3 7`, `edges 3/7`; `*` is all, `^name` takes away. Bare numbers are faces |
 | `mode` | `Auto` (faces for Extrude and Delete, points for the rest), `Points`, `Edges`, `Faces` |
 | `tx` `ty` `tz`, `rx` `ry` `rz`, `sx` `sy` `sz`, `soft` | Move: by how much, about the pick's middle; Soft Radius pulls the points round it along |
 | `direction`, `distance`, `inset`, `end_scale` | Extrude: `Normal`, `X`, `Y`, `Z` or `Free` (placed by tx..sz), how far, the top's inset, the top's scale |
 | `cuts`, `position` | Loop Cut: how many loops across the picked edge, where one goes |
-| `line` | Knife: `x y z; x y z; ...` on the mesh |
 
 Name faces with Select first and pick them by name: picking by number breaks when the mesh
 before it changes, a group follows it. Each Extrude names what it made `extruded` (the new

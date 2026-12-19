@@ -423,7 +423,7 @@ def test_edge_mode_dots_sit_on_edge_middles_and_a_click_writes_point_pairs(scene
     assert list(hooks.gizmo_picked(node, "pick_0")) == [3]
 
 
-# -- keys: E, S, G, K over the dots, through the gizmo runtime as the viewport sends them ----
+# -- keys: E, S, G, R, X, L, 1, 2, 3 over the dots, through the gizmo runtime as the viewport sends them ----
 
 needs_keys = pytest.mark.skipif(not hasattr(chunk_gizmo, "press_key"), reason="this usd_chunks has no handle keys")
 
@@ -455,9 +455,9 @@ def _top_y(scene):
 
 
 @needs_keys
-def test_the_dots_answer_e_s_g_r_k_l(scene):
+def test_the_dots_answer_e_s_g_r_x_l_and_1_2_3(scene):
     node = _picked_top(scene)
-    assert chunk_gizmo.handle_keys(node, "pick_0") == ["E", "S", "G", "R", "K", "L"]
+    assert chunk_gizmo.handle_keys(node, "pick_0") == ["E", "S", "G", "R", "X", "L", "1", "2", "3"]
 
 
 @needs_keys
@@ -535,22 +535,52 @@ def test_x_during_e_extrudes_along_x(scene):
 
 
 @needs_keys
-def test_k_draws_a_knife_line_across_the_mesh(scene):
+def test_x_deletes_the_picked_face(scene):
     node = _picked_top(scene)
     faces = len(_mesh(scene.get_stage())[1])
-    top = _top_y(scene)
-    spec = _drag(node, "K", f"-2 {top} 0; 2 {top} 0")
-    assert spec["kind"] == "line"
-    assert _ops(node) == ["Move", "Knife"]
-    assert len(_mesh(scene.get_stage())[1]) > faces
-    assert "cut" in node.get_param("readout").value
+    node.start_gizmo()
+    assert chunk_gizmo.press_key(node, "pick_0", "X") is None       # no drag: it is done
+    node.stop_gizmo()
+    assert _ops(node) == ["Delete"], "the pick became the delete"
+    assert len(_mesh(scene.get_stage())[1]) == faces - 1
 
 
 @needs_keys
-def test_a_dropped_knife_takes_its_step_away(scene):
+def test_x_after_an_extrude_deletes_its_top(scene):
     node = _picked_top(scene)
-    _drag(node, "K", "-2 1 0; 2 1 0", kept=False)
-    assert _ops(node) == ["Move"]
+    _drag(node, "E", 0.5)
+    faces = len(_mesh(scene.get_stage())[1])
+    chunk_gizmo.press_key(node, "pick_0", "X")
+    assert _ops(node) == ["Extrude", "Delete"]
+    assert node.get_param("steps").get_indexed_param("pick", 1).value == "extruded"
+    assert len(_mesh(scene.get_stage())[1]) == faces - 1
+
+
+@needs_keys
+def test_2_switches_to_edges_and_brings_the_pick_along(scene):
+    hooks = _edit_mesh_module()
+    node = _picked_top(scene)
+    chunk_gizmo.press_key(node, "pick_0", "2")
+    rows = node.get_param("steps")
+    assert _ops(node) == ["Move"] and rows.get_indexed_param("mode", 0).value == "Edges"
+    assert len(hooks.gizmo_picked(node, "pick_0")) == 4             # the top face's edges
+    chunk_gizmo.press_key(node, "pick_0", "1")
+    assert rows.get_indexed_param("mode", 0).value == "Points"
+    assert len(hooks.gizmo_picked(node, "pick_0")) == 4             # its corners
+    chunk_gizmo.press_key(node, "pick_0", "3")
+    assert len(hooks.gizmo_picked(node, "pick_0")) == 1             # the face again
+
+
+@needs_keys
+def test_3_after_a_loop_cut_picks_in_a_new_step(scene):
+    hooks = _edit_mesh_module()
+    node = _edit(scene, [{"op": "Loop Cut"}])
+    assert hooks.gizmo_changed(node, "pick_0", "points 0")
+    chunk_gizmo.press_key(node, "pick_0", "3")
+    rows = node.get_param("steps")
+    assert _ops(node) == ["Loop Cut", "Move"]
+    assert rows.get_indexed_param("mode", 1).value == "Faces"
+    assert not rows.get_indexed_param("pick", 1).value.strip()      # a loop's edges close no face
 
 
 needs_rotate = pytest.mark.skipif("rotate" not in getattr(chunk_gizmo, "KEY_DRAG_KINDS", ()),
@@ -750,6 +780,50 @@ def test_l_starts_a_loop_cut_whose_new_edges_stay_picked_for_s(scene):
     assert _ops(node) == ["Move", "Loop Cut", "Move"]
     assert node.get_param("steps").get_indexed_param("pick", 2).value == "loop_cut"
     assert "moved 4 points" in node.get_param("readout").value
+
+
+@needs_keys
+def test_the_loop_slides_after_the_click_until_a_click_settles_it(scene):
+    """As Blender's Ctrl+R: after the click that cuts, the mouse slides the loop along the edges."""
+    node = _edit(scene, [{"op": "Loop Cut"}])
+    assert chunk_gizmo.key_after_pick(node, "pick_0") is None         # nothing cut yet
+    chunk_gizmo.apply_points(node, "pick_0", [0])                    # the click, as the viewport sends it
+    key = chunk_gizmo.key_after_pick(node, "pick_0")
+    assert key == "SLIDE"
+    before = np.asarray(_mesh(scene.get_stage())[0])
+    spec = _drag(node, key, 0.8)
+    assert spec["kind"] == "distance" and spec["params"] == ("steps.position[0]",)
+    assert spec["start"] == pytest.approx(0.5)
+    assert np.linalg.norm(spec["axis"]) == pytest.approx(1.0)        # the cube's edge, 1 long
+    assert node.get_param("steps").get_indexed_param("position", 0).value == pytest.approx(0.8)
+    assert not np.allclose(np.asarray(_mesh(scene.get_stage())[0]), before)
+    assert chunk_gizmo.key_after_pick(node, "pick_0") is None         # once per cut
+
+
+@needs_keys
+def test_a_dropped_slide_keeps_the_cut_in_the_middle(scene):
+    node = _edit(scene, [{"op": "Loop Cut"}])
+    chunk_gizmo.apply_points(node, "pick_0", [0])
+    _drag(node, chunk_gizmo.key_after_pick(node, "pick_0"), 0.9, kept=False)
+    rows = node.get_param("steps")
+    assert _ops(node) == ["Loop Cut"] and rows.get_indexed_param("pick", 0).value.strip()
+    assert rows.get_indexed_param("position", 0).value == pytest.approx(0.5)
+
+
+def test_a_click_on_nothing_lets_go_of_what_a_step_left_picked(scene):
+    """After a scale of the loop, a click elsewhere: nothing picked, the scale stays."""
+    hooks = _edit_mesh_module()
+    node = _picked_top(scene)
+    hooks.gizmo_changed(node, "pick_0", "")
+    assert not node.get_param("steps").get_indexed_param("pick", 0).value.strip()
+    _set_steps(node, [{"op": "Move", "mode": "Faces", "pick": f"faces {_top_face(scene)}", "sx": 2.0}])
+    assert len(hooks.gizmo_picked(node, "pick_0")) == 1               # the result, its pick lit
+    assert hooks.gizmo_changed(node, "pick_0", "")
+    assert _ops(node) == ["Move", "Move"]
+    assert len(hooks.gizmo_picked(node, "pick_1")) == 0
+    if hasattr(chunk_gizmo, "press_key"):
+        chunk_gizmo.press_key(node, "pick_1", "L")                     # the empty pick is taken over
+        assert _ops(node) == ["Move", "Loop Cut"]
 
 
 def test_edges_and_faces_are_lit_whole_not_as_dots(scene):
