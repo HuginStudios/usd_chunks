@@ -219,3 +219,17 @@ def test_a_shape_sphere_subtracted_from_a_mesh_cube(scene):
     expected = 1.0 - (4 / 3 * np.pi * 0.4 ** 3) / 8
     assert _volume(pts, tris) == pytest.approx(expected, rel=0.03)
     assert np.linalg.norm(pts - corner, axis=1).min() > 0.38
+
+
+def test_a_mesh_of_long_thin_faces_fuses_flat(scene):
+    """A squarish superellipsoid's sides are a few long thin triangles, with their middles far
+    from most of their surface. The field must find them from anywhere along them: looked up
+    by their middles alone, the nearest face is missed and the side comes out rippled."""
+    slab = scene.add("superellipsoid", prim_path="/sculpt_shapes/slab", preset="Custom", east_west=0.22,
+                     north_south=0.45, size=(1.95, 0.33, 0.9), segments=96)
+    node = scene.add("sdf_sculpt", slab, shapes_path="/sculpt_shapes", prim_path="/sculpt", resolution=230)
+    assert "triangles" in node.get_param("readout").value
+    pts, _tris = _points(scene.get_stage(), "/sculpt")
+    side = (np.abs(pts[:, 0]) < 0.5) & (pts[:, 2] > 0.5) & (np.abs(pts[:, 1]) < 0.12)
+    assert side.sum() > 50
+    assert np.ptp(pts[side, 2]) < 0.004       # flat, as the slab is (was 0.01 of ripple)

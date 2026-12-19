@@ -354,17 +354,43 @@ def _closest_on(a, b, c, p):
     return out
 
 
-def mesh_distance(points, tris, query, normals):
+def _sites(a, b, c, spacing):
+    """(points, triangle of each): where to look a triangle up from. A short triangle by its
+    middle; a long one also by points across it, `spacing` apart, so a long thin face (a
+    superellipsoid's flat side, a CAD panel) is found from anywhere along it, not only near
+    its middle, which may be far from the part nearest a query."""
+    sites, owner = [(a + b + c) / 3.0], [np.arange(len(a))]
+    longest = np.maximum.reduce([_length(b - a), _length(c - b), _length(a - c)])
+    steps = np.clip(np.ceil(longest / spacing).astype(int), 1, 64)
+    for n in np.unique(steps[steps > 1]):
+        sel = np.flatnonzero(steps == n)
+        u, v = np.meshgrid(np.arange(n + 1), np.arange(n + 1), indexing="ij")
+        keep = (u + v) <= n
+        u, v = (u[keep] / n)[None, :, None], (v[keep] / n)[None, :, None]
+        pts = a[sel, None] * (1 - u - v) + b[sel, None] * u + c[sel, None] * v
+        sites.append(pts.reshape(-1, 3))
+        owner.append(np.repeat(sel, u.shape[1]))
+    return np.concatenate(sites), np.concatenate(owner)
+
+
+def mesh_distance(points, tris, query, normals, spacing=None):
     """Each query point's signed distance to the mesh: exact, among the triangles nearest it.
+
+    The triangles nearest are found by their middles and, with a `spacing`, by points across
+    the long ones, that far apart (see _sites).
 
     The side is the pseudo-normal's at the closest point: the face's inside a triangle, the
     two faces' on an edge, the angle-weighted faces' at a corner -- right for a closed mesh.
     """
     face, edge, edge_of, vert = normals
     a, b, c = points[tris[:, 0]], points[tris[:, 1]], points[tris[:, 2]]
-    k = min(NEAREST_TRIS, len(tris))
-    _d, near = cKDTree((a + b + c) / 3.0).query(query, k=k)
-    near = np.asarray(near).reshape(len(query), k)
+    if spacing:
+        sites, owner = _sites(a, b, c, spacing)
+    else:
+        sites, owner = (a + b + c) / 3.0, np.arange(len(tris))
+    k = min(NEAREST_TRIS, len(sites))
+    _d, near = cKDTree(sites).query(query, k=k)
+    near = owner[np.asarray(near).reshape(len(query), k)]
     best = np.full(len(query), np.inf)
     best_tri = np.zeros(len(query), dtype=np.int64)
     best_bary = np.zeros((len(query), 3))
@@ -430,7 +456,9 @@ def mesh_field(shape, lo, voxel, dims, reach):
     band = ndimage.binary_dilation(occupied, structure=ndimage.generate_binary_structure(3, 1), iterations=grow)
     grid = sub_lo + np.argwhere(band) * voxel
     values = np.full(tuple(sub), np.inf)
-    values[band] = mesh_distance(points, tris, grid, normals)
+    # Long faces looked up from points two cells apart: as flat as one cell apart (a squarish
+    # superellipsoid's side to 2 mm), at about half the extra cost; three cells misses again.
+    values[band] = mesh_distance(points, tris, grid, normals, spacing=2 * voxel)
     # The side of the rest by flooding: regions of cells off the surface, touching the edge or not.
     labels, count = ndimage.label(~band)
     edge_labels = np.unique(np.concatenate([labels[[0, -1], :, :].ravel(), labels[:, [0, -1], :].ravel(),
