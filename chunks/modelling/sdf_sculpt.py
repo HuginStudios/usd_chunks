@@ -1094,8 +1094,9 @@ def fuse(shapes, rows, resolution, reduce=0.0):
 
         def near(points, tris):
             limit = REDUCE_TOLERANCE * voxel
-            return (np.abs(field_at(points, shapes, rows)).max() <= limit
-                    and np.abs(field_at(points[tris].mean(axis=1), shapes, rows)).max() <= limit)
+            reach = SNAP_REACH * voxel
+            return (np.abs(field_at(points, shapes, rows, reach)).max() <= limit
+                    and np.abs(field_at(points[tris].mean(axis=1), shapes, rows, reach)).max() <= limit)
 
         less, fewer, area_n, said = reduce_mesh(verts, faces, reduce, near if exact else None)
         if said:
@@ -1108,9 +1109,14 @@ def fuse(shapes, rows, resolution, reduce=0.0):
     return verts, faces, normals, notes, used
 
 
-def field_at(points, shapes, rows):
+def field_at(points, shapes, rows, reach=None):
     """The fused field at points, from the shapes' formulas joined as fuse joins them (not the
-    grid's interpolation of it); None when a shape fused has no formula (a triangle mesh)."""
+    grid's interpolation of it); None when a shape fused has no formula (a triangle mesh).
+
+    With reach (a length), a shape is worked out only at the points within reach of its box
+    grown by its Blend, as fuse fills only the cells it can change: beyond that an Add or a
+    Subtract leaves the field as it is. Far cheaper on a mesh's points, each near a few shapes
+    only; an Intersect, which clears everything outside it, is worked out everywhere."""
     value = np.full(len(points), _FAR)
     started = False
     for shape, row in zip(shapes, rows):
@@ -1118,12 +1124,22 @@ def field_at(points, shapes, rows):
             continue
         if shape["kind"] == "Mesh":
             return None
+        k = max(float(row["blend"]), 0.0)
+        at = slice(None)
+        if reach is not None and row["op"] != "Intersect":
+            b_lo, b_hi = shape_bounds(shape)
+            pad = k + reach
+            at = np.flatnonzero(np.all((points >= b_lo - pad) & (points <= b_hi + pad), axis=1))
+            started = True
+            if not len(at):
+                continue
+        here = points[at]
         d = None
         for one in mirrored(shape):
             formula, order = _implicit_local(one)
-            here = formula(((points - one["t"]) @ one["rot"].T)[:, order])
-            d = here if d is None else np.minimum(d, here)
-        value = join_of(row)(value, finish(d, shape), max(float(row["blend"]), 0.0))
+            got = formula(((here - one["t"]) @ one["rot"].T)[:, order])
+            d = got if d is None else np.minimum(d, got)
+        value[at] = join_of(row)(value[at], finish(d, shape), k)
         started = True
     return value if started else None
 
@@ -1131,24 +1147,30 @@ def field_at(points, shapes, rows):
 #: Newton steps snap_to_surface takes, each at most this share of a cell.
 SNAP_STEPS = 3
 _SNAP_LIMIT = 0.5
+#: How near (in cells) a shape's box a point must be for field_at to work the shape out there
+#: when snapping: past the cells fuse fills for it (two), and the steps the snap takes.
+SNAP_REACH = 4.0
 
 
 def snap_to_surface(verts, shapes, rows, voxel):
     """The meshed points moved onto the fused surface itself (Newton steps along the formulas'
     gradient, each at most half a cell): marching cubes leaves a flat side rippled by its
     cells, and a flat side made flat is one a Reduce takes down to a few triangles at no cost.
-    As they were when a shape has no formula."""
+    As they were when a shape has no formula.
+
+    Each shape is worked out only near its box (field_at's reach), and the field and its six
+    nudges for the gradient in one call a step."""
     if field_at(verts[:1], shapes, rows) is None:
         return verts
     p = verts.copy()
+    n = len(p)
     h = 1e-3 * voxel
+    nudge = np.concatenate([np.zeros((1, 3)), h * np.eye(3), -h * np.eye(3)])
+    reach = SNAP_REACH * voxel
     for _step in range(SNAP_STEPS):
-        f = field_at(p, shapes, rows)
-        grad = np.empty_like(p)
-        for axis in range(3):
-            e = np.zeros(3)
-            e[axis] = h
-            grad[:, axis] = (field_at(p + e, shapes, rows) - field_at(p - e, shapes, rows)) / (2 * h)
+        both = field_at((p[None, :, :] + nudge[:, None, :]).reshape(-1, 3), shapes, rows, reach).reshape(7, n)
+        f = both[0]
+        grad = ((both[1:4] - both[4:7]) / (2 * h)).T
         g2 = np.einsum("ij,ij->i", grad, grad)
         move = (f / np.maximum(g2, 1e-12))[:, None] * grad
         length = _length(move)
