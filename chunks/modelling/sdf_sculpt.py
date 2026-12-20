@@ -2293,17 +2293,75 @@ def array_of(row):
             "count2": count2, "step2": [float(row.get(n, 0.0)) for n in _STEP2]}
 
 
-def shape_field(shape, points):
+class _Buckets:
+    """Points sorted into cubes `size` a side, to find the ones in a box without looking at all."""
+
+    def __init__(self, points, size):
+        self.lo, self.size = points.min(axis=0), float(size)
+        cell = np.floor((points - self.lo) / self.size).astype(np.int64)
+        self.dims = cell.max(axis=0) + 1
+        key = (cell[:, 0] * self.dims[1] + cell[:, 1]) * self.dims[2] + cell[:, 2]
+        self.order = np.argsort(key, kind="stable")
+        self.keys = key[self.order]
+
+    def within(self, box_lo, box_hi):
+        """The indices of the points in cubes the box touches (a few more than in the box)."""
+        i0 = np.maximum(np.floor((np.asarray(box_lo) - self.lo) / self.size).astype(np.int64), 0)
+        i1 = np.minimum(np.floor((np.asarray(box_hi) - self.lo) / self.size).astype(np.int64), self.dims - 1)
+        if np.any(i1 < i0):
+            return np.zeros(0, dtype=np.int64)
+        x, y = np.meshgrid(np.arange(i0[0], i1[0] + 1), np.arange(i0[1], i1[1] + 1), indexing="ij")
+        start = ((x * self.dims[1] + y) * self.dims[2] + i0[2]).ravel()
+        a = np.searchsorted(self.keys, start)
+        b = np.searchsorted(self.keys, start + (i1[2] - i0[2]) + 1)
+        keep = b > a
+        if not keep.any():
+            return np.zeros(0, dtype=np.int64)
+        return np.concatenate([self.order[s:e] for s, e in zip(a[keep], b[keep])])
+
+
+def shape_field(shape, points, pad=None, buckets=None):
     """A shape's signed distance at points, its Bevel, Mirror, Inflate and Thickness done; a
-    triangle mesh's distance to its nearest point (unsigned)."""
+    triangle mesh's distance to its nearest point (unsigned).
+
+    With pad, each copy is measured only at the points within pad of its box (found by
+    buckets), the rest _FAR: an array of a thousand chain links measured at every vertex of a
+    bicycle is mostly far."""
     if shape["kind"] == "Mesh":
         return cKDTree(shape["points"]).query(points)[0] - float(shape.get("inflate", 0.0))
-    best = None
-    for one in copies(shape):
+    every = copies(shape)
+    if pad is None or len(every) == 1:
+        best = None
+        for one in every:
+            formula, order = _implicit_local(one)
+            d = formula(((points - one["t"]) @ one["rot"].T)[:, order])
+            best = d if best is None else np.minimum(best, d)
+        return finish(best, shape)
+    if buckets is None:
+        buckets = _Buckets(points, max(pad, 1e-6))
+    grow = pad + float(shape.get("bevel", 0.0)) + abs(float(shape.get("inflate", 0.0))) \
+        + max(float(shape.get("shell", 0.0)), 0.0)
+    best = np.full(len(points), _FAR, dtype=np.float64)
+    for one in every:
+        b_lo, b_hi = _bounds_one(one)
+        idx = buckets.within(b_lo - grow, b_hi + grow)
+        if not len(idx):
+            continue
         formula, order = _implicit_local(one)
-        d = formula(((points - one["t"]) @ one["rot"].T)[:, order])
-        best = d if best is None else np.minimum(best, d)
+        d = formula(((points[idx] - one["t"]) @ one["rot"].T)[:, order])
+        best[idx] = np.minimum(best[idx], d)
     return finish(best, shape)
+
+
+def _dress_pad(shapes, rows, verts):
+    """How far from its shapes a face can be and still need their true distance to be dressed:
+    the widest Blend, Extrude and Noise, and a few cells."""
+    on = [(s, r) for s, r in zip(shapes, rows) if s is not None and r.get("on", True)]
+    blend = max((max(float(r["blend"]), 0.0) + _push(r) for _s, r in on), default=0.0)
+    pushed = max((abs(float(r.get("distance", 0.0))) for _s, r in on if r["op"] == "Extrude"), default=0.0)
+    noise = max((float(s.get("deform", {}).get("noise", 0.0)) for s, _r in on), default=0.0)
+    span = float(np.max(verts.max(axis=0) - verts.min(axis=0))) if len(verts) else 1.0
+    return blend + pushed + noise + span / 200.0
 
 
 def shape_distance(shape, points):
@@ -2317,10 +2375,12 @@ def owners(shapes, rows, verts, faces):
     middles = verts[faces].mean(axis=1)
     best = np.full(len(faces), np.inf)
     out = np.full(len(faces), -1, dtype=np.int64)
+    pad = _dress_pad(shapes, rows, verts) if len(middles) else None
+    buckets = _Buckets(middles, pad) if pad else None
     for i, (shape, row) in enumerate(zip(shapes, rows)):
         if shape is None or not row.get("on", True):
             continue
-        d = shape_distance(shape, middles)
+        d = np.abs(shape_field(shape, middles, pad, buckets))
         nearer = d < best
         best[nearer], out[nearer] = d[nearer], i
     return out
@@ -2345,13 +2405,15 @@ def dress(shapes, rows, verts, faces):
     by up to a quarter of the Blend -- by single shapes, a small eye under it would take the
     faces round it. A dressed cut is its own; one with neither is its neighbour's."""
     middles = verts[faces].mean(axis=1)
+    pad = _dress_pad(shapes, rows, verts) if len(middles) else None
+    buckets = _Buckets(middles, pad) if pad else None
     looks = {}                                  # key -> [first row, joined field]
     for i, (shape, row) in enumerate(zip(shapes, rows)):
         if shape is None or not row.get("on", True) or not _dressed(row):
             continue
         if row["op"] == "Extrude":
             continue                            # painted over the rest below
-        d = shape_field(shape, middles)
+        d = shape_field(shape, middles, pad, buckets)
         key = _look(row) if row["op"] == "Add" else ("cut", i)
         if key in looks:
             looks[key][1] = join_of(row)(looks[key][1], d, max(float(row["blend"]), 0.0))
@@ -2363,7 +2425,7 @@ def dress(shapes, rows, verts, faces):
         out = firsts[np.argmin(np.abs(np.stack([v[1] for v in looks.values()])), axis=0)]
     for i, (shape, row) in enumerate(zip(shapes, rows)):
         if shape is not None and row.get("on", True) and row["op"] == "Extrude" and _dressed(row):
-            out[shape_field(shape, middles) <= max(float(row["blend"]), 0.0) / 2 + 1e-6] = i
+            out[shape_field(shape, middles, pad, buckets) <= max(float(row["blend"]), 0.0) / 2 + 1e-6] = i
     return out
 
 
