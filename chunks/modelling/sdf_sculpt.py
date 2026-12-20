@@ -1584,7 +1584,8 @@ def field_note(shapes, rows, used, resolution, points):
     group, one after another, are joined on their own first -- the first of them starts it, as an
     Add with no blend -- and that field joined to the field so far by the first's op, blend and
     mode (runs). avoid, when there: the places in shapes of the shapes the blend fades away from:
-    the join's blend at a point is blend * clip(the nearest of their distances / blend, 0, 1)
+    the join's blend at a point is blend * fade(the nearest of their distances / blend), fade
+    smoothstep: t = clamp(x, 0, 1), t * t * (3 - 2 t)
     (avoided_blend; each such distance with its bevel, array, mirror, inflate and shell).
     """
     picked = [(shapes[i], rows[i]) for i in used]
@@ -1630,6 +1631,13 @@ def field_note(shapes, rows, used, resolution, points):
     return json.dumps({"lo": lo.tolist(), "hi": hi.tolist(), "voxel": float(voxel), "check": check, "shapes": out})
 
 
+def fade(t):
+    """0 at t <= 0, 1 at t >= 1, smooth between (smoothstep): how much of its Blend a join keeps at
+    t Blends from a row it avoids -- eased, so the fillet thins out without a crease."""
+    t = np.clip(t, 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
 def avoid_names(row):
     """The rows a row's Avoid names (comma-separated Names, as row_name gives them)."""
     return {n.strip() for n in (row.get("avoid") or "").split(",") if n.strip()}
@@ -1637,7 +1645,7 @@ def avoid_names(row):
 
 def avoided_blend(shapes, rows, i, row, k, lo, voxel, a0, a1, notes=None):
     """Row i's Blend on cells a0..a1: k, faded to nothing near the rows its Avoid names -- k times
-    clip(their distance / k, 0, 1), nothing inside them -- so it rounds onto the rest but meets
+    fade(their distance / k), nothing inside them -- so it rounds onto the rest but meets
     them sharp: a fin filleted onto a body and not into the seam crossing it. A number when it
     avoids none."""
     names = avoid_names(row)
@@ -1655,7 +1663,7 @@ def avoided_blend(shapes, rows, i, row, k, lo, voxel, a0, a1, notes=None):
         near = d if near is None else np.minimum(near, d)
     if near is None:
         return k
-    return (k * np.clip(near / k, 0.0, 1.0)).astype(np.float32)
+    return (k * fade(near / k)).astype(np.float32)
 
 
 def note_shape(item):
@@ -1681,7 +1689,7 @@ def note_distance(note, points):
         if s["op"] == "Extrude":
             return acc - float(s.get("distance", 0.0)) * extrude_mask(d, k)
         if s.get("avoid") and k > 0:
-            k = k * np.clip(np.min([fields[a] for a in s["avoid"]], axis=0) / k, 0.0, 1.0)
+            k = k * fade(np.min([fields[a] for a in s["avoid"]], axis=0) / k)
         mode = s.get("mode") or ("Chamfer" if s.get("chamfer") else "Smooth")
         return _MODES[mode][s["op"]](acc, d, k)
 
