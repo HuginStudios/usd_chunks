@@ -1346,6 +1346,8 @@ def _run(chunk, stage, ctx, execute, layer_of, stamp) -> None:
                         if cached is not None and cached.restored and open_cache.is_open_entry(cached):
                             open_cache.restored(chunk, cached, ctx, stage)
                         else:
+                            if cached is not None and cached.restored:
+                                cook_cache.adopt_reads(chunk, cached, ctx, stage)
                             open_cache.note_cook(chunk, stage, shared_edits)
                             open_cache.record(chunk, stage, settled, first_cook and loading)
                     if not ctx.anonymous:
