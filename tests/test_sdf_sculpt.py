@@ -850,3 +850,149 @@ def test_ctrl_c_and_ctrl_v_over_the_dots_paste_a_copy_after_it_that_follows_the_
     node.stop_gizmo()
     assert [r["name"] for r in rows_of(node)] == ["fin", "fin copy", ""]
     assert node.get_param("active").value == 1
+
+
+# -- Deform, Groove, Avoid and Group ---------------------------------------------------------
+
+
+def _sculpt_module():
+    import importlib
+
+    return importlib.import_module("chunks.modelling.sdf_sculpt")
+
+
+def test_elongate_stretches_a_sphere_to_a_capsule_its_round_kept(scene):
+    _own(scene, [_row_of("Sphere", elongate_y=1.0)], resolution=128)
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    assert _is_closed(tris)
+    assert pts.min(axis=0) == pytest.approx([-0.5, -1.0, -0.5], abs=0.01)
+    assert pts.max(axis=0) == pytest.approx([0.5, 1.0, 0.5], abs=0.01)
+    assert _volume(pts, tris) == pytest.approx(4.0 / 3.0 * np.pi * 0.125 + np.pi * 0.25, rel=0.02)
+
+
+def test_twist_turns_the_top_of_a_bar_and_keeps_its_volume(scene):
+    _own(scene, [_row_of("Cube", sy=2.0, twist=90.0)], resolution=128)
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    assert _is_closed(tris)
+    assert _volume(pts, tris) == pytest.approx(2.0, rel=0.03)
+
+    def widest(y):
+        return np.abs(pts[np.abs(pts[:, 1] - y) < 0.02][:, 0]).max()
+
+    assert widest(0.0) == pytest.approx(0.5, abs=0.01)           # untwisted in the middle
+    assert widest(0.9) == pytest.approx(0.705, abs=0.02)         # turned 40.5 degrees: its corner out
+
+
+def test_bend_curves_a_rod_into_a_u(scene):
+    _own(scene, [_row_of("Cylinder", sx=0.2, sz=0.2, sy=2.0, bend=180.0)], resolution=160)
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    assert _is_closed(tris)
+    r = 2.0 / np.pi                                              # a half circle 2 long
+    assert pts[:, 0].min() == pytest.approx(-0.1, abs=0.01)
+    assert pts[:, 0].max() == pytest.approx(r, abs=0.015)        # both ends face +X, on the line x = r
+    assert pts[:, 1].max() == pytest.approx(r + 0.1, abs=0.015)
+    assert _volume(pts, tris) == pytest.approx(np.pi * 0.01 * 2.0, rel=0.05)    # Pappus: unchanged
+
+
+def test_taper_narrows_the_top_and_widens_the_bottom(scene):
+    _own(scene, [_row_of("Cube", taper=0.5)], resolution=128)
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    assert _is_closed(tris)
+
+    def widest(y):
+        return np.abs(pts[np.abs(pts[:, 1] - y) < 0.01][:, 0]).max()
+
+    assert widest(0.45) == pytest.approx(0.5 * 0.55, abs=0.01)
+    assert widest(-0.45) == pytest.approx(0.5 * 1.45, abs=0.01)
+    assert _volume(pts, tris) == pytest.approx((1.5 ** 3 - 0.5 ** 3) / 3.0, rel=0.03)
+
+
+def test_noise_moves_a_sphere_s_surface_in_and_out_by_at_most_its_amount(scene):
+    _own(scene, [_row_of("Sphere", noise=0.03, noise_size=0.1)], resolution=128)
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    assert _is_closed(tris)
+    r = np.linalg.norm(pts, axis=1) - 0.5
+    voxel = _note(scene.get_stage())["voxel"]
+    assert np.abs(r).max() <= 0.03 + voxel
+    assert r.std() > 0.005 and r.min() < -0.01 and r.max() > 0.01
+
+
+def test_value_noise_is_smooth_and_the_same_each_time():
+    m = _sculpt_module()
+    p = np.random.default_rng(1).uniform(-50, 50, size=(2000, 3))
+    a = m.fbm(p)
+    assert np.array_equal(a, m.fbm(p))
+    assert np.abs(a).max() <= 1.0 and a.std() > 0.1
+    # whole-numbered points take their lattice values, negative ones included
+    assert m.value_noise(np.array([[-3.0, 2.0, -7.0]]))[0] == pytest.approx(
+        (int(m._hash3(*(np.array([v], dtype=np.uint32) for v in (2 ** 32 - 3, 2, 2 ** 32 - 7)))[0]) >> 8)
+        * 2.0 / 2 ** 24 - 1.0)
+    step = np.abs(m.fbm(p + 1e-4) - a).max()
+    assert step < 0.01
+
+
+def test_a_groove_cuts_a_channel_along_the_seam(scene):
+    rows = [_row_of("Cube"), _row_of("Cube", tx=0.8, sy=0.6, blend=0.06, blend_mode="Groove")]
+    _own(scene, rows, resolution=128)
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    assert _is_closed(tris)
+    # where A's +X face meets B's top (x 0.5, y 0.3): solid when sharp, a channel now
+    inside = (pts[:, 0] > 0.44) & (pts[:, 0] < 0.49) & (pts[:, 1] > 0.24) & (pts[:, 1] < 0.29) & (np.abs(pts[:, 2]) < 0.2)
+    assert inside.any()
+    rows[1]["blend_mode"] = "Smooth"
+    rows[1]["blend"] = 0.0
+    _own(scene, rows, resolution=128, prim_path="/sharp")
+    sharp, _ = _points(scene.get_stage(), "/sharp")
+    inside = ((sharp[:, 0] > 0.44) & (sharp[:, 0] < 0.49) & (sharp[:, 1] > 0.24) & (sharp[:, 1] < 0.29)
+              & (np.abs(sharp[:, 2]) < 0.2))
+    assert not inside.any()
+
+
+@pytest.mark.parametrize("avoid, sharp", [("floor", True), ("something else", False)])
+def test_avoid_keeps_a_blend_off_the_rows_it_names(scene, avoid, sharp):
+    rows = [_row_of("Cube", name="floor", sx=2.0, sy=0.2, sz=2.0),
+            _row_of("Cylinder", ty=0.5, sx=0.2, sz=0.2, blend=0.2, avoid=avoid)]
+    _own(scene, rows, resolution=128)
+    pts, _tris = _points(scene.get_stage(), "/sculpt")
+    near = (pts[:, 1] > 0.12) & (pts[:, 1] < 0.14) & (np.hypot(pts[:, 0], pts[:, 2]) < 0.6)
+    widest = np.hypot(pts[near, 0], pts[near, 2]).max()
+    if sharp:
+        assert widest == pytest.approx(0.1, abs=0.01)
+    else:
+        assert widest > 0.15
+
+
+def test_a_group_is_fused_first_then_joined_as_one_by_its_first_row(scene):
+    # A hole with a countersink: the cylinder and the ball added together, then subtracted whole.
+    rows = [_row_of("Cube", sx=2.0, sy=2.0, sz=2.0),
+            _row_of("Cylinder", group="hole", op="Subtract", sx=0.4, sz=0.4, sy=3.0),
+            _row_of("Sphere", group="hole", ty=1.0, sx=0.8, sy=0.8, sz=0.8)]
+    node = _own(scene, rows, resolution=128)
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    assert _is_closed(tris)
+    assert pts[:, 1].max() == pytest.approx(1.0, abs=0.01)           # the ball cut, not added on top
+    r = np.hypot(pts[:, 0], pts[:, 2])
+    countersink = (np.abs(pts[:, 1] - 0.9) < 0.01) & (r < 0.5)
+    assert r[countersink].min() == pytest.approx(np.sqrt(0.16 - 0.01), abs=0.01)
+    label = _sculpt_module()._row_label({**rows[1], "name": "", "on": True, "blend_mode": "Smooth"}, 1)
+    assert label.startswith("1  [hole] Cylinder 1  Subtract"), (label, node.get_param("readout").value)
+
+
+def test_the_field_note_carries_deforms_grooves_avoids_and_groups(scene):
+    m = _sculpt_module()
+    rows = [_row_of("Cube", name="body", sy=0.6, bevel=0.05, twist=30.0),
+            _row_of("Cylinder", name="pipe", tx=0.6, sx=0.2, sz=0.2, bend=60.0, blend=0.05, blend_mode="Groove"),
+            _row_of("Sphere", tx=-0.4, ty=0.3, sx=0.4, sy=0.4, sz=0.4, noise=0.02, noise_size=0.08, blend=0.1,
+                    avoid="pipe"),
+            _row_of("Cylinder", group="hole", op="Subtract", blend=0.03, sx=0.15, sz=0.15, sy=2.0, elongate_x=0.2),
+            _row_of("Sphere", group="hole", ty=0.3, sx=0.3, sy=0.3, sz=0.3, taper=0.3, blend=0.02)]
+    _own(scene, rows, resolution=128)
+    stage = scene.get_stage()
+    note = _note(stage)
+    assert note is not None
+    shapes = note["shapes"]
+    assert shapes[0]["deform"]["twist"] > 0 and shapes[1]["mode"] == "Groove"
+    assert shapes[2]["avoid"] == [1]
+    assert shapes[3]["group"] == shapes[4]["group"] and "group" not in shapes[2]
+    pts, _tris = _points(stage, "/sculpt")
+    assert np.abs(m.note_distance(note, pts)).max() < note["voxel"]

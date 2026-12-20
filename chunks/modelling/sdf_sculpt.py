@@ -8,7 +8,12 @@ what is done to it: Bevel rounds its edges, Thickness hollows it to a shell that
 grows it, Mirror X/Y/Z adds its mirror image across the sculpt's own axes, and an Array
 (Count copies Step apart, each turned Turn degrees about the sculpt's Y axis; Count 2 rows of
 those Step 2 apart) repeats it: pulls along a cabinet, a ring of legs, a grid of tiles, one
-row each. An Extrude row
+row each. Deform bends the shape itself, along its own Y axis: Twist and Bend (degrees over its
+height), Taper (its top narrower), Elongate X/Y/Z (stretched, its rounds kept) and Noise (bumps
+Noise Size across, the surface moved up to Noise in and out). Blend Mode Groove cuts a round
+channel Blend wide along the seam instead of a fillet; Avoid names rows a Blend keeps off.
+Rows one after another with the same Group are fused on their own, then joined as one by the
+first's Op and Blend: a handle subtracted whole, a bolt and its washer added as one. An Extrude row
 is a region, not a solid: where the surface above passes through its shape, the surface
 moves along its normal by Distance (out, or in when negative) -- a slab across a tube makes a
 ring that follows the tube, a box on a face a raised panel or a recess; Blend 0 gives a sharp
@@ -85,8 +90,9 @@ OPS = ["Add", "Subtract", "Intersect", "Extrude"]
 DETAILS = ["Preview", "Final"]
 #: What a row is: a shape of the sculpt's own, or Mesh, a shape on the stage (the Shape column).
 FORMS = ["Mesh", "Cube", "Sphere", "Superellipsoid", "Cylinder", "Cone", "Torus", "Curve", "Revolve"]
-#: How a join is rounded: a round fillet, or a flat 45-degree chamfer.
-BLEND_MODES = ["Smooth", "Chamfer"]
+#: How a join is rounded: a round fillet, a flat 45-degree chamfer, or a groove: a round channel
+#: Blend wide cut along the seam, where the two surfaces meet (a panel line).
+BLEND_MODES = ["Smooth", "Chamfer", "Groove"]
 _TRANSLATE = ("tx", "ty", "tz")
 _ROTATE = ("rx", "ry", "rz")
 _SCALE = ("sx", "sy", "sz")
@@ -94,8 +100,11 @@ _MIRROR = ("mirror_x", "mirror_y", "mirror_z")
 _STEP = ("step_x", "step_y", "step_z")
 _STEP2 = ("step2_x", "step2_y", "step2_z")
 _ARRAY = ("count", *_STEP, "turn", "count2", *_STEP2)
-_COLUMNS = ("name", "form", "on", "material", "color", "mesh", "op", "blend", "blend_mode", *_TRANSLATE, *_ROTATE, *_SCALE,
-            "ew", "ns", "radius", "radius_end", "curve", "bevel", "shell", "inflate", "distance", *_MIRROR, *_ARRAY)
+_ELONGATE = ("elongate_x", "elongate_y", "elongate_z")
+_DEFORM = ("twist", "bend", "taper", *_ELONGATE, "noise", "noise_size")
+_COLUMNS = ("name", "form", "on", "group", "material", "color", "mesh", "op", "blend", "blend_mode", "avoid",
+            *_TRANSLATE, *_ROTATE, *_SCALE, "ew", "ns", "radius", "radius_end", "curve", "bevel", "shell", "inflate",
+            "distance", *_MIRROR, *_ARRAY, *_DEFORM)
 #: How the parts' materials come out: face subsets of the one mesh, or a mesh each.
 PARTS = ["Subsets", "Meshes"]
 #: The subsets' family: what UsdShade binds a material to a subset by.
@@ -147,10 +156,21 @@ _CACHE: dict = {}
 # -- joining fields --------------------------------------------------------------
 
 
+def _sharp(k):
+    """Whether a Blend is none at all: a number at most 0. A Blend per cell (an array: an Avoid
+    fades it) is never taken as none: its 0s are a hair, a sharp join there."""
+    return np.ndim(k) == 0 and k <= 0
+
+
+def _per_cell(k):
+    return np.maximum(k, 1e-9) if np.ndim(k) else k
+
+
 def smooth_union(a, b, k):
     """min(a, b), rounded over k (a polynomial smooth minimum): a fillet where they meet."""
-    if k <= 0:
+    if _sharp(k):
         return np.minimum(a, b)
+    k = _per_cell(k)
     h = np.clip(0.5 + 0.5 * (b - a) / k, 0.0, 1.0)
     # Weighted, not b + (a - b) h: with b _FAR that keeps a whole, where float32 would round it
     # to a sixteenth (a far cell next to a shape's own).
@@ -159,16 +179,18 @@ def smooth_union(a, b, k):
 
 def smooth_subtract(a, b, k):
     """`a` with `b` carved out, the cut's edge rounded over k."""
-    if k <= 0:
+    if _sharp(k):
         return np.maximum(a, -b)
+    k = _per_cell(k)
     h = np.clip(0.5 - 0.5 * (a + b) / k, 0.0, 1.0)
     return (1.0 - h) * a - h * b + k * h * (1.0 - h)          # weighted: see smooth_union
 
 
 def smooth_intersect(a, b, k):
     """max(a, b), rounded over k: only where both are, its edges soft."""
-    if k <= 0:
+    if _sharp(k):
         return np.maximum(a, b)
+    k = _per_cell(k)
     h = np.clip(0.5 - 0.5 * (b - a) / k, 0.0, 1.0)
     return h * a + (1.0 - h) * b + k * h * (1.0 - h)          # weighted: see smooth_union
 
@@ -178,14 +200,14 @@ _HALF = float(np.sqrt(0.5))
 
 def chamfer_union(a, b, k):
     """min(a, b), the meeting cut flat at 45 degrees over k (hg_sdf's fOpUnionChamfer)."""
-    if k <= 0:
+    if _sharp(k):
         return np.minimum(a, b)
     return np.minimum(np.minimum(a, b), (a + b - k) * _HALF)
 
 
 def chamfer_intersect(a, b, k):
     """max(a, b), its edges cut flat over k."""
-    if k <= 0:
+    if _sharp(k):
         return np.maximum(a, b)
     return np.maximum(np.maximum(a, b), (a + b + k) * _HALF)
 
@@ -195,8 +217,33 @@ def chamfer_subtract(a, b, k):
     return chamfer_intersect(a, -b, k)
 
 
+def groove_cut(d, a, b, k):
+    """d, the sharp join of a and b, with a round channel k wide cut along their seam: where both
+    surfaces are within k of a cell (the seam's distance, near it: the length of (a, b))."""
+    if _sharp(k):
+        return d
+    return np.maximum(d, k - np.hypot(a, b))
+
+
+def groove_union(a, b, k):
+    """min(a, b), a channel k wide along the line where they meet: a panel line, a seam."""
+    return groove_cut(np.minimum(a, b), a, b, k)
+
+
+def groove_subtract(a, b, k):
+    """`a` with `b` carved out, a channel k wide round the cut's rim."""
+    return groove_cut(np.maximum(a, -b), a, b, k)
+
+
+def groove_intersect(a, b, k):
+    """max(a, b), a channel k wide along its edges."""
+    return groove_cut(np.maximum(a, b), a, b, k)
+
+
 _JOIN = {"Add": smooth_union, "Subtract": smooth_subtract, "Intersect": smooth_intersect}
 _CHAMFER = {"Add": chamfer_union, "Subtract": chamfer_subtract, "Intersect": chamfer_intersect}
+_GROOVE = {"Add": groove_union, "Subtract": groove_subtract, "Intersect": groove_intersect}
+_MODES = {"Smooth": _JOIN, "Chamfer": _CHAMFER, "Groove": _GROOVE}
 
 
 def extrude_mask(d, k):
@@ -216,7 +263,7 @@ def _push(row):
 
 def join_of(row):
     """The row's join: its Op, rounded as its Blend Mode says."""
-    return (_CHAMFER if row.get("blend_mode") == "Chamfer" else _JOIN)[row["op"]]
+    return _MODES.get(row.get("blend_mode"), _JOIN)[row["op"]]
 
 
 # -- the shapes' formulas ------------------------------------------------------------
@@ -663,7 +710,25 @@ def row_shape(row):
 
 
 def _local_box(shape):
-    """(lo, hi): a formula shape's box in its own frame, Scale applied."""
+    """(lo, hi): a formula shape's box in its own frame, Scale applied, and its Deform (it can
+    only grow it: see deformed_box)."""
+    lo, hi = _plain_box(shape)
+    spec = shape.get("deform")
+    if not spec:
+        return lo, hi
+    order = _order(shape)
+    lo_f, hi_f = deformed_box(lo[order], hi[order], spec)
+    out_lo, out_hi = np.empty(3), np.empty(3)
+    out_lo[order], out_hi[order] = lo_f, hi_f
+    return out_lo, out_hi
+
+
+def _order(shape):
+    """Which of the shape's own axes its formula takes as x, y (its axis) and z."""
+    return _TO_Y.get(shape.get("axis") or "Y", _TO_Y["Y"])
+
+
+def _plain_box(shape):
     kind, s = shape["kind"], np.asarray(shape["scale"], dtype=np.float64)
     if kind == "Curve":
         c, r = shape["ctrl"] * s, float(np.max(tube_radii(shape["r0"], shape["r1"], shape.get("radii")))) * float(np.cbrt(np.prod(s)))
@@ -872,7 +937,11 @@ def _implicit_local(shape):
     formula, order = _implicit_raw(shape)
     amount = float(shape.get("bevel", 0.0))
     if amount > 0:
-        return (lambda q: formula(q) - amount), order
+        raw = formula
+        formula = lambda q: raw(q) - amount     # noqa: E731
+    spec = shape.get("deform")
+    if spec:
+        return deformed(formula, spec), order
     return formula, order
 
 
@@ -939,6 +1008,159 @@ def finish(d, shape):
     if shell > 0:
         d = np.maximum(d, -d - shell)
     return d
+
+
+# -- deforming a shape ---------------------------------------------------------------------
+# A row's Twist, Bend, Taper, Elongate and Noise. All but Noise move the points a shape is
+# measured at (the inverse of the deformation, in its formula's frame: Y its axis, sculpt units,
+# about its middle), so the shape's own formula gives the distance. Bent, twisted or tapered, a
+# distance is stretched: it is shrunk by `lip` (and a taper's width there) to stay a bound.
+
+#: Octaves of a row's Noise (value noise, each half as big and half as strong as the last).
+NOISE_OCTAVES = 3
+_NOISE_SHIFT = np.array([19.19, 7.31, 13.73])
+_U32 = 0xFFFFFFFF
+
+
+def _hash3(ix, iy, iz):
+    """A uint32 from three uint32 lattice coordinates (a multiply-xorshift mix; the same in WGSL)."""
+    h = (ix * np.uint32(0x8DA6B343)) ^ (iy * np.uint32(0xD8163841)) ^ (iz * np.uint32(0xCB1AB31F))
+    h ^= h >> np.uint32(16)
+    h *= np.uint32(0x7FEB352D)
+    h ^= h >> np.uint32(15)
+    h *= np.uint32(0x846CA68B)
+    h ^= h >> np.uint32(16)
+    return h
+
+
+def value_noise(p):
+    """Smooth noise in -1..1 at points p (n, 3): a random value at each whole-numbered lattice
+    point (_hash3 of its coordinates as uint32, two's complement: its top 24 bits / 2^24, to
+    -1..1), blended across each cell with the quintic 6t^5 - 15t^4 + 10t^3."""
+    f = np.floor(p)
+    i = f.astype(np.int64)
+    u = p - f
+    w = u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+    out = np.zeros(len(p))
+    for dx in (0, 1):
+        ix = ((i[:, 0] + dx) & _U32).astype(np.uint32)
+        wx = w[:, 0] if dx else 1.0 - w[:, 0]
+        for dy in (0, 1):
+            iy = ((i[:, 1] + dy) & _U32).astype(np.uint32)
+            wy = w[:, 1] if dy else 1.0 - w[:, 1]
+            for dz in (0, 1):
+                iz = ((i[:, 2] + dz) & _U32).astype(np.uint32)
+                wz = w[:, 2] if dz else 1.0 - w[:, 2]
+                v = (_hash3(ix, iy, iz) >> np.uint32(8)).astype(np.float64) * (2.0 / 16777216.0) - 1.0
+                out += wx * wy * wz * v
+    return out
+
+
+def fbm(p):
+    """NOISE_OCTAVES of value_noise, octave o at p * 2^o + o * _NOISE_SHIFT weighted 0.5^o, over
+    their weights' sum: -1..1, its features about 1 across."""
+    out, total = np.zeros(len(p)), 0.0
+    for o in range(NOISE_OCTAVES):
+        a = 0.5 ** o
+        out += a * value_noise(p * (2.0 ** o) + o * _NOISE_SHIFT)
+        total += a
+    return out / total
+
+
+def deform_of(row, shape):
+    """A row's Deform, worked out for its shape (before its Bevel), or None when it has none.
+
+    elongate: half of Elongate X/Y/Z (the shape is cut at its middle and its halves moved that
+    far apart, the gap filled with its cross-section). taper: per unit up Y, the width's change
+    (Taper is how much narrower its top is than its middle, and wider its bottom). twist and bend:
+    radians per unit up Y (Twist and Bend are degrees over its height), about its middle; a bend
+    curves its Y axis towards +X (negative: -X). noise: Noise, how far the surface moves at most;
+    noise_size: Noise Size, its bumps' size. lip: what a distance is shrunk by to stay a bound."""
+    twist, bend, taper = (float(row.get(n, 0.0) or 0.0) for n in ("twist", "bend", "taper"))
+    grow = np.array([max(float(row.get(n, 0.0) or 0.0), 0.0) for n in _ELONGATE]) / 2.0
+    noise = max(float(row.get("noise", 0.0) or 0.0), 0.0)
+    if not (twist or bend or taper or grow.any() or noise):
+        return None
+    order = _order(shape)
+    lo, hi = _plain_box(shape)
+    lo, hi = lo[order] - grow, hi[order] + grow
+    half = max(float(max(abs(lo[1]), abs(hi[1]))), 1e-6)
+    spec = {"elongate": grow.tolist(), "taper": taper / half, "twist": np.radians(twist) / (2.0 * half),
+            "bend": np.radians(bend) / (2.0 * half), "noise": noise,
+            "noise_size": max(float(row.get("noise_size", 0.1) or 0.1), 1e-4)}
+    widest = max(1.0 - spec["taper"] * lo[1], 1.0 - spec["taper"] * hi[1], 1.0)
+    r = float(np.hypot(max(abs(lo[0]), abs(hi[0])), max(abs(lo[2]), abs(hi[2])))) * widest
+    lip = 1.0 / np.sqrt(1.0 + (spec["twist"] * r) ** 2) / np.sqrt(1.0 + (spec["taper"] * r) ** 2)
+    lip *= max(1.0 - abs(spec["bend"]) * r, 0.25)
+    spec["lip"] = float(lip)
+    return spec
+
+
+def deform_points(q, spec):
+    """(points, width): q (n, 3, the formula's frame) moved back to where the undeformed shape is
+    measured -- unbent, untwisted, untapered, unelongated, in that order -- and the taper's width
+    at each (1 when none)."""
+    q = np.array(q, dtype=np.float64)
+    kb = spec["bend"]
+    if kb:
+        # The axis bends round a centre R = 1/|kb| out along X; a point's angle round it is how far up
+        # the axis it was, its distance from it how far across.
+        sign = 1.0 if kb > 0 else -1.0
+        r_c = 1.0 / abs(kb)
+        x, y = q[:, 0] * sign, q[:, 1]
+        q[:, 0] = (r_c - np.hypot(r_c - x, y)) * sign
+        q[:, 1] = r_c * np.arctan2(y, r_c - x)
+    kt = spec["twist"]
+    if kt:
+        a = kt * q[:, 1]
+        c, s = np.cos(a), np.sin(a)
+        x, z = q[:, 0].copy(), q[:, 2].copy()
+        q[:, 0], q[:, 2] = x * c + z * s, z * c - x * s
+    width = np.ones(len(q))
+    if spec["taper"]:
+        width = np.maximum(1.0 - spec["taper"] * q[:, 1], 0.05)
+        q[:, 0] /= width
+        q[:, 2] /= width
+    grow = np.asarray(spec["elongate"])
+    if grow.any():
+        q = q - np.clip(q, -grow, grow)
+    return q, width
+
+
+def deformed(formula, spec):
+    """The formula's distance, deformed by spec (deform_of): measured at deform_points, times the
+    width there and lip, plus Noise * fbm(the point / Noise Size) -- only within 3 Noise of the
+    surface: further, the noise would not change which side a cell is on."""
+    def field(q):
+        moved, width = deform_points(q, spec)
+        d = formula(moved) * width * spec["lip"]
+        amp = spec["noise"]
+        if amp > 0:
+            near = np.abs(d) < 3.0 * amp
+            if near.any():
+                d = np.asarray(d, dtype=np.float64).copy()
+                d[near] += amp * fbm(np.asarray(q)[near] / spec["noise_size"])
+        return d
+    return field
+
+
+def deformed_box(lo, hi, spec):
+    """(lo, hi): a box in a formula's frame grown to hold the shape deformed by spec."""
+    lo, hi = np.array(lo, dtype=np.float64), np.array(hi, dtype=np.float64)
+    grow = np.asarray(spec["elongate"])
+    lo, hi = lo - grow, hi + grow
+    if spec["taper"]:
+        widest = max(1.0 - spec["taper"] * lo[1], 1.0 - spec["taper"] * hi[1], 0.05)
+        lo[[0, 2]] *= widest
+        hi[[0, 2]] *= widest
+    if spec["twist"]:
+        r = float(np.hypot(max(abs(lo[0]), abs(hi[0])), max(abs(lo[2]), abs(hi[2]))))
+        lo[[0, 2]], hi[[0, 2]] = -r, r
+    if spec["bend"]:
+        # A point's way along the bent axis is no longer than it was, nor its way across.
+        r = float(max(abs(lo[1]), abs(hi[1])) + max(abs(lo[0]), abs(hi[0])))
+        lo[[0, 1]], hi[[0, 1]] = -r, r
+    return lo - spec["noise"], hi + spec["noise"]
 
 
 # -- a shape's field on the sculpt's grid -----------------------------------------------
@@ -1273,17 +1495,38 @@ def _orient(verts, faces):
     return np.ascontiguousarray(faces), normals
 
 
+def runs(rows):
+    """The rows in the order they are joined, as runs of row indices: a row alone, or a Group --
+    rows one after another with the same Group (off rows between them skipped). Off rows are in
+    none. Two runs of one Group apart are two groups."""
+    out, key = [], ""
+    for i, row in enumerate(rows):
+        if not row.get("on", True):
+            continue
+        group = (row.get("group") or "").strip()
+        if group and out and group == key:
+            out[-1].append(i)
+        else:
+            out.append([i])
+        key = group
+    return out
+
+
 def _extent(shapes, rows):
     """(lo, hi): the box the result can fill, or (None, None) when it is empty. Adds grow it;
     an Intersect shrinks it to that shape's box, as nothing outside it is kept -- a lamp
-    intersected last with a whole car's silhouettes gets cells round the lamp only."""
+    intersected last with a whole car's silhouettes gets cells round the lamp only. A group
+    counts as one shape, the box of its first row and the rows it adds, joined by its first
+    row's Op."""
     lo = hi = None
-    for shape, row in zip(shapes, rows):
-        if (shape is None or not row.get("on", True) or row["op"] in ("Subtract", "Extrude")
-                or (lo is None and row["op"] != "Add")):
+    for run in runs(rows):
+        op = rows[run[0]]["op"]
+        boxes = [shape_bounds(shapes[i]) for i in run
+                 if shapes[i] is not None and (i == run[0] or rows[i]["op"] == "Add")]
+        if not boxes or op in ("Subtract", "Extrude") or (lo is None and op != "Add"):
             continue
-        b_lo, b_hi = shape_bounds(shape)
-        if row["op"] == "Add":
+        b_lo, b_hi = np.min([b[0] for b in boxes], axis=0), np.max([b[1] for b in boxes], axis=0)
+        if op == "Add":
             lo = b_lo if lo is None else np.minimum(lo, b_lo)
             hi = b_hi if hi is None else np.maximum(hi, b_hi)
         else:
@@ -1332,6 +1575,17 @@ def field_note(shapes, rows, used, resolution, points):
     and of those mirror (per axis: the nearest of it and its reflections across the sculpt's
     axes, see mirrored); less inflate; shell (max(d, -d - shell)), see finish. An Extrude shape
     is a region: the field so far less distance * extrude_mask(its d, blend), not a join.
+
+    mode is the Blend Mode (Smooth, Chamfer, Groove: groove_union and the rest; chamfer stays,
+    true for Chamfer). deform, when there (deform_of: elongate, taper, twist, bend, noise,
+    noise_size, lip): the formula, before less bevel, is measured at deform_points of the point
+    and times the width there and lip, then plus noise * fbm(the point / noise_size) (see
+    deformed; value_noise's hash is _hash3, on uint32). group, when there: shapes with the same
+    group, one after another, are joined on their own first -- the first of them starts it, as an
+    Add with no blend -- and that field joined to the field so far by the first's op, blend and
+    mode (runs). avoid, when there: the places in shapes of the shapes the blend fades away from:
+    the join's blend at a point is blend * clip(the nearest of their distances / blend, 0, 1)
+    (avoided_blend; each such distance with its bevel, array, mirror, inflate and shell).
     """
     picked = [(shapes[i], rows[i]) for i in used]
     if not picked or any(s is None or s["kind"] not in FORMULA for s, _ in picked):
@@ -1340,13 +1594,27 @@ def field_note(shapes, rows, used, resolution, points):
     if grid is None:
         return None
     lo, hi, voxel, _dims, _capped = grid
+    at = {i: n for n, i in enumerate(used)}        # row -> its place in the note
+    group_of = {}
+    for g, run in enumerate(r for r in runs(rows) if len(r) > 1):
+        for i in run:
+            group_of[i] = g
     out = []
-    for shape, row in picked:
+    for i, (shape, row) in zip(used, picked):
+        mode = row.get("blend_mode") if row.get("blend_mode") in BLEND_MODES else "Smooth"
         item = {"kind": shape["kind"], "rot": shape["rot"].reshape(-1).tolist(), "t": shape["t"].tolist(),
                 "scale": np.asarray(shape["scale"], dtype=np.float64).tolist(),
                 "op": row["op"], "blend": max(float(row["blend"]), 0.0),
                 "distance": float(row.get("distance", 0.0)) if row["op"] == "Extrude" else 0.0,
-                "chamfer": row.get("blend_mode") == "Chamfer"}
+                "chamfer": mode == "Chamfer", "mode": mode}
+        if i in group_of:
+            item["group"] = group_of[i]
+        avoid = [at[j] for j in sorted(at) if j != i and row_name(rows[j], j) in avoid_names(row)]
+        if avoid:
+            item["avoid"] = avoid
+        if shape.get("deform"):
+            item["deform"] = {k: (list(v) if isinstance(v, (list, tuple)) else float(v))
+                              for k, v in shape["deform"].items()}
         for key in ("size", "radius", "height", "axis", "ew", "ns", "ring", "r0", "r1", "radii", "bevel", "shell", "inflate",
                     "closed", "array"):
             if key in shape:
@@ -1360,6 +1628,79 @@ def field_note(shapes, rows, used, resolution, points):
         out.append(item)
     check = zlib.crc32(np.ascontiguousarray(points, dtype=np.float32).tobytes())
     return json.dumps({"lo": lo.tolist(), "hi": hi.tolist(), "voxel": float(voxel), "check": check, "shapes": out})
+
+
+def avoid_names(row):
+    """The rows a row's Avoid names (comma-separated Names, as row_name gives them)."""
+    return {n.strip() for n in (row.get("avoid") or "").split(",") if n.strip()}
+
+
+def avoided_blend(shapes, rows, i, row, k, lo, voxel, a0, a1, notes=None):
+    """Row i's Blend on cells a0..a1: k, faded to nothing near the rows its Avoid names -- k times
+    clip(their distance / k, 0, 1), nothing inside them -- so it rounds onto the rest but meets
+    them sharp: a fin filleted onto a body and not into the seam crossing it. A number when it
+    avoids none."""
+    names = avoid_names(row)
+    if not names or k <= 0:
+        return k
+    near = None
+    for j, (shape, other) in enumerate(zip(shapes, rows)):
+        if j == i or shape is None or not other.get("on", True) or row_name(other, j) not in names:
+            continue
+        if shape["kind"] == "Mesh":
+            if notes is not None:
+                notes.append(f"{row_name(row, i)}: can't avoid {row_name(other, j)}, a mesh")
+            continue
+        d = finish(implicit_field(shape, lo, voxel, a0, a1), shape)
+        near = d if near is None else np.minimum(near, d)
+    if near is None:
+        return k
+    return (k * np.clip(near / k, 0.0, 1.0)).astype(np.float32)
+
+
+def note_shape(item):
+    """A shape of a field note's (field_note), as shape_field takes one."""
+    shape = {**item, "rot": np.asarray(item["rot"], dtype=np.float64).reshape(3, 3),
+             "t": np.asarray(item["t"], dtype=np.float64), "scale": np.asarray(item["scale"], dtype=np.float64)}
+    if "profile" in item:
+        shape["profile"] = np.asarray(item["profile"], dtype=np.float64).reshape(-1, 2)
+    if "ctrl" in item:
+        shape["ctrl"] = np.asarray(item["ctrl"], dtype=np.float64).reshape(-1, 3)
+    return shape
+
+
+def note_distance(note, points):
+    """The field a note (field_note, parsed) describes, at points (n, 3): what a renderer draws,
+    worked out from the note alone -- the reference for one."""
+    items = note["shapes"]
+    fields = [shape_field(note_shape(s), points) for s in items]
+
+    def joined(acc, j, d):
+        s = items[j]
+        k = float(s["blend"])
+        if s["op"] == "Extrude":
+            return acc - float(s.get("distance", 0.0)) * extrude_mask(d, k)
+        if s.get("avoid") and k > 0:
+            k = k * np.clip(np.min([fields[a] for a in s["avoid"]], axis=0) / k, 0.0, 1.0)
+        mode = s.get("mode") or ("Chamfer" if s.get("chamfer") else "Smooth")
+        return _MODES[mode][s["op"]](acc, d, k)
+
+    out = np.full(len(points), _FAR)
+    i = 0
+    while i < len(items):
+        if "group" not in items[i]:
+            out = joined(out, i, fields[i])
+            i += 1
+            continue
+        j = i + 1
+        while j < len(items) and items[j].get("group") == items[i]["group"]:
+            j += 1
+        group = fields[i]
+        for m in range(i + 1, j):
+            group = joined(group, m, fields[m])
+        out = joined(out, i, group)
+        i = j
+    return out
 
 
 def fuse(shapes, rows, resolution):
@@ -1386,24 +1727,20 @@ def fuse(shapes, rows, resolution):
     # needs the body's distance that far out, or the hips' fillet is cut off flat.
     blends = [max(float(r["blend"]), 0.0) + _push(r) if r.get("on", True) else 0.0 for r in rows]
     later = np.maximum.accumulate(blends[::-1])[::-1] if blends else []
-    for i, (shape, row) in enumerate(zip(shapes, rows)):
-        if not row.get("on", True):
-            continue
-        name = row_name(row, i)
+    whole = (np.zeros(3, int), np.asarray(dims))
+
+    def field(i, reach):
+        """(a0, a1, d): row i's distance on the cells it can change, or None when it is skipped."""
+        shape, row = shapes[i], rows[i]
         if shape is None:
-            notes.append(f"{name}: skipped, not a shape")
-            continue
-        if not started and row["op"] != "Add":
-            notes.append(f"{name}: skipped, nothing above to {row['op'].lower()}")
-            continue
-        k = max(float(row["blend"]), 0.0)
-        reach = float(later[i])
+            notes.append(f"{row_name(row, i)}: skipped, not a shape")
+            return None
         if shape["kind"] == "Mesh":
             grow = max(float(shape.get("inflate", 0.0)), 0.0) + max(float(shape.get("shell", 0.0)), 0.0)
             got = mesh_field(shape, lo, voxel, dims, reach=reach + grow + EXACT_BAND * voxel)
             if got is None:
-                notes.append(f"{name}: skipped, not closed (no inside)")
-                continue
+                notes.append(f"{row_name(row, i)}: skipped, not closed (no inside)")
+                return None
             a0, a1, d = got
         else:
             region = _region(shape, reach, lo, voxel, dims)
@@ -1411,25 +1748,64 @@ def fuse(shapes, rows, resolution):
             d = implicit_field(shape, lo, voxel, a0, a1, reach + 3 * voxel) if region is not None else None
         if d is not None and d.size:
             d = finish(d, shape)
+        return a0, a1, d
+
+    def join_in(target, i, row, a0, a1, d):
+        """Row i's distance d on cells a0..a1 joined into target by row's Op and Blend (faded by its Avoid)."""
+        k = max(float(row["blend"]), 0.0)
         sl = tuple(slice(int(x0), int(x1)) for x0, x1 in zip(a0, a1))
         if row["op"] == "Extrude":
             # The surface inside the region moves along its normal by Distance: out, or in
             # when negative. A distance field's normal step is a shift of its value.
             if d is not None and d.size:
-                volume[sl] -= np.float32(float(row.get("distance", 0.0))) * extrude_mask(d, k)
-            used.append(i)
-            continue
+                target[sl] -= np.float32(float(row.get("distance", 0.0))) * extrude_mask(d, k)
+            return
+        if d is not None and d.size:
+            k = avoided_blend(shapes, rows, i, row, k, lo, voxel, a0, a1, notes)
         join = join_of(row)
         if row["op"] == "Intersect":
             # Only where both are: everything outside this shape's reach goes.
-            kept = volume[sl].copy() if d is not None else None
-            volume.fill(_FAR)
+            kept = target[sl].copy() if d is not None else None
+            target.fill(_FAR)
             if d is not None and d.size:
-                volume[sl] = join(kept, d, k)
+                target[sl] = join(kept, d, k)
         elif d is not None and d.size:
-            volume[sl] = join(volume[sl], d, k)
-        started = True
-        used.append(i)
+            target[sl] = join(target[sl], d, k)
+
+    for run in runs(rows):
+        first = rows[run[0]]
+        if not started and first["op"] != "Add":
+            if shapes[run[0]] is not None:
+                notes.append(f"{row_name(first, run[0])}: skipped, nothing above to {first['op'].lower()}")
+            else:
+                notes.append(f"{row_name(first, run[0])}: skipped, not a shape")
+            continue
+        if len(run) == 1:
+            got = field(run[0], float(later[run[0]]))
+            if got is None:
+                continue
+            join_in(volume, run[0], first, *got)
+            started = True
+            used.append(run[0])
+            continue
+        # A group: its rows fused on their own first (its first row starts it), then joined to
+        # what is above as one, by its first row's Op, Blend, Blend Mode and Avoid.
+        group = np.full(tuple(dims), _FAR, dtype=np.float32)
+        begun = False
+        for i in run:
+            row = rows[i] if i != run[0] else {**first, "op": "Add", "blend": 0.0, "avoid": ""}
+            if not begun and row["op"] != "Add":
+                notes.append(f"{row_name(rows[i], i)}: skipped, nothing above in its group to {row['op'].lower()}")
+                continue
+            got = field(i, max(float(later[i]), blends[run[0]]))
+            if got is None:
+                continue
+            join_in(group, i, row, *got)
+            begun = begun or row["op"] != "Extrude"
+            used.append(i)
+        if begun:
+            join_in(volume, run[0], first, *whole, group)
+            started = True
     np.nan_to_num(volume, copy=False, nan=_FAR, posinf=_FAR, neginf=-_FAR)   # a degenerate shape: no surface of its own
     if not started or volume.min() >= 0 or volume.max() <= 0:
         return None, None, None, notes + ["no surface: everything is cut away"], used
@@ -1512,7 +1888,9 @@ def _defaults(node, form):
             "ew": 0.3, "ns": 0.3, "radius": {"Torus": 0.15, "Revolve": 0.03}.get(form, 0.1), "radius_end": 0.1,
             "curve": PROFILE if form == "Revolve" else CURVE,
             "bevel": 0.0, "shell": 0.0, "inflate": 0.0, "distance": 0.05, **{n: False for n in _MIRROR},
-            "count": 1, **{n: 0.0 for n in _STEP}, "turn": 0.0, "count2": 1, **{n: 0.0 for n in _STEP2}}
+            "count": 1, **{n: 0.0 for n in _STEP}, "turn": 0.0, "count2": 1, **{n: 0.0 for n in _STEP2},
+            "group": "", "avoid": "", "twist": 0.0, "bend": 0.0, "taper": 0.0, **{n: 0.0 for n in _ELONGATE},
+            "noise": 0.0, "noise_size": 0.1}
 
 
 def _out_path(node):
@@ -1570,7 +1948,10 @@ def shape_of(stage, row, out_path, cache, by_path):
         shape = row_shape(row)
     if shape is None:
         return None
+    spec = deform_of(row, shape) if shape["kind"] in FORMULA else None
     shape = bevel(shape, float(row["bevel"]))
+    if spec:
+        shape = {**shape, "deform": spec}
     shape = {**shape, "shell": max(float(row["shell"]), 0.0), "inflate": float(row["inflate"])}
     if shape["kind"] != "Mesh":   # a triangle mesh's mirror image would overlap it: not one closed mesh
         shape["mirror"] = [bool(row[n]) for n in _MIRROR]
@@ -1762,15 +2143,17 @@ def _write_mesh(stage, out_path, verts, faces, normals):
 
 
 def _row_label(row, i) -> str:
-    """A row in one line, for its folded header: '2  Sphere 2  Subtract  smooth 0.1'."""
-    text = f"{i}  {row_name(row, i)}  {row['op']}"
+    """A row in one line, for its folded header: '2  Sphere 2  Subtract  smooth 0.1', its Group
+    first in brackets when it has one: '3  [handle] Torus 3  Add'."""
+    group = (row.get("group") or "").strip()
+    text = f"{i}  {f'[{group}] ' if group else ''}{row_name(row, i)}  {row['op']}"
     if float(row["blend"]) > 0:
         text += f"  {row['blend_mode'].lower()} {float(row['blend']):.2g}"
     return text if row["on"] else text + "  (off)"
 
 
 #: What a row's folded label shows: only these are read to label it.
-_LABEL_COLUMNS = ("name", "form", "mesh", "on", "op", "blend", "blend_mode")
+_LABEL_COLUMNS = ("name", "form", "mesh", "on", "group", "op", "blend", "blend_mode")
 # Sculpts being labelled: a label set sends a change, which would label them again inside it.
 _LABELLING: set = set()
 
@@ -2121,6 +2504,10 @@ def main():
         chunk.Menu("form", "Form", menu_items=FORMS, default_value="Mesh",
                    tooltip="The shape. Mesh: the shape on the stage that Mesh names (found under Shapes)."),
         chunk.Checkbox("on", "On", default_value=True, tooltip="Off: left out, as if it were not there."),
+        chunk.LineEdit("group", "Group",
+                       tooltip="Rows one after another with the same Group are fused on their own first, then joined\n"
+                               "as one by the first's Op, Blend and Blend Mode: a handle (a cylinder and the torus\n"
+                               "blended onto it) subtracted as one, a hole with its countersink. Empty: none."),
         chunk.LineEdit("mesh", "Mesh", tooltip="Form Mesh: the shape on the stage this row joins in. Filled in from Shapes."),
         chunk.Menu("op", "Op", menu_items=OPS, default_value="Add",
                    tooltip="Add: joined on. Subtract: carved out of what is above.\n"
@@ -2130,7 +2517,11 @@ def main():
         chunk.Slider("blend", "Blend", default_value=0.1, min_value=0.0, max_value=2.0,
                      tooltip="How far the join is rounded: a fillet, a soft groove, a rounded cut. 0: sharp."),
         chunk.Menu("blend_mode", "Blend Mode", menu_items=BLEND_MODES, default_value="Smooth",
-                   tooltip="Smooth: a round fillet. Chamfer: a flat 45-degree cut."),
+                   tooltip="Smooth: a round fillet. Chamfer: a flat 45-degree cut.\n"
+                           "Groove: a round channel Blend wide cut along the seam where they meet (a panel line)."),
+        chunk.LineEdit("avoid", "Avoid",
+                       tooltip="Names of rows (comma-separated) this one's Blend keeps off: it rounds onto the rest\n"
+                               "but meets them sharp -- a fin filleted onto the body, not into the seam across it."),
     ]
     for names, default, lo, hi in ((_TRANSLATE, 0.0, -100.0, 100.0), (_ROTATE, 0.0, -180.0, 180.0),
                                    (_SCALE, 1.0, 0.0, 100.0)):
@@ -2178,6 +2569,24 @@ def main():
                      tooltip="Array: that row of copies this many times, Step 2 apart: a grid (tiles, keys, burners)."),
         *(chunk.Slider(n, f"Step 2 {n[-1].upper()}", default_value=0.0, min_value=-10.0, max_value=10.0,
                        tooltip="Array: how far each row of copies is from the last.") for n in _STEP2),
+        chunk.Slider("twist", "Twist", default_value=0.0, min_value=-720.0, max_value=720.0,
+                     tooltip="Deform: degrees the shape turns about its own Y axis from its bottom to its top\n"
+                             "(a twisted column, a drill bit, a horn)."),
+        chunk.Slider("bend", "Bend", default_value=0.0, min_value=-360.0, max_value=360.0,
+                     tooltip="Deform: degrees its Y axis curves through from bottom to top, towards its +X\n"
+                             "(negative: -X), about its middle: a bent pipe, a banana, a tusk."),
+        chunk.Slider("taper", "Taper", default_value=0.0, min_value=-1.0, max_value=1.0,
+                     tooltip="Deform: how much narrower its top is than its middle (and its bottom wider):\n"
+                             "0.5 halves the top. Negative: wider at the top."),
+        *(chunk.Slider(n, f"Elongate {n[-1].upper()}", default_value=0.0, min_value=0.0, max_value=10.0,
+                       tooltip="Deform: stretches the shape this much along its own axis without stretching\n"
+                               "its rounds: a sphere becomes a capsule, a bevelled cube keeps its bevel.")
+          for n in _ELONGATE),
+        chunk.Slider("noise", "Noise", default_value=0.0, min_value=0.0, max_value=0.5,
+                     tooltip="Deform: moves the surface in and out by up to this much, in smooth bumps:\n"
+                             "stone, bark, a cast or worn look. 0: none."),
+        chunk.Slider("noise_size", "Noise Size", default_value=0.1, min_value=0.001, max_value=5.0,
+                     tooltip="Deform: how big Noise's bumps are (finer ones on top, smaller and fainter)."),
     ]
     shapes.add_params(columns)
     shapes.size = 0
@@ -2237,7 +2646,10 @@ def config():
         the one being edited (Edit Shape, -1 the last) with its transform handle; click a
         shape on the mesh to edit it, and Name it (ear, mug). Each row has its Translate, Rotate, Scale (1: one unit
         across), Bevel (round edges), Thickness (hollow it), Inflate, Mirror X/Y/Z, and an
-        Array (Count, Step X/Y/Z, Turn about Y; Count 2, Step 2 X/Y/Z for a grid). A Curve is
+        Array (Count, Step X/Y/Z, Turn about Y; Count 2, Step 2 X/Y/Z for a grid), a Deform
+        (Twist, Bend, Taper, Elongate X/Y/Z, Noise and Noise Size), Blend Mode Smooth, Chamfer
+        or Groove (a channel along the seam), Avoid (rows its Blend keeps off) and Group (rows
+        with one Group fused first, then joined as one by the first's Op). A Curve is
         a tube along a Bezier (Curve: four points; Radius, Radius End). A Revolve spins a
         profile round Y (Curve: 'r,y' points; closed: solid, open: a wall Radius thick).
 
@@ -2245,7 +2657,11 @@ def config():
         "sz": 1.2, "ew": 0.3, "ns": 0.3}, {"form": "Sphere", "op": "Subtract", "ty": 0.5,
         "blend": 0.05}, {"form": "Curve", "curve": "0,0,0 0,1,0 1,1,0 1,2,0", "radius": 0.1,
         "mirror_x": true}, {"form": "Cube", "sx": 0.2, "sy": 0.03, "sz": 0.03, "count": 6,
-        "step_x": 0.6}, {"form": "Revolve", "curve": "0,0 0.4,0.05 0.5,0.3", "radius": 0.01}].
+        "step_x": 0.6}, {"form": "Revolve", "curve": "0,0 0.4,0.05 0.5,0.3", "radius": 0.01},
+        {"form": "Cylinder", "sx": 0.2, "sz": 0.2, "bend": 90, "twist": 45}, {"form": "Cube",
+        "group": "knob", "op": "Subtract"}, {"form": "Sphere", "group": "knob", "ty": 0.5},
+        {"form": "Cube", "blend_mode": "Groove", "blend": 0.02, "name": "lid"},
+        {"form": "Sphere", "blend": 0.1, "avoid": "lid"}].
 
         Shapes on the stage work too: Shape's Cube, Sphere, Cylinder, Cone and Capsule, a
         Superellipsoid, a Profile Solid (exact fields) or any closed mesh, under Shapes, come
