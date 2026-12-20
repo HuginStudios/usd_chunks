@@ -5,7 +5,11 @@ The quick way is the sculpt's own shapes: + Cube, + Sphere, + Superellipsoid, + 
 its own. Each row is the shape's Form, its Translate, Rotate and Scale (a Scale of 1 is a shape
 one unit across), how it joins (Op, Blend, Blend Mode: a smooth fillet or a flat chamfer), and
 what is done to it: Bevel rounds its edges, Thickness hollows it to a shell that deep, Inflate
-grows it, Mirror X/Y/Z adds its mirror image across the sculpt's own axes. A Curve is a tube
+grows it, Mirror X/Y/Z adds its mirror image across the sculpt's own axes. An Extrude row
+is a region, not a solid: where the surface above passes through its shape, the surface
+moves along its normal by Distance (out, or in when negative) -- a slab across a tube makes a
+ring that follows the tube, a box on a face a raised panel or a recess; Blend 0 gives a sharp
+step, more a soft one. A Curve is a tube
 along a cubic Bezier (Curve: its four points, in the shape's own frame), Radius at its start
 and Radius End at its end, or a radius on each point ('x,y,z,r') to swell and pinch it; a Torus's tube is Radius thick. The row being edited (Edit Shape,
 -1 the last) has a transform handle in the viewport; the part of the mesh each shape made
@@ -70,7 +74,7 @@ except ImportError:  # pragma: no cover - only on a machine without the wheels
 logger = logging.getLogger(f"usd_chunks.{__name__}")
 
 LIST = "shapes"
-OPS = ["Add", "Subtract", "Intersect"]
+OPS = ["Add", "Subtract", "Intersect", "Extrude"]
 DETAILS = ["Preview", "Final"]
 #: What a row is: a shape of the sculpt's own, or Mesh, a shape on the stage (the Shape column).
 FORMS = ["Mesh", "Cube", "Sphere", "Superellipsoid", "Cylinder", "Cone", "Torus", "Curve"]
@@ -81,7 +85,7 @@ _ROTATE = ("rx", "ry", "rz")
 _SCALE = ("sx", "sy", "sz")
 _MIRROR = ("mirror_x", "mirror_y", "mirror_z")
 _COLUMNS = ("name", "form", "on", "material", "color", "mesh", "op", "blend", "blend_mode", *_TRANSLATE, *_ROTATE, *_SCALE,
-            "ew", "ns", "radius", "radius_end", "curve", "bevel", "shell", "inflate", *_MIRROR)
+            "ew", "ns", "radius", "radius_end", "curve", "bevel", "shell", "inflate", "distance", *_MIRROR)
 #: How the parts' materials come out: face subsets of the one mesh, or a mesh each.
 PARTS = ["Subsets", "Meshes"]
 #: The subsets' family: what UsdShade binds a material to a subset by.
@@ -177,6 +181,21 @@ def chamfer_subtract(a, b, k):
 
 _JOIN = {"Add": smooth_union, "Subtract": smooth_subtract, "Intersect": smooth_intersect}
 _CHAMFER = {"Add": chamfer_union, "Subtract": chamfer_subtract, "Intersect": chamfer_intersect}
+
+
+def extrude_mask(d, k):
+    """How much of an Extrude's Distance a cell takes, from the region shape's distance d: all
+    inside, none outside, a hard step at its surface (Blend 0: the surface pushed out or in
+    there stands up as a sharp wall), or eased over k across it."""
+    if k <= 0:
+        return (d <= 0).astype(np.float32)
+    t = np.clip(0.5 - d / k, 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _push(row):
+    """How far an Extrude row can move the surface (its Distance's size); 0 for any other op."""
+    return abs(float(row.get("distance", 0.0))) if row["op"] == "Extrude" and row.get("on", True) else 0.0
 
 
 def join_of(row):
@@ -1040,7 +1059,8 @@ def _extent(shapes, rows):
     intersected last with a whole car's silhouettes gets cells round the lamp only."""
     lo = hi = None
     for shape, row in zip(shapes, rows):
-        if shape is None or not row.get("on", True) or row["op"] == "Subtract" or (lo is None and row["op"] != "Add"):
+        if (shape is None or not row.get("on", True) or row["op"] in ("Subtract", "Extrude")
+                or (lo is None and row["op"] != "Add")):
             continue
         b_lo, b_hi = shape_bounds(shape)
         if row["op"] == "Add":
@@ -1059,7 +1079,7 @@ def grid_of(shapes, rows, resolution):
     lo, hi = _extent(shapes, rows)
     if lo is None:
         return None
-    blend = max((max(float(r["blend"]), 0.0) for r in rows), default=0.0)
+    blend = max((max(float(r["blend"]), 0.0) + _push(r) for r in rows), default=0.0)
     size = float((hi - lo).max()) or 1.0
     voxel = size / max(int(resolution), 4)
     lo = lo - blend - 3 * voxel
@@ -1089,7 +1109,7 @@ def field_note(shapes, rows, used, resolution, points):
     see mirrored); less inflate; shell (max(d, -d - shell)), see finish.
     """
     picked = [(shapes[i], rows[i]) for i in used]
-    if not picked or any(s is None or s["kind"] not in FORMULA for s, _ in picked):
+    if not picked or any(s is None or s["kind"] not in FORMULA or r["op"] == "Extrude" for s, r in picked):
         return None
     grid = grid_of(shapes, rows, resolution)
     if grid is None:
@@ -1135,7 +1155,7 @@ def fuse(shapes, rows, resolution):
     # How far out a shape's field must be true: its own Blend, and the widest of the rows
     # below it, which round onto what is there by theirs -- a body blended into wide hips
     # needs the body's distance that far out, or the hips' fillet is cut off flat.
-    blends = [max(float(r["blend"]), 0.0) if r.get("on", True) else 0.0 for r in rows]
+    blends = [max(float(r["blend"]), 0.0) + _push(r) if r.get("on", True) else 0.0 for r in rows]
     later = np.maximum.accumulate(blends[::-1])[::-1] if blends else []
     for i, (shape, row) in enumerate(zip(shapes, rows)):
         if not row.get("on", True):
@@ -1163,6 +1183,13 @@ def fuse(shapes, rows, resolution):
         if d is not None and d.size:
             d = finish(d, shape)
         sl = tuple(slice(int(x0), int(x1)) for x0, x1 in zip(a0, a1))
+        if row["op"] == "Extrude":
+            # The surface inside the region moves along its normal by Distance: out, or in
+            # when negative. A distance field's normal step is a shift of its value.
+            if d is not None and d.size:
+                volume[sl] -= np.float32(float(row.get("distance", 0.0))) * extrude_mask(d, k)
+            used.append(i)
+            continue
         join = join_of(row)
         if row["op"] == "Intersect":
             # Only where both are: everything outside this shape's reach goes.
@@ -1249,7 +1276,7 @@ def _defaults(node, form):
     return {"name": "", "form": form, "on": True, "material": "", "color": DEFAULT_COLOR, "mesh": "", "op": "Add", "blend": float(node.get_param("blend").value),
             "blend_mode": "Smooth", **{n: 0.0 for n in (*_TRANSLATE, *_ROTATE)}, **{n: 1.0 for n in _SCALE},
             "ew": 0.3, "ns": 0.3, "radius": 0.15 if form == "Torus" else 0.1, "radius_end": 0.1, "curve": CURVE,
-            "bevel": 0.0, "shell": 0.0, "inflate": 0.0, **{n: False for n in _MIRROR}}
+            "bevel": 0.0, "shell": 0.0, "inflate": 0.0, "distance": 0.05, **{n: False for n in _MIRROR}}
 
 
 def _out_path(node):
@@ -1370,6 +1397,8 @@ def dress(shapes, rows, verts, faces):
     for i, (shape, row) in enumerate(zip(shapes, rows)):
         if shape is None or not row.get("on", True) or not _dressed(row):
             continue
+        if row["op"] == "Extrude":
+            continue                            # painted over the rest below
         d = shape_field(shape, middles)
         key = _look(row) if row["op"] == "Add" else ("cut", i)
         if key in looks:
@@ -1380,6 +1409,9 @@ def dress(shapes, rows, verts, faces):
     if looks:
         firsts = np.array([v[0] for v in looks.values()])
         out = firsts[np.argmin(np.abs(np.stack([v[1] for v in looks.values()])), axis=0)]
+    for i, (shape, row) in enumerate(zip(shapes, rows)):
+        if shape is not None and row.get("on", True) and row["op"] == "Extrude" and _dressed(row):
+            out[shape_field(shape, middles) <= max(float(row["blend"]), 0.0) / 2 + 1e-6] = i
     return out
 
 
@@ -1750,7 +1782,9 @@ def main():
         chunk.LineEdit("mesh", "Mesh", tooltip="Form Mesh: the shape on the stage this row joins in. Filled in from Shapes."),
         chunk.Menu("op", "Op", menu_items=OPS, default_value="Add",
                    tooltip="Add: joined on. Subtract: carved out of what is above.\n"
-                           "Intersect: only where it and what is above both are."),
+                           "Intersect: only where it and what is above both are.\n"
+                           "Extrude: a region: the surface above, where it is inside this shape, moves along\n"
+                           "its normal by Distance (out; in when negative). Blend 0 gives a sharp step."),
         chunk.Slider("blend", "Blend", default_value=0.1, min_value=0.0, max_value=2.0,
                      tooltip="How far the join is rounded: a fillet, a soft groove, a rounded cut. 0: sharp."),
         chunk.Menu("blend_mode", "Blend Mode", menu_items=BLEND_MODES, default_value="Smooth",
@@ -1780,6 +1814,9 @@ def main():
                              "Subtract a shape from it to see in."),
         chunk.Slider("inflate", "Inflate", default_value=0.0, min_value=-1.0, max_value=1.0,
                      tooltip="Grows the shape by this distance all round (negative shrinks it)."),
+        chunk.Slider("distance", "Distance", default_value=0.05, min_value=-1.0, max_value=1.0,
+                     tooltip="Extrude: how far the surface inside this shape moves along its normal\n"
+                             "(negative: in, a groove). Blend eases the step at the shape's edge."),
         *(chunk.Checkbox(n, f"Mirror {n[-1].upper()}", default_value=False,
                          tooltip="Also its mirror image across the sculpt's own axis (its middle plane).")
           for n in _MIRROR),

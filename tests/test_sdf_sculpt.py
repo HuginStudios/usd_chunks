@@ -684,3 +684,22 @@ def test_a_round_cone_is_two_balls_and_the_cone_tangent_to_both():
     v = point[0] - t0
     side = np.linalg.norm(v - (v @ u) * u)
     assert m.sdf_round_cone(point, a, b, 0.4, 0.05)[0] == pytest.approx(side, abs=1e-9)
+
+
+def test_an_extrude_region_moves_the_surface_inside_it_out_or_in(scene):
+    # A long rod up Y; a thin slab across its middle pushes a sharp ring out, one lower presses a groove in.
+    rod = _row_of("Cylinder", sx=0.4, sy=2.0, sz=0.4)
+    ring = _row_of("Cube", op="Extrude", distance=0.1, sx=1.0, sy=0.1, sz=1.0)
+    groove = _row_of("Cube", op="Extrude", distance=-0.05, ty=-0.5, sx=1.0, sy=0.1, sz=1.0)
+    _own(scene, [rod, ring, groove], resolution=160)
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    assert _is_closed(tris)
+    across = np.hypot(pts[:, 0], pts[:, 2])
+
+    def at(y):
+        return across[np.abs(pts[:, 1] - y) < 0.01].max()
+
+    assert at(0.0) == pytest.approx(0.3, abs=0.01)           # the ring: 0.2 + 0.1
+    assert at(-0.5) == pytest.approx(0.15, abs=0.01)         # the groove: 0.2 - 0.05
+    assert at(0.5) == pytest.approx(0.2, abs=0.01)           # the rod as it was
+    assert at(0.08) == pytest.approx(0.2, abs=0.01)          # sharp: the ring stops at the slab
