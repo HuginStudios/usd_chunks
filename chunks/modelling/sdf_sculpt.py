@@ -1254,8 +1254,10 @@ def _cell(node, name, i):
     return _rows(node).get_indexed_param(name, i)
 
 
-def _row(node, i):
-    return {n: _cell(node, n, i).value for n in _COLUMNS}
+def _row(node, i, names=_COLUMNS, rows=None):
+    """Row i's cells by name (only `names`): the list looked up once, not once a cell."""
+    rows = _rows(node) if rows is None else rows
+    return {n: rows.get_indexed_param(n, i).value for n in names}
 
 
 def _set_row(node, i, values):
@@ -1521,16 +1523,24 @@ def _row_label(row, i) -> str:
     return text if row["on"] else text + "  (off)"
 
 
+#: What a row's folded label shows: only these are read to label it.
+_LABEL_COLUMNS = ("name", "form", "mesh", "on", "op", "blend", "blend_mode")
+# Sculpts being labelled: a label set sends a change, which would label them again inside it.
+_LABELLING: set = set()
+
+
 def _label_rows(node) -> None:
-    rows = _rows(node)
-    for i, group in enumerate(getattr(rows, "proxy_params", ())[: rows.size]):
-        label = _row_label(_row(node, i), i)
-        if group.label != label:
-            group.label = label
-
-
-def _relabel(owner, notice, sender):
-    _label_rows(owner)
+    if id(node) in _LABELLING:
+        return
+    _LABELLING.add(id(node))
+    try:
+        rows = _rows(node)
+        for i, group in enumerate(getattr(rows, "proxy_params", ())[: rows.size]):
+            label = _row_label(_row(node, i, _LABEL_COLUMNS, rows), i)
+            if group.label != label:
+                group.label = label
+    finally:
+        _LABELLING.discard(id(node))
 
 
 def execute(node: chunk.Chunk) -> None:
@@ -1859,7 +1869,9 @@ def main():
     for form, button in buttons.items():
         chunk_api.add_callback(_ADD[form], sender=button)
     chunk_api.add_callback(_remove_shape, sender=remove)
-    chunk_api.add_callback(_relabel, sender=shapes, notice_alias=chunk.ChunkNoticeAlias.GROUP_CHANGED)
+    # No relabel on each change of the list: the cook every change brings labels the rows once
+    # (execute), where a callback per cell set relabelled every row each time -- a script
+    # writing 69 rows spent 90 s there.
     chunk_api.add_callback(_drag_started, notice_alias=chunk.ChunkNoticeAlias.GIZMO_START)
     chunk_api.add_callback(_drag_finished, notice_alias=chunk.ChunkNoticeAlias.GIZMO_STOP)
     return chunk_api
