@@ -1878,6 +1878,10 @@ class _Blocks:
         ids = self.lookup[i0[0]:i1[0] + 1, i0[1]:i1[1] + 1, i0[2]:i1[2] + 1].ravel()
         return np.sort(ids[ids >= 0])
 
+    def centres(self, ids):
+        """The middles of blocks ids."""
+        return self.lo + (self.blocks[ids] + 0.5) * self.size
+
     def points(self, ids):
         """The grid points of blocks ids, (len(ids) * (B+1)^3, 3): from whole-numbered indices, so a
         point two blocks share is the same number in both."""
@@ -1906,6 +1910,8 @@ def _blocks_field(shape, grid, ids, pad):
         return d
     grow = pad + float(shape.get("bevel", 0.0)) + max(float(shape.get("inflate", 0.0)), 0.0) \
         + max(float(shape.get("shell", 0.0)), 0.0)
+    half = np.sqrt(3.0) * grid.size / 2.0
+    noise = 3.0 * float(shape.get("deform", {}).get("noise", 0.0))     # noise is not a distance's slope
     for one in copies(shape):
         b_lo, b_hi = _bounds_one(one)
         pos = _subset(ids, grid.near(b_lo - grow, b_hi + grow))
@@ -1913,6 +1919,17 @@ def _blocks_field(shape, grid, ids, pad):
             continue
         formula, order = _implicit_local(one)
         rot, t = one["rot"].T, one["t"]
+        # First at each block's middle: a block farther from the copy than its half diagonal and
+        # the reach has every point that far out (or in) too -- a distance changes no faster than
+        # the way moved -- and no join below can tell it from its true distance there, so it
+        # takes the middle's. Only the blocks near the copy are worked out point by point: a
+        # frame tube's box holds the wheels' blocks too.
+        middles = (grid.centres(ids[pos]) - t) @ rot
+        at_middle = np.asarray(formula(middles[:, order]), dtype=np.float32)
+        far = np.abs(at_middle) > half + grow + noise
+        if far.any():
+            d[pos[far]] = np.minimum(d[pos[far]], at_middle[far, None])
+        pos = pos[~far]
         for s0 in range(0, len(pos), _BLOCK_BATCH):
             part = pos[s0:s0 + _BLOCK_BATCH]
             q = (grid.points(ids[part]) - t) @ rot
@@ -2305,19 +2322,27 @@ class _Buckets:
         self.keys = key[self.order]
 
     def within(self, box_lo, box_hi):
-        """The indices of the points in cubes the box touches (a few more than in the box)."""
+        """(cubes, starts, ends): the cubes the box touches that hold points (their middles),
+        and where their points are in `order`."""
         i0 = np.maximum(np.floor((np.asarray(box_lo) - self.lo) / self.size).astype(np.int64), 0)
         i1 = np.minimum(np.floor((np.asarray(box_hi) - self.lo) / self.size).astype(np.int64), self.dims - 1)
+        none = np.zeros((0, 3)), np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
         if np.any(i1 < i0):
-            return np.zeros(0, dtype=np.int64)
-        x, y = np.meshgrid(np.arange(i0[0], i1[0] + 1), np.arange(i0[1], i1[1] + 1), indexing="ij")
-        start = ((x * self.dims[1] + y) * self.dims[2] + i0[2]).ravel()
-        a = np.searchsorted(self.keys, start)
-        b = np.searchsorted(self.keys, start + (i1[2] - i0[2]) + 1)
+            return none
+        grid = np.stack(np.meshgrid(*(np.arange(a, b + 1) for a, b in zip(i0, i1)), indexing="ij"), -1).reshape(-1, 3)
+        key = (grid[:, 0] * self.dims[1] + grid[:, 1]) * self.dims[2] + grid[:, 2]
+        a = np.searchsorted(self.keys, key)
+        b = np.searchsorted(self.keys, key, side="right")
         keep = b > a
         if not keep.any():
+            return none
+        return self.lo + (grid[keep] + 0.5) * self.size, a[keep], b[keep]
+
+    def take(self, starts, ends):
+        """The indices of the points from `starts` to `ends` in `order`."""
+        if not len(starts):
             return np.zeros(0, dtype=np.int64)
-        return np.concatenate([self.order[s:e] for s, e in zip(a[keep], b[keep])])
+        return np.concatenate([self.order[s:e] for s, e in zip(starts, ends)])
 
 
 def shape_field(shape, points, pad=None, buckets=None):
@@ -2330,7 +2355,7 @@ def shape_field(shape, points, pad=None, buckets=None):
     if shape["kind"] == "Mesh":
         return cKDTree(shape["points"]).query(points)[0] - float(shape.get("inflate", 0.0))
     every = copies(shape)
-    if pad is None or len(every) == 1:
+    if pad is None:
         best = None
         for one in every:
             formula, order = _implicit_local(one)
@@ -2342,14 +2367,26 @@ def shape_field(shape, points, pad=None, buckets=None):
     grow = pad + float(shape.get("bevel", 0.0)) + abs(float(shape.get("inflate", 0.0))) \
         + max(float(shape.get("shell", 0.0)), 0.0)
     best = np.full(len(points), _FAR, dtype=np.float64)
+    half = np.sqrt(3.0) * buckets.size / 2.0
+    noise = 3.0 * float(shape.get("deform", {}).get("noise", 0.0))
     for one in every:
         b_lo, b_hi = _bounds_one(one)
-        idx = buckets.within(b_lo - grow, b_hi + grow)
-        if not len(idx):
+        cubes, starts, ends = buckets.within(b_lo - grow, b_hi + grow)
+        if not len(cubes):
             continue
         formula, order = _implicit_local(one)
-        d = formula(((points[idx] - one["t"]) @ one["rot"].T)[:, order])
-        best[idx] = np.minimum(best[idx], d)
+        rot, t = one["rot"].T, one["t"]
+        # A cube far from the copy: its points take its middle's distance (see _blocks_field).
+        at_middle = formula(((cubes - t) @ rot)[:, order])
+        far = np.abs(at_middle) > half + grow + noise
+        if far.any():
+            idx = buckets.take(starts[far], ends[far])
+            fill = np.repeat(at_middle[far], ends[far] - starts[far])
+            best[idx] = np.minimum(best[idx], fill)
+        idx = buckets.take(starts[~far], ends[~far])
+        if len(idx):
+            d = formula(((points[idx] - t) @ rot)[:, order])
+            best[idx] = np.minimum(best[idx], d)
     return finish(best, shape)
 
 
