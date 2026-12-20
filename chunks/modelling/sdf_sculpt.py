@@ -6,7 +6,7 @@ its own. Each row is the shape's Form, its Translate, Rotate and Scale (a Scale 
 one unit across), how it joins (Op, Blend, Blend Mode: a smooth fillet or a flat chamfer), and
 what is done to it: Bevel rounds its edges, Thickness hollows it to a shell that deep, Inflate
 grows it, Mirror X/Y/Z adds its mirror image across the sculpt's own axes, and an Array
-(Count copies Step apart, each turned Turn degrees about the sculpt's Y axis; Count 2 rows of
+(Count copies Step apart, each turned Turn degrees about Turn Axis through Pivot; Count 2 rows of
 those Step 2 apart) repeats it: pulls along a cabinet, a ring of legs, a grid of tiles, one
 row each. Deform bends the shape itself, along its own Y axis: Twist and Bend (degrees over its
 height), Taper (its top narrower), Elongate X/Y/Z (stretched, its rounds kept) and Noise (bumps
@@ -99,7 +99,10 @@ _SCALE = ("sx", "sy", "sz")
 _MIRROR = ("mirror_x", "mirror_y", "mirror_z")
 _STEP = ("step_x", "step_y", "step_z")
 _STEP2 = ("step2_x", "step2_y", "step2_z")
-_ARRAY = ("count", *_STEP, "turn", "count2", *_STEP2)
+_PIVOT = ("pivot_x", "pivot_y", "pivot_z")
+_ARRAY = ("count", *_STEP, "turn", "turn_axis", *_PIVOT, "count2", *_STEP2)
+#: The axes an Array's Turn can spin its copies about.
+TURN_AXES = ["X", "Y", "Z"]
 _ELONGATE = ("elongate_x", "elongate_y", "elongate_z")
 _DEFORM = ("twist", "bend", "taper", *_ELONGATE, "noise", "noise_size")
 _COLUMNS = ("name", "form", "on", "group", "material", "color", "mesh", "op", "blend", "blend_mode", "avoid",
@@ -767,29 +770,39 @@ def bevel(shape, amount):
     return {**shape, "scale": np.asarray(shape["scale"], dtype=np.float64) * factor, "bevel": float(amount)}
 
 
-def _turn_y(degrees):
-    """A turn about the sculpt's Y axis, as a 3x3 for row vectors (p @ m)."""
+def _turn(degrees, axis="Y"):
+    """A right-handed turn about the sculpt's X, Y or Z axis, as a 3x3 for row vectors (p @ m)."""
     a = np.radians(degrees)
     c, s = np.cos(a), np.sin(a)
+    if axis == "X":
+        return np.array([[1.0, 0.0, 0.0], [0.0, c, s], [0.0, -s, c]])
+    if axis == "Z":
+        return np.array([[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]])
     return np.array([[c, 0.0, -s], [0.0, 1.0, 0.0], [s, 0.0, c]])
+
+
+def _turn_y(degrees):
+    """A turn about the sculpt's Y axis (_turn)."""
+    return _turn(degrees, "Y")
 
 
 def arrayed(shape):
     """The shape and its Array's copies: Count along Step, each turned Turn degrees more about
-    the sculpt's Y axis (moved, then turned: a ring, a spiral), and that row Count 2 times
-    along Step 2 (a grid)."""
+    the axis Turn Axis names (X, Y or Z: the sculpt's), through Pivot (moved, then turned: a ring,
+    a spiral, spokes round a hub), and that row Count 2 times along Step 2 (a grid)."""
     spec = shape.get("array")
     if not spec:
         return [shape]
     out = []
     step, step2 = np.asarray(spec["step"], dtype=np.float64), np.asarray(spec["step2"], dtype=np.float64)
+    pivot = np.asarray(spec.get("pivot", (0.0, 0.0, 0.0)), dtype=np.float64)
     for j in range(spec["count2"]):
         for i in range(spec["count"]):
-            m = _turn_y(i * spec["turn"])
+            m = _turn(i * spec["turn"], spec.get("axis", "Y"))
             off = i * step + j * step2
-            copy = {**shape, "rot": shape["rot"] @ m, "t": (shape["t"] + off) @ m}
+            copy = {**shape, "rot": shape["rot"] @ m, "t": (shape["t"] + off - pivot) @ m + pivot}
             if "points" in shape:
-                copy["points"] = (shape["points"] + off) @ m
+                copy["points"] = (shape["points"] + off - pivot) @ m + pivot
             out.append(copy)
     return out
 
@@ -1571,7 +1584,8 @@ def field_note(shapes, rows, used, resolution, points):
     cone, sdf_round_cone), sdf_revolve (profile: (r, y) pairs, already smoothed; closed: the
     solid it bounds, else a wall radius round it; scaled unevenly a bound, as a torus), a
     round's radius scaled by its mean (_implicit_local). Then, when there: less
-    bevel; array (count, step, turn, count2, step2: the nearest of its copies, see arrayed),
+    bevel; array (count, step, turn, axis, pivot, count2, step2: the nearest of its copies, see
+    arrayed; turns right-handed about the sculpt's axis named, through pivot),
     and of those mirror (per axis: the nearest of it and its reflections across the sculpt's
     axes, see mirrored); less inflate; shell (max(d, -d - shell)), see finish. An Extrude shape
     is a region: the field so far less distance * extrude_mask(its d, blend), not a join.
@@ -1896,7 +1910,8 @@ def _defaults(node, form):
             "ew": 0.3, "ns": 0.3, "radius": {"Torus": 0.15, "Revolve": 0.03}.get(form, 0.1), "radius_end": 0.1,
             "curve": PROFILE if form == "Revolve" else CURVE,
             "bevel": 0.0, "shell": 0.0, "inflate": 0.0, "distance": 0.05, **{n: False for n in _MIRROR},
-            "count": 1, **{n: 0.0 for n in _STEP}, "turn": 0.0, "count2": 1, **{n: 0.0 for n in _STEP2},
+            "count": 1, **{n: 0.0 for n in _STEP}, "turn": 0.0, "turn_axis": "Y", **{n: 0.0 for n in _PIVOT},
+            "count2": 1, **{n: 0.0 for n in _STEP2},
             "group": "", "avoid": "", "twist": 0.0, "bend": 0.0, "taper": 0.0, **{n: 0.0 for n in _ELONGATE},
             "noise": 0.0, "noise_size": 0.1}
 
@@ -1977,7 +1992,9 @@ def array_of(row):
     if count * count2 > MAX_COPIES:
         count2 = max(MAX_COPIES // count, 1)
         count = min(count, MAX_COPIES)
+    axis = row.get("turn_axis") if row.get("turn_axis") in TURN_AXES else "Y"
     return {"count": count, "step": [float(row.get(n, 0.0)) for n in _STEP], "turn": float(row.get("turn", 0.0)),
+            "axis": axis, "pivot": [float(row.get(n, 0.0) or 0.0) for n in _PIVOT],
             "count2": count2, "step2": [float(row.get(n, 0.0)) for n in _STEP2]}
 
 
@@ -2567,12 +2584,18 @@ def main():
           for n in _MIRROR),
         chunk.Slider("count", "Count", default_value=1, min_value=1, max_value=64, is_int=True,
                      tooltip="Array: this many copies of the shape, each Step on from the last (and turned Turn\n"
-                             "about the sculpt's Y axis): door pulls, knobs, slats, a ring of legs. 1: just it."),
+                             "about Turn Axis through Pivot): door pulls, knobs, slats, a ring of legs, spokes. 1: just it."),
         *(chunk.Slider(n, f"Step {n[-1].upper()}", default_value=0.0, min_value=-10.0, max_value=10.0,
                        tooltip="Array: how far each copy is from the last, in the sculpt's space.") for n in _STEP),
+        chunk.Menu("turn_axis", "Turn Axis", menu_items=TURN_AXES, default_value="Y",
+                   tooltip="Array: the sculpt's axis Turn spins the copies about (through Pivot): Y for a ring\n"
+                           "of legs standing up, Z for spokes in a wheel facing you, X for one facing sideways."),
+        *(chunk.Slider(n, f"Pivot {n[-1].upper()}", default_value=0.0, min_value=-100.0, max_value=100.0,
+                       tooltip="Array: the point Turn spins the copies round, in the sculpt's space (a wheel's hub).")
+          for n in _PIVOT),
         chunk.Slider("turn", "Turn", default_value=0.0, min_value=-180.0, max_value=180.0,
-                     tooltip="Array: degrees each copy is turned on from the last, about the sculpt's Y axis\n"
-                             "(its middle): 4 copies at 90 make a ring. With a Step too, a spiral."),
+                     tooltip="Array: degrees each copy is turned on from the last, about Turn Axis through\n"
+                             "Pivot: 4 copies at 90 make a ring. With a Step too, a spiral."),
         chunk.Slider("count2", "Count 2", default_value=1, min_value=1, max_value=64, is_int=True,
                      tooltip="Array: that row of copies this many times, Step 2 apart: a grid (tiles, keys, burners)."),
         *(chunk.Slider(n, f"Step 2 {n[-1].upper()}", default_value=0.0, min_value=-10.0, max_value=10.0,
@@ -2654,7 +2677,8 @@ def config():
         the one being edited (Edit Shape, -1 the last) with its transform handle; click a
         shape on the mesh to edit it, and Name it (ear, mug). Each row has its Translate, Rotate, Scale (1: one unit
         across), Bevel (round edges), Thickness (hollow it), Inflate, Mirror X/Y/Z, and an
-        Array (Count, Step X/Y/Z, Turn about Y; Count 2, Step 2 X/Y/Z for a grid), a Deform
+        Array (Count, Step X/Y/Z, Turn about Turn Axis through Pivot X/Y/Z; Count 2, Step 2 X/Y/Z
+        for a grid), a Deform
         (Twist, Bend, Taper, Elongate X/Y/Z, Noise and Noise Size), Blend Mode Smooth, Chamfer
         or Groove (a channel along the seam), Avoid (rows its Blend keeps off) and Group (rows
         with one Group fused first, then joined as one by the first's Op). A Curve is

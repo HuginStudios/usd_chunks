@@ -996,3 +996,26 @@ def test_the_field_note_carries_deforms_grooves_avoids_and_groups(scene):
     assert shapes[3]["group"] == shapes[4]["group"] and "group" not in shapes[2]
     pts, _tris = _points(stage, "/sculpt")
     assert np.abs(m.note_distance(note, pts)).max() < note["voxel"]
+
+
+def test_an_array_turns_about_the_axis_and_pivot_it_names(scene):
+    # Spokes in a wheel facing +Z, its hub at (1, 2, 0): a thin box from the hub out, 8 round Z.
+    spoke = _row_of("Cube", tx=1.25, ty=2.0, sx=0.5, sy=0.04, sz=0.04, count=8, turn=45.0, turn_axis="Z",
+                    pivot_x=1.0, pivot_y=2.0)
+    _own(scene, [spoke], resolution=128)
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    assert _is_closed(tris)
+    assert pts.min(axis=0) == pytest.approx([0.5, 1.5, -0.02], abs=0.02)
+    assert pts.max(axis=0) == pytest.approx([1.5, 2.5, 0.02], abs=0.02)
+    note = _note(scene.get_stage())
+    assert note["shapes"][0]["array"]["axis"] == "Z" and note["shapes"][0]["array"]["pivot"] == [1.0, 2.0, 0.0]
+    assert np.abs(_sculpt_module().note_distance(note, pts)).max() < note["voxel"]
+
+
+def test_a_turn_about_x_through_its_pivot(scene):
+    m = _sculpt_module()
+    shape = {"kind": "Sphere", "rot": np.eye(3), "t": np.array([0.0, 1.0, 0.0]), "scale": np.ones(3), "radius": 0.1,
+             "array": {"count": 4, "step": [0, 0, 0], "turn": 90.0, "axis": "X", "pivot": [0.0, 0.0, 0.0],
+                       "count2": 1, "step2": [0, 0, 0]}}
+    ts = np.array([c["t"] for c in m.arrayed(shape)])
+    assert ts == pytest.approx(np.array([[0, 1, 0], [0, 0, 1], [0, -1, 0], [0, 0, -1]]), abs=1e-9)
