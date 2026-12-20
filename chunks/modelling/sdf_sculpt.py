@@ -536,6 +536,13 @@ def _length(v):
     return np.sqrt(np.einsum("...i,...i->...", v, v))
 
 
+def _turned(q, m):
+    """q @ m for rows of points and a 3x3, without BLAS: the fuse's threads all work out shapes'
+    fields at once, and OpenBLAS's own threads can deadlock when several call its matrix product
+    together (on Windows: the cook waits forever)."""
+    return q[..., 0:1] * m[0] + q[..., 1:2] * m[1] + q[..., 2:3] * m[2]
+
+
 def sdf_sphere(q, radii):
     if np.allclose(radii, radii[0]):
         return _length(q) - radii[0]
@@ -652,7 +659,7 @@ def sdf_round_cone(q, a, b, ra, rb):
     if l2 < 1e-30 or a2 <= 0.0:              # no cone between: the bigger ball (or both)
         return np.minimum(_length(pa) - ra, _length(q - b) - rb)
     il2 = 1.0 / l2
-    y = pa @ ba
+    y = np.einsum("ij,j->i", pa, ba)                # not @: BLAS (see _turned)
     z = y - l2
     w = pa * l2 - y[:, None] * ba
     x2 = np.einsum("ij,ij->i", w, w)
@@ -769,7 +776,10 @@ def smooth_profile(pts, closed, steps=PROFILE_STEPS):
     return line
 
 
-PROFILE_BIN = 1024
+#: Points a profile_distance bin holds, about: a small bin measures only the edges near it.
+PROFILE_BIN = 64
+#: (point, edge) pairs profile_distance measures at once: small enough to stay in the cache.
+PROFILE_PAIRS = 1 << 16
 
 
 def profile_distance(p, line, closed, axis=True):
@@ -817,7 +827,7 @@ def profile_distance(p, line, closed, axis=True):
     h_at = np.zeros(n)
     # Every (point, candidate edge) pair measured at once, in blocks of points, each point's nearest kept.
     count = per_bin[which]
-    step = max(1, _BATCH // max(int(count.max(initial=1)), 1))
+    step = max(1, PROFILE_PAIRS // max(int(count.max(initial=1)), 1))
     for s0 in range(0, n, step):
         pts = np.arange(s0, min(s0 + step, n))
         c = count[pts]
@@ -1081,9 +1091,9 @@ def arrayed(shape):
         for i in range(spec["count"]):
             m = _turn(i * spec["turn"], spec.get("axis", "Y"))
             off = i * step + j * step2
-            copy = {**shape, "rot": shape["rot"] @ m, "t": (shape["t"] + off - pivot) @ m + pivot}
+            copy = {**shape, "rot": _turned(shape["rot"], m), "t": _turned(shape["t"] + off - pivot, m) + pivot}
             if "points" in shape:
-                copy["points"] = (shape["points"] + off - pivot) @ m + pivot
+                copy["points"] = _turned(shape["points"] + off - pivot, m) + pivot
             out.append(copy)
     return out
 
@@ -1284,7 +1294,7 @@ def _bounds_one(shape):
         return shape["points"].min(axis=0), shape["points"].max(axis=0)
     lo, hi = _local_box(shape)
     corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
-    placed = corners @ shape["rot"] + shape["t"]
+    placed = _turned(corners, shape["rot"]) + shape["t"]
     return placed.min(axis=0), placed.max(axis=0)
 
 
@@ -1529,7 +1539,7 @@ BLOCK = 4
 
 
 def _at(shape, formula, order, pts):
-    return formula(((pts - shape["t"]) @ shape["rot"].T)[:, order])
+    return formula(_turned(pts - shape["t"], shape["rot"].T)[:, order])
 
 
 def _banded(shape, lo, voxel, a0, a1, band):
@@ -1579,7 +1589,7 @@ def _implicit_one(shape, lo, voxel, a0, a1, band=None):
         p = np.empty((len(xs), len(yz), 3))
         p[:, :, 0] = xs[:, None]
         p[:, :, 1:] = yz[None]
-        q = (p.reshape(-1, 3) - t) @ rot
+        q = _turned(p.reshape(-1, 3) - t, rot)
         out[x0 - a0[0]:x0 - a0[0] + len(xs)] = formula(q[:, order]).reshape(len(xs), *out.shape[1:])
     return out
 
@@ -2178,7 +2188,7 @@ def _shape_near(shape, points, pad, buckets, scratch=None, stamp=None):
             continue
         formula, order = _implicit_local(one)
         rot, t = one["rot"].T, one["t"]
-        at_middle = np.asarray(formula(((cubes - t) @ rot)[:, order]), dtype=np.float32)
+        at_middle = np.asarray(formula(_turned(cubes - t, rot)[:, order]), dtype=np.float32)
         far = np.abs(at_middle) > half + grow + noise
         if far.any():
             got_i.append(buckets.take(starts[far], ends[far]))
@@ -2186,7 +2196,7 @@ def _shape_near(shape, points, pad, buckets, scratch=None, stamp=None):
         idx = buckets.take(starts[~far], ends[~far])
         if len(idx):
             got_i.append(idx)
-            got_d.append(np.asarray(formula(((points[idx] - t) @ rot)[:, order]), dtype=np.float32))
+            got_d.append(np.asarray(formula(_turned(points[idx] - t, rot)[:, order]), dtype=np.float32))
     if not got_i:
         return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float32)
     if len(got_i) == 1:
@@ -2567,6 +2577,18 @@ def field_gradient(shapes, rows, points, voxel):
     return g / np.maximum(_length(g)[:, None], 1e-20)
 
 
+def _sums(columns, owner, n):
+    """(n, k): each owner's (0..n-1) sum of each of the k columns (1-D, one value a row): a
+    bincount a column, which reads each once -- np.add.at, or gathering the rows into one
+    matrix by owner, moves many times the memory for the same sums."""
+    return np.stack([np.bincount(owner, weights=c, minlength=n) for c in columns], axis=1)
+
+
+#: A symmetric 3x3's six entries (xx xy xz yy yz zz), and their places in the full nine.
+_SYM_A, _SYM_B = np.array([0, 0, 0, 1, 1, 2]), np.array([0, 1, 2, 1, 2, 2])
+_SYM_FULL = np.array([0, 1, 2, 1, 3, 4, 2, 4, 5])
+
+
 def _qef(points, normals, owner, n, lo_cell):
     """Each cell's vertex: least squares of the planes (point, normal) its crossings give, from
     their mean, directions the planes hardly fix left at the mean; kept near its cell. Also how
@@ -2712,43 +2734,63 @@ def _merge_flat(cells, at, normal, ci, vert, smooth, crease, dims, tolerance):
     """(vid, verts, smooth, crease): blocks of 2, 4, ... cells a side merged into one vertex, a level
     at a time, while every block below merged too, their crossings' normals are within MERGE_CONE
     of their mean and the planes through them meet within `tolerance` cells (RMS) of one point in
-    the block: a flat face's cells, not an edge's or a thin wall's two sides. vid: each cell's vertex."""
+    the block: a flat face's cells, not an edge's or a thin wall's two sides. vid: each cell's vertex.
+
+    The crossings' sums are taken once a cell, and each level's from the level below's blocks (a
+    quarter as many or so), not from every crossing again; only a block that could merge (all of
+    it merged below, more than one cell) is solved."""
     n = len(cells)
     vid = np.arange(n)
     verts, smooth_l, crease_l = [vert], [smooth], [crease]
     count = n
-    ok = np.ones(n, dtype=bool)                                    # the cell's block merged so far
     proj = np.einsum("ij,ij->i", normal, at)
-    nn = normal[:, :, None] * normal[:, None, :]
+    # Sums a block needs, by column: nn (6), n * proj (3), proj ** 2, at (3), n (3), crossings, cells.
+    columns = ([normal[:, i] * normal[:, j] for i, j in zip(_SYM_A, _SYM_B)] + [normal[:, k] * proj for k in range(3)]
+               + [proj * proj] + list(at.T) + list(normal.T) + [np.ones(len(at))])
+    sums = np.concatenate([_sums(columns, ci, n), np.ones((n, 1))], axis=1)
+    coords = np.asarray(cells, dtype=np.int64)                     # each block below's, in its level's cells
+    v_block = np.arange(n)                                         # each cell's block, a level at a time
+    ok_below = np.ones(n, dtype=bool)                              # each block below: merged (or one cell)
     cos_cone = np.cos(np.radians(MERGE_CONE))
     for level in range(1, MERGE_LEVELS + 1):
-        block = cells >> level
-        _u, inv = np.unique(_cell_key(block, dims), return_inverse=True)
-        inv = inv.reshape(-1)
+        _u, first, inv = np.unique(_cell_key(coords >> 1, dims), return_index=True, return_inverse=True)
+        inv = inv.reshape(-1)                                      # each block below's block
         m = len(_u)
-        e = inv[ci]                                                # each crossing's block
-        def total(x):
-            return np.stack([np.bincount(e, weights=x[:, k], minlength=m) for k in range(x.shape[1])], axis=1)
-        cnt = np.bincount(e, minlength=m).astype(np.float64)
-        a = total(nn.reshape(-1, 9)).reshape(-1, 3, 3)
-        b = total(normal * proj[:, None])
-        c = np.bincount(e, weights=proj * proj, minlength=m)
-        mass = total(at) / np.maximum(cnt, 1)[:, None]
-        mean = total(normal)
-        mean /= np.maximum(_length(mean)[:, None], 1e-20)
-        w, v = np.linalg.eigh(a)
-        top = np.maximum(w[:, 2:3], 1e-30)
-        winv = np.where(w > QEF_FLAT * top, 1.0 / np.maximum(w, 1e-30), 0.0)
-        x = mass + np.einsum("nij,nj,nkj,nk->ni", v, winv, v, b - np.einsum("nij,nj->ni", a, mass))
-        corner = (block[np.unique(inv, return_index=True)[1]] << level).astype(np.float64)
-        inside = np.all((x >= corner) & (x <= corner + (1 << level)), axis=1)   # its own point, unclamped
-        err = np.einsum("ni,nij,nj->n", x, a, x) - 2 * np.einsum("ni,ni->n", x, b) + c
-        rms = np.sqrt(np.maximum(err, 0.0) / np.maximum(cnt, 1))
-        wide = np.bincount(e, weights=(np.einsum("ij,ij->i", normal, mean[e]) < cos_cone).astype(np.float64),
-                           minlength=m) > 0
-        all_ok = np.bincount(inv, weights=(~ok).astype(np.float64), minlength=m) == 0
-        many = np.bincount(inv, minlength=m) > 1
-        merge = all_ok & ~wide & (rms < tolerance) & many & inside
+        sums = _sums(np.ascontiguousarray(sums.T), inv, m)
+        coords = (coords >> 1)[first]
+        v_block = inv[v_block]
+        all_ok = np.bincount(inv, weights=(~ok_below).astype(np.float64), minlength=m) == 0
+        many = sums[:, 17] > 1
+        merge = np.zeros(m, dtype=bool)
+        cand = np.flatnonzero(all_ok & many)
+        mean = np.zeros((m, 3))
+        x = np.zeros((m, 3))
+        if len(cand):
+            s_ = sums[cand]
+            cnt = s_[:, 16]
+            a = s_[:, _SYM_FULL].reshape(-1, 3, 3)
+            b, c = s_[:, 6:9], s_[:, 9]
+            mass = s_[:, 10:13] / np.maximum(cnt, 1)[:, None]
+            mean_c = s_[:, 13:16] / np.maximum(_length(s_[:, 13:16])[:, None], 1e-20)
+            w, v = np.linalg.eigh(a)
+            top = np.maximum(w[:, 2:3], 1e-30)
+            winv = np.where(w > QEF_FLAT * top, 1.0 / np.maximum(w, 1e-30), 0.0)
+            x_c = mass + np.einsum("nij,nj,nkj,nk->ni", v, winv, v, b - np.einsum("nij,nj->ni", a, mass))
+            corner = (coords[cand] << level).astype(np.float64)
+            inside = np.all((x_c >= corner) & (x_c <= corner + (1 << level)), axis=1)   # its own point, unclamped
+            err = np.einsum("ni,nij,nj->n", x_c, a, x_c) - 2 * np.einsum("ni,ni->n", x_c, b) + c
+            rms = np.sqrt(np.maximum(err, 0.0) / np.maximum(cnt, 1))
+            mean[cand], x[cand] = mean_c, x_c
+            # Wide: a crossing in the block whose normal is past the cone round the mean.
+            e = v_block[ci]
+            looked = np.zeros(m, dtype=bool)
+            looked[cand[inside & (rms < tolerance)]] = True
+            sel = np.flatnonzero(looked[e])
+            wide = np.zeros(m, dtype=bool)
+            if len(sel):
+                off = np.einsum("ij,ij->i", normal[sel], mean[e[sel]]) < cos_cone
+                wide[np.unique(e[sel][off])] = True
+            merge = looked & ~wide
         alone = all_ok & ~many                                     # one cell: as good as merged
         if not merge.any() and not alone.any():
             break
@@ -2758,9 +2800,9 @@ def _merge_flat(cells, at, normal, ci, vert, smooth, crease, dims, tolerance):
         verts.append(x[merge])
         smooth_l.append(mean[merge])
         crease_l.append(np.zeros(int(merge.sum()), dtype=bool))
-        took = merge[inv]
-        vid[took] = new_id[inv[took]]
-        ok = took | alone[inv]
+        took = merge[v_block]
+        vid[took] = new_id[v_block[took]]
+        ok_below = merge | alone
     return vid, np.concatenate(verts), np.concatenate(smooth_l), np.concatenate(crease_l)
 
 
@@ -3051,7 +3093,7 @@ def shape_field(shape, points, pad=None, buckets=None):
         best = None
         for one in every:
             formula, order = _implicit_local(one)
-            d = formula(((points - one["t"]) @ one["rot"].T)[:, order])
+            d = formula(_turned(points - one["t"], one["rot"].T)[:, order])
             best = d if best is None else np.minimum(best, d)
         return finish(best, shape)
     if buckets is None:
@@ -3069,7 +3111,7 @@ def shape_field(shape, points, pad=None, buckets=None):
         formula, order = _implicit_local(one)
         rot, t = one["rot"].T, one["t"]
         # A cube far from the copy: its points take its middle's distance (see _shape_near).
-        at_middle = formula(((cubes - t) @ rot)[:, order])
+        at_middle = formula(_turned(cubes - t, rot)[:, order])
         far = np.abs(at_middle) > half + grow + noise
         if far.any():
             idx = buckets.take(starts[far], ends[far])
@@ -3077,7 +3119,7 @@ def shape_field(shape, points, pad=None, buckets=None):
             best[idx] = np.minimum(best[idx], fill)
         idx = buckets.take(starts[~far], ends[~far])
         if len(idx):
-            d = formula(((points[idx] - t) @ rot)[:, order])
+            d = formula(_turned(points[idx] - t, rot)[:, order])
             best[idx] = np.minimum(best[idx], d)
     return finish(best, shape)
 
