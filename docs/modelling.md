@@ -132,6 +132,7 @@ by hand. Then, over the mesh:
 | G | Move the pick |
 | R | Rotate the pick |
 | X | Delete the pick: faces, or the faces a picked edge or point is on |
+| V | Rip the pick: tear the mesh open along picked edges (or the edges between picked points); picked faces tear off along their border |
 | 1, 2, 3 | Pick points, edges or faces from now on |
 | L | Loop Cut: hover an edge to see the loop, click to cut, move the mouse to slide it along the edges, click to settle (Esc: back to the middle); its new edges stay picked, so S scales them |
 | X, Y, Z | Lock a running E, S, G or R to an axis |
@@ -147,12 +148,17 @@ not a smoothed one further down, unless the viewport is in wireframe.
 
 | Column | For |
 | --- | --- |
-| `op` | `Move`, `Extrude`, `Delete`, `Loop Cut` |
+| `op` | `Move`, `Extrude`, `Delete`, `Loop Cut`, `Rip` |
 | `pick` | What it works on: a group name (`top`, `extruded`), `faces 0-3 8`, `points 3 7`, `edges 3/7`; `*` is all, `^name` takes away. Bare numbers are faces |
 | `mode` | `Auto` (faces for Extrude and Delete, points for the rest), `Points`, `Edges`, `Faces` |
 | `tx` `ty` `tz`, `rx` `ry` `rz`, `sx` `sy` `sz`, `soft` | Move: by how much, about the pick's middle; Soft Radius pulls the points round it along |
 | `direction`, `distance`, `inset`, `end_scale` | Extrude: `Normal`, `X`, `Y`, `Z` or `Free` (placed by tx..sz), how far, the top's inset, the top's scale |
 | `cuts`, `position` | Loop Cut: how many loops across the picked edge, where one goes |
+
+A Rip on a closed loop parts the mesh in two pieces whose borders lie on each other: a parting
+line for a two-shell product. Name the loop's points on the cage with Select (Points, a thin
+Box), shape on (extrudes and the mirror carry the group to the copies), Rip by that name, then
+Separate with Group `*` and Each Piece makes each shell its own prim to subdivide and solidify.
 
 Name faces with Select first and pick them by name: picking by number breaks when the mesh
 before it changes, a group follows it. Each Extrude names what it made `extruded` (the new

@@ -455,9 +455,9 @@ def _top_y(scene):
 
 
 @needs_keys
-def test_the_dots_answer_e_s_g_r_x_l_and_1_2_3(scene):
+def test_the_dots_answer_e_s_g_r_x_v_l_and_1_2_3(scene):
     node = _picked_top(scene)
-    assert chunk_gizmo.handle_keys(node, "pick_0") == ["E", "S", "G", "R", "X", "L", "1", "2", "3"]
+    assert chunk_gizmo.handle_keys(node, "pick_0") == ["E", "S", "G", "R", "X", "V", "L", "1", "2", "3"]
 
 
 @needs_keys
@@ -836,3 +836,47 @@ def test_edges_and_faces_are_lit_whole_not_as_dots(scene):
     assert kind == "faces" and len(corners) == 36 and sorted(set(owner)) == list(range(6))
     node = _edit(scene, [{"op": "Move", "mode": "Points"}], path="/third")
     assert chunk_gizmo.handle_elements(node, "pick_0") is None
+
+
+def _pieces(counts, indices):
+    """How many pieces of faces joined through shared points."""
+    parent = {}
+    def find(x):
+        while parent.setdefault(x, x) != x:
+            x = parent[x]
+        return x
+    at = 0
+    for n in counts:
+        ids = indices[at:at + n]
+        for k in ids[1:]:
+            parent[find(k)] = find(ids[0])
+        at += n
+    return len({find(i) for i in indices})
+
+
+def test_a_rip_along_a_loop_parts_the_mesh_in_two(scene):
+    # A loop round the cube's middle, then a Rip on its edges: top and bottom come apart.
+    cube = scene.add("mesh", mesh_type="cube", prim_path="/cube")
+    _p, _c, first = _mesh(scene.get_stage())
+    node = scene.add("edit_mesh", cube, prim_path="/cube")
+    _set_steps(node, [{"op": "Loop Cut", "pick": f"points {first[0]} {first[1]}", "cuts": 1},
+                      {"op": "Rip", "mode": "Edges", "pick": "loop_cut"}])
+    points, counts, indices = _mesh(scene.get_stage())
+    assert len(counts) == 10 and len(points) == 16, "the loop's 4 points copied"
+    assert _pieces(counts, indices) == 2
+    assert "ripped 4 edges, 4 points added" in node.get_param("readout").value
+
+
+def test_a_rip_of_faces_tears_them_off_along_their_border(scene):
+    node = _edit(scene, [{"op": "Rip", "mode": "Faces", "pick": "faces 0"}])
+    points, counts, indices = _mesh(scene.get_stage())
+    assert len(counts) == 6 and len(points) == 12
+    assert _pieces(counts, indices) == 2
+    assert "ripped 4 edges" in node.get_param("readout").value
+
+
+def test_v_rips_the_pick(scene):
+    node = _edit(scene, [{"op": "Move", "mode": "Faces", "pick": "faces 0"}])
+    edit_mesh = _edit_mesh_module()
+    edit_mesh._delete_pick(node, 0, "Rip")
+    assert _ops(node) == ["Rip"]

@@ -1,4 +1,4 @@
-"""Edit Mesh chunk: hand edits on one mesh, as a stack of steps -- move, extrude, delete, loop cut.
+"""Edit Mesh chunk: hand edits on one mesh, as a stack of steps -- move, extrude, delete, loop cut, rip.
 
 Box modelling as in Blender's edit mode, kept as a list you can go back into. Start from a
 Cube (or any mesh) and model a shape no chunk makes: a stool, a banana, a bottle.
@@ -25,6 +25,10 @@ Mode column.
   - Loop Cut: loops across the picked edge (or the edge between two picked points), Cuts of
     them at Position. In the viewport the loop slides with the mouse after the click that
     cuts it, and a second click settles it (Esc puts it back in the middle).
+  - Rip: Blender's V. The mesh tears open along the picked edges (or the edges between picked
+    points): the faces on either side get their own copies of the points. Faces picked tear off
+    along their border, as Blender's Y. A closed loop parts the mesh in two, so a parting line
+    on a loop makes a top and bottom shell (Separate, Each Piece, then makes them prims).
 
 **In the viewport**, with the chunk selected, the step being edited (Edit Step; -1 is the last)
 shows its mesh as edges and dots by its Mode: a dot on each point in Points mode; in Edges and
@@ -35,7 +39,7 @@ mouse before the click. The dots and edges hide behind the step's own mesh (not 
 one further down) unless the viewport is in wireframe.
 
 **Keys, as Blender's**, over the dots: E extrudes the pick, S scales it, G moves it, R turns
-it, X deletes it (faces, or the faces a picked edge or point is on), 1, 2, 3 switch to
+it, X deletes it (faces, or the faces a picked edge or point is on), V rips it, 1, 2, 3 switch to
 picking points, edges or faces (the pick comes along), L starts a Loop Cut (hover an edge to see the loop, click to cut, slide it, click to settle;
 its new edges stay picked, the group 'loop_cut', so S then scales them). A click on nothing
 lets go of the pick. While E, S, G or R runs, the mouse
@@ -89,7 +93,7 @@ _move = _load("_edit_mesh_move_points", "move_points.py")
 _cut = _load("_edit_mesh_loop_cut", "loop_cut.py")
 
 LIST = "steps"
-OPS = ["Move", "Extrude", "Delete", "Loop Cut"]
+OPS = ["Move", "Extrude", "Delete", "Loop Cut", "Rip"]
 #: The edge group a Loop Cut step leaves: its new edges.
 LOOP_GROUP = "loop_cut"
 #: What a step picks, as Blender's select modes. Auto: faces for FACE_OPS, points for the rest.
@@ -403,6 +407,15 @@ def _step(state, row, notes):
             raise mesh_edit.SelectionError("it would delete every face")
         notes.append(f"deleted {mesh_edit.describe(faces, mesh_edit.FACE)}")
         return mesh_edit.keep_faces(state, ~faces)
+    if op == "Rip":
+        edges = _rip_edges(state.topo, mask, element)
+        if not edges.any():
+            notes.append("no edge to rip: pick edges, two neighbouring points, or faces with a border")
+            return None
+        edit = mesh_edit.rip_edges(state, edges)
+        notes.append(f"ripped {mesh_edit.describe(edges, mesh_edit.EDGE)}, "
+                     f"{len(edit.points) - state.topo.n_points} points added")
+        return edit
     if op == "Loop Cut":
         edges = np.flatnonzero(mask)
         if not len(edges):
@@ -420,6 +433,14 @@ def _step(state, row, notes):
                        LOOP_GROUP: mesh_edit.Group(mesh_edit.EDGE, np.asarray(pairs, dtype=np.int64).reshape(-1, 2))}
         return edit
     return None
+
+
+def _rip_edges(topo, mask, element):
+    """The edges a Rip tears along: picked edges, edges between picked points, or picked faces' border."""
+    if element != mesh_edit.FACE:
+        return mesh_edit.convert(topo, mask, element, mesh_edit.EDGE)
+    inside = np.bincount(topo.corner_edge, weights=mask[topo.corner_face].astype(float), minlength=len(topo.edges))
+    return (inside > 0) & (inside < topo.edge_face_count)
 
 
 def _position(row):
@@ -836,7 +857,7 @@ SHORTCUTS = ("Over the dots: click pick, Shift add, Ctrl toggle, C brush\n"
              "Wireframe view: dots behind show too")
 
 #: The keys the dots answer. X deletes the pick; X, Y and Z lock a running E, S, G or R to an axis.
-KEYS = ["E", "S", "G", "R", "X", "L", "1", "2", "3"]
+KEYS = ["E", "S", "G", "R", "X", "V", "L", "1", "2", "3"]
 #: 1, 2, 3 pick points, edges or faces from now on, as Blender's select modes.
 _MODE_KEYS = {"1": mesh_edit.POINT, "2": mesh_edit.EDGE, "3": mesh_edit.FACE}
 #: Not a key on the keyboard: the loop slide a Loop Cut's click starts (gizmo_key_after_pick).
@@ -976,22 +997,22 @@ def _axis_drag(node, j, key, middle):
     return None
 
 
-def _delete_pick(node, i):
-    """X: delete what the last step leaves picked. A pick that moves nothing becomes the Delete."""
+def _delete_pick(node, i, op="Delete"):
+    """X (or V for a Rip): delete what the last step leaves picked. A pick that moves nothing becomes the step."""
     rows = _rows(node)
     last = rows.size - 1
     if i != last:
         return
     row = _row(node, last)
     if _is_selection(row) and (row["pick"] or "").strip():
-        _cell(node, "op", last).value = "Delete"
+        _cell(node, "op", last).value = op
     else:
         carried = _carried(node, last)
         if carried is None:
             return
         text, at, element = carried[:3]
         rows.size = last + 2
-        for name, value in (("op", "Delete"), ("mode", _MODE_OF[element]), ("pick", text), ("at", at)):
+        for name, value in (("op", op), ("mode", _MODE_OF[element]), ("pick", text), ("at", at)):
             _cell(node, name, last + 1).value = value
     node.get_param("active").value = -1
 
@@ -1073,7 +1094,7 @@ def gizmo_key(node, gizmo, key):
 
     E extrudes what the step leaves picked (a pick, an extrude's top), out along its normal;
     S scales it (an extrude's top by Extrude Scale); G moves it; R turns it round the line of
-    sight; X deletes it; L starts a Loop Cut (hover an edge to see the loop, click to cut, then
+    sight; X deletes it; V rips it; L starts a Loop Cut (hover an edge to see the loop, click to cut, then
     the loop slides with the mouse until a click; its new edges stay picked). X, Y, Z lock a
     running E, S, G or R to the mesh's axis. A Move that moves nothing is only a pick, so E, S, G and R take it
     over rather than add a step after it.
@@ -1088,10 +1109,10 @@ def gizmo_key(node, gizmo, key):
         return _saving(node, _axis_drag(node, running["row"], key, running["middle"]))
     if key not in (*KEYS, SLIDE) or i >= _rows(node).size:
         return None
-    if key == "X" or key in _MODE_KEYS:
+    if key in ("X", "V") or key in _MODE_KEYS:
         with chunk.change_block():
-            if key == "X":
-                _delete_pick(node, i)
+            if key in ("X", "V"):
+                _delete_pick(node, i, "Delete" if key == "X" else "Rip")
             else:
                 _switch_mode(node, i, _MODE_KEYS[key])
         return None
@@ -1174,7 +1195,7 @@ def gizmo_key_done(node, gizmo, key, accepted):
 
 
 #: The buttons that act on what is picked, as their keys do: the rest start a step to pick on.
-_ON_PICK = ("Extrude", "Delete")
+_ON_PICK = ("Extrude", "Delete", "Rip")
 
 
 def _adder(op):

@@ -939,6 +939,52 @@ def keep_faces(mesh, keep):
     )
 
 
+def rip_edges(mesh, edges):
+    """An Edit with the mesh torn open along the edges in `edges` (bool per edge): Blender's Rip.
+
+    Round each point, the faces stay joined only across edges that are not picked; each fan
+    of faces so parted gets its own copy of the point. A closed loop of picked edges cuts the
+    mesh into two pieces whose open borders lie on each other, a run of edges opens a slit.
+    Points no face uses are kept as they are.
+    """
+    topo = mesh.topo
+    edges = np.asarray(edges, dtype=bool)
+    corners = np.arange(topo.n_corners)
+    label = corners.copy()
+    across = topo.twin
+    same_point = np.where(across >= 0, topo.next_corner[np.maximum(across, 0)], -1)
+    joined = (across >= 0) & ~edges[topo.corner_edge]
+    a, b = corners[joined], same_point[joined]
+    while True:
+        low = np.minimum(label[a], label[b])
+        new = label.copy()
+        np.minimum.at(new, a, low)
+        np.minimum.at(new, b, low)
+        new = new[new]
+        if np.array_equal(new, label):
+            break
+        label = new
+    # A new point per fan, in the order of the points they copy; then the unused points.
+    fans, fan_of = np.unique(label, return_inverse=True)
+    fan_point = topo.indices[fans]
+    order = np.argsort(fan_point, kind="stable")
+    rank = np.empty(len(fans), dtype=np.int64)
+    rank[order] = np.arange(len(fans))
+    used = np.zeros(topo.n_points, dtype=bool)
+    used[topo.indices] = True
+    src = np.concatenate([fan_point[order], np.flatnonzero(~used)])
+    points = np.asarray(mesh.points)
+    return Edit(
+        counts=topo.counts,
+        indices=rank[fan_of],
+        points=points[src],
+        point_map=Map.take(src),
+        corner_map=Map.take(corners),
+        face_src=np.arange(topo.n_faces),
+        keeps_normals=True,
+    )
+
+
 def drop_unused_points(edit):
     """The edit without points no face uses, renumbered in order."""
     used = np.zeros(len(edit.points), dtype=bool)
