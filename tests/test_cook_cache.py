@@ -197,6 +197,24 @@ def test_going_back_to_earlier_inputs_reads_them_back():
         assert _out_size(scene) == 1.0
 
 
+def test_a_result_read_back_is_not_cooked_again_by_the_next_cook():
+    # Read back, a chunk's reads were unknown, so its next cook ran the module to learn them
+    # (skip_cook.learns_reads): every read-back cost a full cook straight after. The entry
+    # keeps what its cook read, and the read-back takes it back.
+    cooks: list = []
+    with Scene() as scene:
+        c = _add(scene, _cached_module(cooks))
+        c.get_param("size").value = 2.0
+        c.get_param("size").value = 1.0              # read back
+        count = len(cooks)
+        assert any(p.suffix == ".reads" for p in cook_cache.cache_dir().iterdir())
+
+        scene.cook(c)
+
+        assert len(cooks) == count
+        assert _out_size(scene) == 1.0
+
+
 def test_unticking_cache_result_always_cooks():
     cooks: list = []
     with Scene() as scene:

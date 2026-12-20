@@ -127,7 +127,46 @@ STORE_DELAY_S = 0.5
 _pending: dict[int, Callable[[], None]] = {}
 
 
-def _store_later(chunk, key: str, layer: Sdf.Layer, written: list) -> None:
+def reads_path(key: str) -> Path:
+    """Where an entry's skip_cook.memo is kept: beside it, pruned with it (same stem)."""
+    return cache_dir() / f"{key}.reads"
+
+
+def write_reads(key: str, reads: dict) -> None:
+    """Keep what the cook stored under key read (skip_cook.memo), through a temporary."""
+    path = reads_path(key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{key}.{os.getpid()}.reads.tmp")
+    with open(tmp, "wb") as f:
+        pickle.dump(reads, f, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(tmp, path)
+
+
+def read_reads(key: str) -> dict | None:
+    """What the cook stored under key read, or None when it was not kept."""
+    try:
+        with open(reads_path(key), "rb") as f:
+            return pickle.load(f)
+    except (OSError, pickle.PickleError, EOFError):
+        return None
+
+
+def adopt_reads(chunk, entry: CookEntry, layer: Sdf.Layer, stage: Usd.Stage) -> None:
+    """A chunk's cook was read back from entry: take back what that cook read, so its next
+    cook is skipped while nothing it reads changes, instead of running the module to find
+    out (skip_cook.learns_reads). Without it every read-back was followed by a full cook."""
+    reads = read_reads(entry.key)
+    if reads is None:
+        return
+    from usd_chunks import skip_cook
+
+    try:
+        skip_cook.adopt(chunk, reads, layer, stage)
+    except Exception:  # noqa: BLE001 - only means its next cook runs the module
+        logger.debug("cook cache: could not take back what %s read", chunk.name, exc_info=True)
+
+
+def _store_later(chunk, key: str, layer: Sdf.Layer, written: list, reads: dict | None = None) -> None:
     """Write this cook's entry once chunk has stopped cooking for STORE_DELAY_S.
 
     A drag on a slider cooks on every tick, and each tick's result is one nobody comes
@@ -152,6 +191,9 @@ def _store_later(chunk, key: str, layer: Sdf.Layer, written: list) -> None:
         if entry is None or entry.key != key:
             return
         try:
+            # Before the entry, which is whole once its layer is written.
+            if reads is not None:
+                write_reads(key, reads)
             _store(key, layer, written)
         except Exception:  # noqa: BLE001 - a cache that cannot be written is only slower
             logger.warning("cook cache: could not store %s", node.name, exc_info=True)
@@ -328,7 +370,9 @@ class CookEntry:
                 )
                 return
             written.append((index, name, has_value, item.value if has_value else None, bits))
-        _store_later(chunk, self.key, layer, written)
+        from usd_chunks import skip_cook
+
+        _store_later(chunk, self.key, layer, written, skip_cook.memo(chunk))
 
     def store(self, chunk, layer: Sdf.Layer) -> None:
         """Store a result made outside a cook, such as a bake run from a button.

@@ -1592,6 +1592,8 @@ def handle_elements(chunk: core.ChunkBase, name: str):
         def gizmo_elements(node, gizmo):
             return "edges", points, pairs             # dot i is the edge pairs[i]
             return "faces", points, counts, indices   # dot i is face i, as a USD mesh holds it
+            return "faces", points, counts, indices, owner   # face f is dot owner[f]'s: many
+                                                             # faces one dot (a part of a mesh)
             return None                               # the dots are points
 
     Returns ``(kind, points, corners, owner)``: EDGES or FACES; a Vt.Vec3fArray in the anchor's
@@ -1619,7 +1621,12 @@ def handle_elements(chunk: core.ChunkBase, name: str):
         counts = counts.tolist() if _is_array(counts) else [int(n) for n in counts]
         indices = indices.tolist() if _is_array(indices) else [int(i) for i in indices]
         corners = fan_triangles(counts, indices)
-        owner = [face for face, n in enumerate(counts) for _k in range(max(n - 2, 0))]
+        whose = value[4] if len(value) > 4 and value[4] is not None else None
+        if whose is not None:
+            whose = whose.tolist() if _is_array(whose) else [int(o) for o in whose]
+            owner = [whose[face] for face, n in enumerate(counts) for _k in range(max(n - 2, 0))]
+        else:
+            owner = [face for face, n in enumerate(counts) for _k in range(max(n - 2, 0))]
         return FACES, points, Vt.IntArray(corners), Vt.IntArray(owner)
     return None
 

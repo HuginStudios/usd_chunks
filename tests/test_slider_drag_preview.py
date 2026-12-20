@@ -141,3 +141,19 @@ def test_letting_go_where_it_rested_cooks_the_preview_again_in_full(qapp, monkey
         mouse.release()
         assert cooks[rested:] == [(False, top.get_param("size").value)]
         widget.deleteLater()
+
+
+def test_edits_in_the_number_field_preview_then_cook_in_full_once_they_pause(qapp):
+    """Typing or stepping a slider's number field: each edit a preview, then one full cook."""
+    with Scene() as scene:
+        top, cooks = _chain(scene)
+        widget = ChunkSliderWidget(top.get_param("size"))
+        widget.show()
+        for value in (2.0, 3.0, 4.0):
+            widget.spin_box.setValue(value)
+        assert cooks and all(preview for preview, _ in cooks), cooks
+        assert cooks[-1][1] == 4.0
+        cooks.clear()
+        QtTest.QTest.qWait(widgets.SPIN_SETTLE + 200)
+        assert cooks == [(False, 4.0)], cooks
+        widget.deleteLater()

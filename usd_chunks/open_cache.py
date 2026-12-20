@@ -34,7 +34,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-import pickle
 import threading
 import weakref
 from collections.abc import Callable, Iterable
@@ -353,26 +352,9 @@ def _write_later(jobs: list) -> None:
     thread.start()
 
 
-def _reads_path(key: str):
-    """Where an entry's skip_cook.memo is kept: beside it, pruned with it (same stem)."""
-    return cook_cache.cache_dir() / f"{key}.reads"
-
-
-def _write_reads(key: str, reads: dict) -> None:
-    path = _reads_path(key)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{key}.{os.getpid()}.reads.tmp")
-    with open(tmp, "wb") as f:
-        pickle.dump(reads, f, protocol=pickle.HIGHEST_PROTOCOL)
-    os.replace(tmp, path)
-
-
-def _read_reads(key: str) -> dict | None:
-    try:
-        with open(_reads_path(key), "rb") as f:
-            return pickle.load(f)
-    except (OSError, pickle.PickleError, EOFError):
-        return None
+_reads_path = cook_cache.reads_path
+_write_reads = cook_cache.write_reads
+_read_reads = cook_cache.read_reads
 
 
 def wait() -> None:
