@@ -1076,3 +1076,48 @@ def test_a_sparse_grid_goes_finer_than_a_dense_one_can(scene):
     # The spokes are there, all the way in: points near the hub.
     assert (np.hypot(pts[:, 0], pts[:, 1]) < 0.05).sum() > 50
     assert sculpt.SPARSE_FROM < 1400 ** 3
+
+
+# -- Sharp: dual contouring -----------------------------------------------------------------
+
+
+def _welded_closed(pts, tris):
+    """Closed once the vertices a crease split are one again."""
+    _u, first, inverse = np.unique(np.round(pts, 9), axis=0, return_index=True, return_inverse=True)
+    return _is_closed(inverse.reshape(-1)[tris])
+
+
+def test_sharp_keeps_a_cube_s_corners_where_smooth_rounds_them(scene):
+    rows = [_row_of("Cube", sx=1.0, sy=1.0, sz=1.0, rx=20.0, ry=30.0)]
+    _own(scene, rows, resolution=40)
+    smooth, _t = _points(scene.get_stage(), "/sculpt")
+    _own(scene, rows, resolution=40, surface="Sharp", prim_path="/sharp")
+    pts, tris = _points(scene.get_stage(), "/sharp")
+    assert _welded_closed(pts, tris)
+    assert _volume(pts, tris) == pytest.approx(1.0, rel=0.005)
+    # The cube's corners: the sharp mesh reaches them, marching cubes stops short.
+    m = _sculpt_module()
+    corners = np.array([[x, y, z] for x in (-.5, .5) for y in (-.5, .5) for z in (-.5, .5)])
+    from scipy.spatial.transform import Rotation
+    rot = Rotation.from_euler("xyz", [20.0, 30.0, 0.0], degrees=True).as_matrix()
+    world = corners @ rot.T
+    near_sharp = np.min(np.linalg.norm(pts[None] - world[:, None], axis=2), axis=1)
+    near_smooth = np.min(np.linalg.norm(smooth[None] - world[:, None], axis=2), axis=1)
+    voxel = 1.0 / 40
+    # Dual contouring reaches a corner to a fraction of a cell (less when one cell holds it whole);
+    # marching cubes cuts every corner by about a cell.
+    assert near_sharp.max() < 0.35 * voxel, near_sharp / voxel
+    assert near_sharp.max() < 0.5 * near_smooth.min(), (near_sharp / voxel, near_smooth / voxel)
+    assert m is not None
+
+
+def test_sharp_cuts_and_blends_stay_closed_and_keep_their_volume(scene):
+    rows = [_row_of("Cube", sx=1.2, sy=0.8, sz=1.0),
+            _row_of("Cylinder", op="Subtract", sx=0.3, sy=2.0, sz=0.3),
+            _row_of("Sphere", tx=0.6, ty=0.4, sx=0.5, sy=0.5, sz=0.5, blend=0.1)]
+    _own(scene, rows, resolution=96)
+    dense_pts, dense_tris = _points(scene.get_stage(), "/sculpt")
+    _own(scene, rows, resolution=96, surface="Sharp", prim_path="/sharp")
+    pts, tris = _points(scene.get_stage(), "/sharp")
+    assert _welded_closed(pts, tris)
+    assert _volume(pts, tris) == pytest.approx(_volume(dense_pts, dense_tris), rel=0.01)

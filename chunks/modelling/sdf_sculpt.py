@@ -149,6 +149,8 @@ SPARSE_FROM = 160 ** 3
 #: The most cells along a sparse grid's side, and the most cells near the surface it works out.
 MAX_SPARSE_DIM = 4096
 MAX_SPARSE_CELLS = 40_000_000
+#: How the surface is meshed: marching cubes, or dual contouring (sharp edges kept).
+SURFACES = ["Smooth", "Sharp"]
 #: Points evaluated at once, to keep one shape's temporaries small.
 _BATCH = 1 << 20
 #: A mesh's cells nearer its surface than this many voxels (past its Blend) get the exact distance.
@@ -2040,7 +2042,7 @@ def _margin(shapes, rows, voxel):
     return 3.0 * voxel + noise + pushed
 
 
-def fuse_sparse(shapes, rows, lo, voxel, dims, notes, used):
+def fuse_sparse(shapes, rows, lo, voxel, dims, notes, used, sharp=False):
     """fuse's result worked out sparsely, for a big grid of formula shapes, by an octree: the
     field at the middles of a few big cells; a cell farther from the surface than its half
     diagonal holds none of it (a distance changes no faster than the way moved) and stops
@@ -2077,6 +2079,14 @@ def fuse_sparse(shapes, rows, lo, voxel, dims, notes, used):
             return None, None, None, notes, used
     if leaves is None or not len(leaves):
         return None, None, None, notes + ["no surface: everything is cut away"], used
+    if sharp:
+        got = _mesh_leaves(shapes, rows, leaves, levels, cells, lo, voxel, corners_only=True)
+        if got is None:
+            return None, None, None, notes + ["no surface: everything is cut away"], used
+        verts, faces, normals = _dual_contour(shapes, rows, *got, lo, voxel, dims)
+        if not len(faces):
+            return None, None, None, notes + ["no surface: everything is cut away"], used
+        return verts, faces, normals, notes, used
     verts, faces, field_n = _mesh_leaves(shapes, rows, leaves, levels, cells, lo, voxel)
     if verts is None:
         return None, None, None, notes + ["no surface: everything is cut away"], used
@@ -2085,12 +2095,15 @@ def fuse_sparse(shapes, rows, lo, voxel, dims, notes, used):
     return verts, faces, normals, notes, used
 
 
-def _mesh_leaves(shapes, rows, leaves, levels, cells, lo, voxel):
+def _mesh_leaves(shapes, rows, leaves, levels, cells, lo, voxel, corners_only=False):
     """(verts, faces, normals): marching cubes on the tiles (OCTREE_TILE cells a side) that hold
     leaves -- each point the field where it is a leaf's corner, else the side its cell stopped
     on (finest first) far out -- then the vertices on the tiles' faces welded. A tile's leaf
     corners are found by marking them in it, so a corner on a face two tiles share is worked out
-    by both (the same number): no sorting of every corner to find each once."""
+    by both (the same number): no sorting of every corner to find each once.
+
+    corners_only: (cells, values) instead -- the leaves the surface crosses and their eight
+    corners' field (for dual contouring), or None."""
     T = OCTREE_TILE
     shift = int(np.log2(T))
     n_tiles = -(-cells // T)
@@ -2149,6 +2162,15 @@ def _mesh_leaves(shapes, rows, leaves, levels, cells, lo, voxel):
         vol = np.pad(side, ((0, 0), (0, 1), (0, 1), (0, 1)), mode="edge")
         a, z = c_start[b0], c_start[b1]
         vol[c_slot[a:z] - b0, c_loc[a:z, 0], c_loc[a:z, 1], c_loc[a:z, 2]] = values[a:z]
+        if corners_only:
+            la, lz = l_start[b0], l_start[b1]
+            slot = np.repeat(np.arange(nt), np.diff(l_start[b0:b1 + 1]))
+            loc = leaf_local[la:lz]
+            cv = np.stack([vol[slot, loc[:, 0] + o[0], loc[:, 1] + o[1], loc[:, 2] + o[2]] for o in _OCTANTS], axis=1)
+            crossed = (cv.min(axis=1) < 0) & (cv.max(axis=1) > 0)
+            all_v.append(tiles[b0 + slot[crossed]] * T + loc[crossed])
+            all_f.append(cv[crossed])
+            continue
         for j in range(nt):
             tile = tiles[b0 + j]
             size = np.minimum(T, cells - tile * T) + 1
@@ -2165,6 +2187,10 @@ def _mesh_leaves(shapes, rows, leaves, levels, cells, lo, voxel):
             all_n.append(pn)
             all_face.append(on_face)
             count += len(pv)
+    if corners_only:
+        if not all_v or not sum(map(len, all_v)):
+            return None
+        return np.concatenate(all_v), np.concatenate(all_f)
     if not all_v:
         return None, None, None
     cellv = np.concatenate(all_v).astype(np.float64)
@@ -2190,11 +2216,152 @@ def _mesh_leaves(shapes, rows, leaves, levels, cells, lo, voxel):
     return lo + cellv[keep_v] * voxel, faces[good], normals[keep_v]
 
 
-def fuse(shapes, rows, resolution):
+# -- dual contouring -----------------------------------------------------------------------
+# Sharp: a vertex in each cell the surface crosses, where the planes through its crossings
+# (each the field's own normal there) meet best -- on the edge or corner when the cell holds
+# one -- and a quad round each grid edge the surface crosses, of its four cells' vertices.
+
+#: A cell's twelve edges: (lower corner, upper corner, axis), corners as _OCTANTS numbers them.
+_EDGES = np.array([(a, a + 4, 0) for a in (0, 1, 2, 3)] + [(a, a + 2, 1) for a in (0, 1, 4, 5)]
+                  + [(a, a + 1, 2) for a in (0, 2, 4, 6)], dtype=np.int64)
+#: The four cells round a grid edge from p along each axis, wound so the quad faces +axis.
+_ROUND = np.array([[[0, 0, 0], [0, -1, 0], [0, -1, -1], [0, 0, -1]],
+                   [[0, 0, 0], [0, 0, -1], [-1, 0, -1], [-1, 0, 0]],
+                   [[0, 0, 0], [-1, 0, 0], [-1, -1, 0], [0, -1, 0]]], dtype=np.int64)
+#: A tetrahedron's corners, for a field's gradient from four values (no centre needed).
+_TETRA = np.array([[1, -1, -1], [-1, -1, 1], [-1, 1, -1], [1, 1, 1]], dtype=np.float64)
+#: How flat a QEF's second direction must be, of its first, to be taken (a looser one is noise).
+QEF_FLAT = 0.02
+#: How far past its cell's walls a vertex may go (in cells), to a corner just over them.
+QEF_REACH = 0.5
+#: How strong a cell's second normal direction must be, of its first, for its vertex to be on
+#: a crease: its faces then take their own side's normal, not the field's.
+CREASE = 0.2
+#: Faces at a crease vertex smoothed together when their normals are within this (degrees).
+CREASE_ANGLE = 40.0
+
+
+def field_gradient(shapes, rows, points, voxel):
+    """The fused field's unit gradient at points, by four values a hundredth of a cell round each."""
+    h = 0.01 * voxel
+    probe = (points[:, None, :] + h * _TETRA[None]).reshape(-1, 3)
+    f, _s, _slack = fuse_points(shapes, rows, probe, voxel, 16 * voxel, [], [])
+    g = np.einsum("nk,kj->nj", f.reshape(-1, 4).astype(np.float64), _TETRA) / (4.0 * h)
+    return g / np.maximum(_length(g)[:, None], 1e-20)
+
+
+def _qef(points, normals, owner, n, lo_cell):
+    """Each cell's vertex: least squares of the planes (point, normal) its crossings give, from
+    their mean, directions the planes hardly fix left at the mean; kept near its cell. Also how
+    strong each cell's second normal direction is, of its first."""
+    count = np.bincount(owner, minlength=n).astype(np.float64)
+    mass = np.zeros((n, 3))
+    np.add.at(mass, owner, points)
+    mass /= np.maximum(count, 1)[:, None]
+    ata = np.zeros((n, 3, 3))
+    np.add.at(ata, owner, normals[:, :, None] * normals[:, None, :])
+    off = np.einsum("ij,ij->i", normals, points - mass[owner])
+    atb = np.zeros((n, 3))
+    np.add.at(atb, owner, normals * off[:, None])
+    w, v = np.linalg.eigh(ata)                                    # ascending
+    top = np.maximum(w[:, 2:3], 1e-30)
+    inv = np.where(w > QEF_FLAT * top, 1.0 / np.maximum(w, 1e-30), 0.0)
+    x = mass + np.einsum("nij,nj,nkj,nk->ni", v, inv, v, atb)
+    x = np.clip(x, lo_cell - QEF_REACH, lo_cell + 1.0 + QEF_REACH)
+    return x, w[:, 1] / top[:, 0]
+
+
+def _dual_contour(shapes, rows, cells, values, lo, voxel, dims):
+    """(verts, faces, normals) by dual contouring the cells (n x 3, in grid cells) the surface
+    crosses, their eight corners' field values (n x 8)."""
+    n = len(cells)
+    order = np.argsort(_cell_key(cells, dims))
+    cells, values = cells[order], values[order]
+    ckey = _cell_key(cells, dims)
+    va, vb = values[:, _EDGES[:, 0]], values[:, _EDGES[:, 1]]
+    ci, ei = np.nonzero((va < 0) != (vb < 0))
+    a, b = va[ci, ei].astype(np.float64), vb[ci, ei].astype(np.float64)
+    t = a / (a - b)
+    start = cells[ci] + _OCTANTS[_EDGES[ei, 0]]
+    axis = _EDGES[ei, 2]
+    at = start.astype(np.float64)
+    at[np.arange(len(at)), axis] += t
+    # Each crossing's normal once (an edge is in four cells).
+    ekey = _cell_key(start, dims) * 3 + axis
+    _u, first, inverse = np.unique(ekey, return_index=True, return_inverse=True)
+    normal = field_gradient(shapes, rows, lo + at[first] * voxel, voxel)[inverse.reshape(-1)]
+    vert, second = _qef(at, normal, ci, n, cells.astype(np.float64))
+    smooth = np.zeros((n, 3))
+    np.add.at(smooth, ci, normal)
+    smooth /= np.maximum(_length(smooth)[:, None], 1e-20)
+    # A quad round each crossed edge whose lower end is a cell's first corner.
+    own = _OCTANTS[_EDGES[ei, 0]].sum(axis=1) == 0
+    e_cell, e_axis = cells[ci[own]], axis[own]
+    inside = va[ci[own], ei[own]] < 0                              # inside at the lower end: faces +axis
+    quad_cells = e_cell[:, None, :] + _ROUND[e_axis]               # (m, 4, 3)
+    qkey = _cell_key(quad_cells.reshape(-1, 3), dims)
+    pos = np.minimum(np.searchsorted(ckey, qkey), n - 1)
+    found = (ckey[pos] == qkey).reshape(-1, 4).all(axis=1)
+    quads = pos.reshape(-1, 4)[found]
+    flip = ~inside[found]
+    quads[flip] = quads[flip][:, ::-1]
+    # Two triangles each, split along the shorter diagonal.
+    p = vert[quads]
+    short = _length(p[:, 0] - p[:, 2]) <= _length(p[:, 1] - p[:, 3])
+    tris = np.concatenate([np.where(short[:, None], quads[:, [0, 1, 2]], quads[:, [0, 1, 3]]),
+                           np.where(short[:, None], quads[:, [0, 2, 3]], quads[:, [1, 2, 3]])])
+    tris = tris[(tris[:, 0] != tris[:, 1]) & (tris[:, 1] != tris[:, 2]) & (tris[:, 0] != tris[:, 2])]
+    return _crease_split(lo + vert * voxel, tris, smooth, second > CREASE)
+
+
+def _cell_key(c, dims):
+    c = np.asarray(c, dtype=np.int64) + 1                          # a cell below the grid's first: 0
+    span = np.asarray(dims, dtype=np.int64) + 2
+    return (c[..., 0] * span[1] + c[..., 1]) * span[2] + c[..., 2]
+
+
+def _crease_split(verts, tris, smooth, crease):
+    """(verts, faces, normals): a vertex on a crease split in one per side, each its side's faces'
+    normal (those within CREASE_ANGLE of each other); the rest the field's normal."""
+    fn = np.cross(verts[tris[:, 1]] - verts[tris[:, 0]], verts[tris[:, 2]] - verts[tris[:, 0]])
+    unit = fn / np.maximum(_length(fn)[:, None], 1e-30)
+    corner_v = tris.reshape(-1)
+    corner_f = np.repeat(np.arange(len(tris)), 3)
+    sharp = crease[corner_v]
+    normal = smooth[corner_v].copy()
+    if sharp.any():
+        # Pairs of corners at the same crease vertex: each takes the faces near its own side.
+        sel = np.flatnonzero(sharp)
+        by = sel[np.argsort(corner_v[sel], kind="stable")]
+        vv = corner_v[by]
+        starts = np.flatnonzero(np.r_[True, vv[1:] != vv[:-1]])
+        sizes = np.diff(np.r_[starts, len(vv)])
+        group = np.repeat(np.arange(len(starts)), sizes)
+        rank = np.arange(len(vv)) - np.repeat(starts, sizes)
+        left = np.repeat(np.arange(len(vv)), sizes[group])
+        right = np.repeat(starts[group], sizes[group]) + (np.arange(len(left)) - np.repeat(np.cumsum(sizes[group]) - sizes[group], sizes[group]))
+        fa, fb = corner_f[by[left]], corner_f[by[right]]
+        near = np.einsum("ij,ij->i", unit[fa], unit[fb]) > np.cos(np.radians(CREASE_ANGLE))
+        acc = np.zeros((len(vv), 3))
+        np.add.at(acc, left[near], fn[fb[near]])
+        normal[by] = acc / np.maximum(_length(acc)[:, None], 1e-30)
+        del rank
+    # One vertex per (vertex, normal): the smooth ones stay one.
+    q = np.round(normal * 1000.0).astype(np.int64) + 1024
+    key = np.where(sharp, ((corner_v.astype(np.int64) * 2048 + q[:, 0]) * 2048 + q[:, 1]) * 2048 + q[:, 2],
+                   corner_v.astype(np.int64) * 2048 ** 3)
+    _u, first, inverse = np.unique(key, return_index=True, return_inverse=True)
+    out_n = normal[first]
+    out_n /= np.maximum(_length(out_n)[:, None], 1e-30)
+    return verts[corner_v[first]], inverse.reshape(-1, 3), out_n
+
+
+def fuse(shapes, rows, resolution, sharp=False):
     """(verts, faces, normals, notes, used) of the shapes joined by their rows' ops.
 
     shapes[i] is row i's shape as read_shape gives it (or None); verts is None when there is
-    no surface. `used` are the rows whose shape went into the result.
+    no surface. `used` are the rows whose shape went into the result. `sharp`: by dual
+    contouring (its edges and corners where the shapes' are), for formula shapes only.
     """
     notes, used = [], []
     if not any(s is not None and r["op"] == "Add" and r.get("on", True) for s, r in zip(shapes, rows)):
@@ -2205,8 +2372,11 @@ def fuse(shapes, rows, resolution):
     lo, hi, voxel, dims, capped = grid
     if capped:
         notes.append(f"resolution capped at {int(dims.max())} cells")
-    if sparse_ok(shapes, rows) and int(np.prod(dims)) > SPARSE_FROM:
-        return fuse_sparse(shapes, rows, lo, voxel, dims, notes, used)
+    if sharp and not sparse_ok(shapes, rows):
+        notes.append("Sharp needs formula shapes only (a Mesh row): smooth instead")
+        sharp = False
+    if sharp or (sparse_ok(shapes, rows) and int(np.prod(dims)) > SPARSE_FROM):
+        return fuse_sparse(shapes, rows, lo, voxel, dims, notes, used, sharp)
     volume, started = fuse_volume(shapes, rows, lo, voxel, dims, notes, used)
     if not started or volume.min() >= 0 or volume.max() <= 0:
         return None, None, None, notes + ["no surface: everything is cut away"], used
@@ -2599,11 +2769,12 @@ def _result(node, stage, out_path, found):
     cache = UsdGeom.XformCache()
     by_path = {str(p): read_shape(stage, p, out_path, cache) for p in found}
     shapes = [shape_of(stage, r, out_path, cache, by_path) if r["on"] else None for r in rows]
-    key = (repr(rows), resolution, tuple(_key_of(s) for s in shapes))
+    sharp = node.get_param("surface").value == "Sharp"
+    key = (repr(rows), resolution, sharp, tuple(_key_of(s) for s in shapes))
     cached = _CACHE.get(id(node))
     if cached is not None and cached[0] == key:
         return cached[1]
-    result = fuse(shapes, rows, resolution)
+    result = fuse(shapes, rows, resolution, sharp)
     verts, used = result[0], result[4]
     note = field_note(shapes, rows, used, resolution, verts) if verts is not None else None
     result = (*result, note)
@@ -3107,6 +3278,10 @@ def main():
                      flags=_LABELED, tooltip="Preview: cells along the form's longest side."),
         chunk.Slider("final_resolution", "Final Resolution", default_value=200, min_value=16, max_value=2000,
                      is_int=True, flags=_LABELED, tooltip="Final: cells along the form's longest side."),
+        chunk.Menu("surface", "Surface", menu_items=SURFACES, default_value="Smooth", flags=_LABELED,
+                   tooltip="Smooth: marching cubes, every edge rounded a little.\n"
+                           "Sharp: dual contouring -- the shapes' own edges and corners kept sharp "
+                           "(formula shapes only)."),
         chunk.Menu("parts", "Materials As", menu_items=PARTS, default_value="Subsets", flags=_LABELED,
                    tooltip="Subsets: one mesh, a face subset per Material (bind each with Bind Material).\n"
                            "Meshes: a mesh per Material under Prim Path."),
