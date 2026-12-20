@@ -1019,3 +1019,49 @@ def test_a_turn_about_x_through_its_pivot(scene):
                        "count2": 1, "step2": [0, 0, 0]}}
     ts = np.array([c["t"] for c in m.arrayed(shape)])
     assert ts == pytest.approx(np.array([[0, 1, 0], [0, 0, 1], [0, -1, 0], [0, 0, -1]]), abs=1e-9)
+
+
+# -- the sparse grid ------------------------------------------------------------------------
+
+
+def _mixed_rows():
+    """A bit of everything the sparse grid must join as the dense one does."""
+    return [
+        _row_of("Cube", sx=1.2, sy=0.8, sz=1.0, bevel=0.05),
+        _row_of("Sphere", tx=0.6, ty=0.3, sx=0.7, sy=0.7, sz=0.7, blend=0.1),
+        _row_of("Cylinder", op="Subtract", blend=0.03, ty=0.2, sx=0.15, sy=2.0, sz=0.15, count=5, turn=72.0,
+                tx=0.3),
+        _row_of("Cube", op="Extrude", distance=-0.03, ty=-0.2, sx=2.0, sy=0.08, sz=2.0),
+        _row_of("Cylinder", group="hole", op="Subtract", tz=0.3, sx=0.2, sz=0.2, sy=3.0),
+        _row_of("Sphere", group="hole", tz=0.3, ty=0.4, sx=0.12, sy=0.12, sz=0.12),
+        _row_of("Torus", ty=-0.4, sx=1.4, sy=1.4, sz=1.4, radius=0.03, twist=40.0, blend=0.05),
+        _row_of("Cube", op="Intersect", blend=0.02, sx=2.4, sy=1.4, sz=2.4),
+    ]
+
+
+def test_the_sparse_grid_makes_the_dense_grids_surface(scene, monkeypatch):
+    sculpt = _sculpt_module()
+    _own(scene, _mixed_rows(), resolution=120)
+    dense_pts, dense_tris = _points(scene.get_stage(), "/sculpt")
+    monkeypatch.setattr(sculpt, "SPARSE_FROM", 0)
+    _own(scene, _mixed_rows(), resolution=120, prim_path="/sparse")
+    pts, tris = _points(scene.get_stage(), "/sparse")
+    assert _is_closed(tris)
+    assert len(tris) == pytest.approx(len(dense_tris), rel=0.01)
+    assert _volume(pts, tris) == pytest.approx(_volume(dense_pts, dense_tris), rel=1e-4)
+    assert pts.min(axis=0) == pytest.approx(dense_pts.min(axis=0), abs=1e-6)
+    assert pts.max(axis=0) == pytest.approx(dense_pts.max(axis=0), abs=1e-6)
+
+
+def test_a_sparse_grid_goes_finer_than_a_dense_one_can(scene):
+    sculpt = _sculpt_module()
+    # A wheel's spokes: half a millimetre on a metre -- past MAX_VOXELS dense, fine sparse.
+    rows = [_row_of("Torus", sx=1.0, sy=1.0, sz=1.0, radius=0.02, rx=90.0),
+            _row_of("Cylinder", ty=0.22, sx=0.003, sy=0.44, sz=0.003, count=16, turn=22.5, turn_axis="Z")]
+    node = _own(scene, rows, resolution=1400)
+    assert "capped" not in node.get_param("readout").value
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    assert _is_closed(tris)
+    # The spokes are there, all the way in: points near the hub.
+    assert (np.hypot(pts[:, 0], pts[:, 1]) < 0.05).sum() > 50
+    assert sculpt.SPARSE_FROM < 1400 ** 3

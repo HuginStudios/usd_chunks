@@ -143,6 +143,15 @@ FORMULA = (*IMPLICIT, "Superellipsoid", "Torus", "Curve", "Revolve")
 FIELD_KEY = "sdf:field"
 #: Voxels past which a field is not built (about 1.3 GB of float32 working memory).
 MAX_VOXELS = 400 ** 3
+#: Grid points past which a sculpt of formula shapes only is fused sparsely (fuse_sparse): its
+#: field worked out only in the blocks of cells near its surface, so its cells can be far finer.
+SPARSE_FROM = 160 ** 3
+#: Cells along a sparse block's side; blocks meshed together in tiles this many blocks across.
+SPARSE_BLOCK = 8
+SPARSE_TILE = 4
+#: The most cells along a sparse grid's side, and the most blocks near the surface it works out.
+MAX_SPARSE_DIM = 4096
+MAX_SPARSE_BLOCKS = 400_000
 #: Points evaluated at once, to keep one shape's temporaries small.
 _BATCH = 1 << 20
 #: A mesh's cells nearer its surface than this many voxels (past its Blend) get the exact distance.
@@ -1561,11 +1570,24 @@ def grid_of(shapes, rows, resolution):
     lo = lo - blend - 3 * voxel
     hi = hi + blend + 3 * voxel
     dims = np.ceil((hi - lo) / voxel).astype(int) + 1
-    capped = int(np.prod(dims)) > MAX_VOXELS
+    if sparse_ok(shapes, rows):
+        # Fused sparsely when big: only its longest side is held to MAX_SPARSE_DIM.
+        capped = int(dims.max()) > MAX_SPARSE_DIM
+        if capped:
+            voxel *= dims.max() / MAX_SPARSE_DIM
+    else:
+        capped = int(np.prod(dims)) > MAX_VOXELS
+        if capped:
+            voxel *= (np.prod(dims) / MAX_VOXELS) ** (1.0 / 3.0)
     if capped:
-        voxel *= (np.prod(dims) / MAX_VOXELS) ** (1.0 / 3.0)
         dims = np.ceil((hi - lo) / voxel).astype(int) + 1
     return lo, hi, voxel, dims, capped
+
+
+def sparse_ok(shapes, rows):
+    """Whether the rows on are all shapes with a formula (no triangle mesh): a field that can be
+    worked out at any point, so fused sparsely when big (fuse_sparse)."""
+    return all(s is not None and s["kind"] != "Mesh" for s, r in zip(shapes, rows) if r.get("on", True))
 
 
 def field_note(shapes, rows, used, resolution, points):
@@ -1725,21 +1747,10 @@ def note_distance(note, points):
     return out
 
 
-def fuse(shapes, rows, resolution):
-    """(verts, faces, normals, notes, used) of the shapes joined by their rows' ops.
-
-    shapes[i] is row i's shape as read_shape gives it (or None); verts is None when there is
-    no surface. `used` are the rows whose shape went into the result.
-    """
-    notes, used = [], []
-    if not any(s is not None and r["op"] == "Add" and r.get("on", True) for s, r in zip(shapes, rows)):
-        return None, None, None, ["add a shape: + Cube, + Sphere, ... or one under Shapes"], used
-    grid = grid_of(shapes, rows, resolution)
-    if grid is None:
-        return None, None, None, ["no surface: everything is cut away"], used
-    lo, hi, voxel, dims, capped = grid
-    if capped:
-        notes.append(f"resolution capped at {int(dims.max())} cells")
+def fuse_volume(shapes, rows, lo, voxel, dims, notes, used):
+    """(volume, started): the shapes' field joined by their rows' ops on the grid of dims cells
+    from lo, voxel apart, and whether anything was added. Notes what it skips; `used` gets the
+    rows that went in."""
     # Every cell starts far from everything; each shape changes only the cells it can reach
     # (its box padded by its Blend), so a small shape costs little on a big form.
     volume = np.full(tuple(dims), _FAR, dtype=np.float32)
@@ -1841,6 +1852,278 @@ def fuse(shapes, rows, resolution):
         join_in(volume, run[0], first, g0, g1, group)
         started = True
     np.nan_to_num(volume, copy=False, nan=_FAR, posinf=_FAR, neginf=-_FAR)   # a degenerate shape: no surface of its own
+    return volume, started
+
+
+class _Blocks:
+    """A sparse grid's blocks near the surface: each SPARSE_BLOCK cells a side, its corner points
+    shared with its neighbours. Block b's points are grid points blocks[b] * B + (0..B)^3."""
+
+    def __init__(self, lo, voxel, blocks, shape):
+        self.lo, self.voxel, self.blocks = lo, voxel, blocks
+        self.B = SPARSE_BLOCK
+        n = self.B + 1
+        self.local = np.stack(np.meshgrid(*(np.arange(n),) * 3, indexing="ij"), axis=-1).reshape(-1, 3)
+        self.lookup = np.full(shape, -1, dtype=np.int64)
+        self.lookup[tuple(blocks.T)] = np.arange(len(blocks))
+        self.size = self.B * voxel
+
+    def near(self, box_lo, box_hi):
+        """The blocks (ids, ascending) whose cells reach into the box."""
+        i0 = np.maximum(np.floor((np.asarray(box_lo) - self.lo) / self.size).astype(int), 0)
+        i1 = np.minimum(np.floor((np.asarray(box_hi) - self.lo) / self.size).astype(int),
+                        np.array(self.lookup.shape) - 1)
+        if np.any(i1 < i0):
+            return np.zeros(0, dtype=np.int64)
+        ids = self.lookup[i0[0]:i1[0] + 1, i0[1]:i1[1] + 1, i0[2]:i1[2] + 1].ravel()
+        return np.sort(ids[ids >= 0])
+
+    def points(self, ids):
+        """The grid points of blocks ids, (len(ids) * (B+1)^3, 3): from whole-numbered indices, so a
+        point two blocks share is the same number in both."""
+        idx = self.blocks[ids][:, None, :] * self.B + self.local[None]
+        return self.lo + idx.reshape(-1, 3) * self.voxel
+
+
+#: Blocks worked out at once, to keep a shape's temporaries small.
+_BLOCK_BATCH = 2048
+
+
+def _subset(ids, sel):
+    """Where the ids sel are in the ascending ids (and which of sel are there)."""
+    pos = np.searchsorted(ids, sel)
+    pos = np.minimum(pos, len(ids) - 1)
+    ok = ids[pos] == sel if len(ids) else np.zeros(len(sel), dtype=bool)
+    return pos[ok]
+
+
+def _blocks_field(shape, grid, ids, pad):
+    """A shape's distance at the points of blocks ids, (len(ids), (B+1)^3): each of its copies
+    worked out only in the blocks within pad of its box, the rest _FAR; then finished."""
+    n3 = (grid.B + 1) ** 3
+    d = np.full((len(ids), n3), _FAR, dtype=np.float32)
+    if not len(ids):
+        return d
+    grow = pad + float(shape.get("bevel", 0.0)) + max(float(shape.get("inflate", 0.0)), 0.0) \
+        + max(float(shape.get("shell", 0.0)), 0.0)
+    for one in copies(shape):
+        b_lo, b_hi = _bounds_one(one)
+        pos = _subset(ids, grid.near(b_lo - grow, b_hi + grow))
+        if not len(pos):
+            continue
+        formula, order = _implicit_local(one)
+        rot, t = one["rot"].T, one["t"]
+        for s0 in range(0, len(pos), _BLOCK_BATCH):
+            part = pos[s0:s0 + _BLOCK_BATCH]
+            q = (grid.points(ids[part]) - t) @ rot
+            val = np.asarray(formula(q[:, order]), dtype=np.float32).reshape(len(part), n3)
+            d[part] = np.minimum(d[part], val)
+    return finish(d, shape)
+
+
+def fuse_sparse(shapes, rows, lo, voxel, dims, notes, used):
+    """fuse's result worked out sparsely, for a big grid of formula shapes: the field first on a
+    grid SPARSE_BLOCK times coarser (fuse_volume), which marks the blocks of fine cells the surface
+    can be in -- a corner with a different sign, or nearer than the block's diagonal (a distance
+    is never more than the way to the surface) -- then the rows joined again at those blocks'
+    points only (the same ops, point by point), and those meshed a tile of blocks at a time (the
+    rest of a tile one sign, from the coarse grid), the tiles' shared vertices welded."""
+    B = SPARSE_BLOCK
+    nb = -(-(np.asarray(dims) - 1) // B)                 # blocks along each side
+    coarse, started = fuse_volume(shapes, rows, lo, voxel * B, nb + 1, [], [])
+    if not started or coarse.min() >= 0 or coarse.max() <= 0:
+        return None, None, None, notes + ["no surface: everything is cut away"], used
+    noise = max((float(s.get("deform", {}).get("noise", 0.0)) for s in shapes if s is not None), default=0.0)
+    pushed = max((abs(float(r.get("distance", 0.0))) for r in rows if r.get("op") == "Extrude"), default=0.0)
+    reach = np.sqrt(3.0) * B * voxel + 2.0 * voxel + noise + pushed
+    views = [coarse[x:x + nb[0], y:y + nb[1], z:z + nb[2]] for x in (0, 1) for y in (0, 1) for z in (0, 1)]
+    least = np.min([np.abs(v) for v in views], axis=0)
+    crossed = np.any([v < 0 for v in views], axis=0) & np.any([v > 0 for v in views], axis=0)
+    active = (least < reach) | crossed
+    blocks = np.argwhere(active)
+    if len(blocks) > MAX_SPARSE_BLOCKS:
+        notes.append(f"too fine: {len(blocks)} blocks near the surface (at most {MAX_SPARSE_BLOCKS}); "
+                     "lower Final Resolution")
+        return None, None, None, notes, used
+    grid = _Blocks(lo, voxel, blocks, tuple(nb))
+    n3 = (B + 1) ** 3
+    field = np.full((len(blocks), n3), _FAR, dtype=np.float32)
+    every = np.arange(len(blocks))
+    started = False
+    blends = [max(float(r["blend"]), 0.0) + _push(r) if r.get("on", True) else 0.0 for r in rows]
+    later = np.maximum.accumulate(blends[::-1])[::-1] if blends else []
+
+    def shape_at(i, reach_i):
+        """(ids, d): row i's distance at the blocks it can change, or None when it is skipped."""
+        shape = shapes[i]
+        if shape is None:
+            notes.append(f"{row_name(rows[i], i)}: skipped, not a shape")
+            return None
+        b_lo, b_hi = shape_bounds(shape)
+        pad = reach_i + 3 * voxel
+        ids = grid.near(b_lo - pad, b_hi + pad)
+        return ids, _blocks_field(shape, grid, ids, pad)
+
+    def join_in(target, tids, i, row, ids, d):
+        """Row i's distance d at blocks ids joined into target (its rows the blocks tids)."""
+        k = max(float(row["blend"]), 0.0)
+        pos = _subset(tids, ids)
+        if len(pos) != len(ids):                          # only the blocks target has
+            keep = np.isin(ids, tids)
+            ids, d = ids[keep], d[keep]
+        if row["op"] == "Extrude":
+            if len(ids):
+                target[pos] -= np.float32(float(row.get("distance", 0.0))) * extrude_mask(d, k)
+            return
+        if len(ids) and avoid_names(row) and k > 0:
+            near = None
+            for j, (other_shape, other) in enumerate(zip(shapes, rows)):
+                if j == i or other_shape is None or not other.get("on", True) or row_name(other, j) not in avoid_names(row):
+                    continue
+                o = _blocks_field(other_shape, grid, ids, k + 3 * voxel)
+                near = o if near is None else np.minimum(near, o)
+            if near is not None:
+                k = (k * fade(near / k)).astype(np.float32)
+        join = join_of(row)
+        if row["op"] == "Intersect":
+            kept = target[pos].copy()
+            target.fill(_FAR)
+            if len(ids):
+                target[pos] = join(kept, d, k)
+        elif len(ids):
+            target[pos] = join(target[pos], d, k)
+
+    for run in runs(rows):
+        first = rows[run[0]]
+        if not started and first["op"] != "Add":
+            notes.append(f"{row_name(first, run[0])}: skipped, nothing above to {first['op'].lower()}")
+            continue
+        if len(run) == 1:
+            got = shape_at(run[0], float(later[run[0]]))
+            if got is None:
+                continue
+            join_in(field, every, run[0], first, *got)
+            started = True
+            used.append(run[0])
+            continue
+        members, begun = [], False
+        for i in run:
+            row = rows[i] if i != run[0] else {**first, "op": "Add", "blend": 0.0, "avoid": ""}
+            if not begun and row["op"] != "Add":
+                notes.append(f"{row_name(rows[i], i)}: skipped, nothing above in its group to {row['op'].lower()}")
+                continue
+            got = shape_at(i, max(float(later[i]), blends[run[0]]))
+            if got is None:
+                continue
+            members.append((i, row, got))
+            begun = begun or row["op"] != "Extrude"
+        if not begun:
+            continue
+        gids = np.unique(np.concatenate([g[0] for _i, _r, g in members]))
+        group = np.full((len(gids), n3), _FAR, dtype=np.float32)
+        for i, row, (ids, d) in members:
+            join_in(group, gids, i, row, ids, d)
+            used.append(i)
+        join_in(field, every, run[0], first, gids, group)
+        started = True
+    np.nan_to_num(field, copy=False, nan=_FAR, posinf=_FAR, neginf=-_FAR)
+    if not started:
+        return None, None, None, notes + ["no surface: everything is cut away"], used
+    field[field == 0.0] = np.float32(1e-6 * voxel)
+    verts, faces, field_n = _mesh_blocks(grid, field, np.sign(coarse[:-1, :-1, :-1]), voxel)
+    if verts is None:
+        return None, None, None, notes + ["no surface: everything is cut away"], used
+    faces, normals = _orient(verts, faces)
+    normals = _field_normals(field_n, normals)
+    return verts, faces, normals, notes, used
+
+
+def _mesh_blocks(grid, field, signs, voxel):
+    """(verts, faces, normals) of the blocks' field: marching cubes on tiles of SPARSE_TILE blocks
+    a side -- the tile's blocks near the surface (and its neighbours' points on its faces) their
+    values, the rest of it the one sign its coarse corner has -- then the vertices the tiles share
+    on their faces welded."""
+    B, T = grid.B, SPARSE_TILE
+    n = B + 1
+    tiles = np.unique(grid.blocks // T, axis=0)
+    shape = np.array(grid.lookup.shape)
+    all_v, all_f, all_n, count = [], [], [], 0
+    for tile in tiles:
+        b0 = tile * T
+        b1 = np.minimum(b0 + T, shape)                    # the tile's blocks: b0..b1
+        size = (b1 - b0) * B + 1
+        # Each block's cells the sign of its coarse corner (no surface in it unless it is near).
+        sign = signs[b0[0]:b1[0], b0[1]:b1[1], b0[2]:b1[2]].astype(np.float32)
+        sign[sign == 0] = 1.0
+        fill = np.float32(4 * B * voxel)
+        vol = np.repeat(np.repeat(np.repeat(sign, B, 0), B, 1), B, 2) * fill
+        vol = np.pad(vol, ((0, 1), (0, 1), (0, 1)), mode="edge")[:size[0], :size[1], :size[2]]
+        # Every near block whose points reach into the tile: its own, and its neighbours' faces.
+        lo_b, hi_b = np.maximum(b0 - 1, 0), np.minimum(b1, shape - 1)
+        ids = grid.lookup[lo_b[0]:hi_b[0] + 1, lo_b[1]:hi_b[1] + 1, lo_b[2]:hi_b[2] + 1].ravel()
+        ids = ids[ids >= 0]
+        if not len(ids):
+            continue
+        any_near = False
+        for b in ids:
+            off = (grid.blocks[b] - b0) * B                   # the block's first point in the tile
+            s0 = np.maximum(off, 0)
+            s1 = np.minimum(off + n, size)
+            if np.any(s1 <= s0):
+                continue
+            block = field[b].reshape(n, n, n)
+            vol[s0[0]:s1[0], s0[1]:s1[1], s0[2]:s1[2]] = block[s0[0] - off[0]:s1[0] - off[0],
+                                                               s0[1] - off[1]:s1[1] - off[1],
+                                                               s0[2] - off[2]:s1[2] - off[2]]
+            any_near = any_near or np.all((grid.blocks[b] >= b0) & (grid.blocks[b] < b1))
+        if not any_near or vol.min() >= 0 or vol.max() <= 0:
+            continue
+        try:
+            v, f, nrm, _ = marching_cubes(vol, 0.0, spacing=(voxel, voxel, voxel), allow_degenerate=False)
+        except RuntimeError:
+            continue
+        all_v.append(v + grid.lo + b0 * B * voxel)
+        all_f.append(f + count)
+        all_n.append(nrm)
+        count += len(v)
+    if not all_v:
+        return None, None, None
+    verts = np.concatenate(all_v).astype(np.float64)
+    faces = np.concatenate(all_f).astype(np.int64)
+    normals = np.concatenate(all_n).astype(np.float64)
+    # Weld: a vertex on a tile's face is worked out by both tiles from the same two values.
+    key = np.round((verts - grid.lo) / voxel * 4096.0).astype(np.int64)
+    _u, first, inverse = np.unique(key, axis=0, return_index=True, return_inverse=True)
+    inverse = inverse.reshape(-1)
+    merged_n = np.zeros((len(first), 3))
+    np.add.at(merged_n, inverse, normals)
+    faces = inverse[faces]
+    keep = (faces[:, 0] != faces[:, 1]) & (faces[:, 1] != faces[:, 2]) & (faces[:, 0] != faces[:, 2])
+    faces = faces[keep]
+    # The same triangle from two tiles (a cell on both their faces): once.
+    _u, once = np.unique(np.sort(faces, axis=1), axis=0, return_index=True)
+    faces = faces[np.sort(once)]
+    return verts[first], faces, merged_n
+
+
+def fuse(shapes, rows, resolution):
+    """(verts, faces, normals, notes, used) of the shapes joined by their rows' ops.
+
+    shapes[i] is row i's shape as read_shape gives it (or None); verts is None when there is
+    no surface. `used` are the rows whose shape went into the result.
+    """
+    notes, used = [], []
+    if not any(s is not None and r["op"] == "Add" and r.get("on", True) for s, r in zip(shapes, rows)):
+        return None, None, None, ["add a shape: + Cube, + Sphere, ... or one under Shapes"], used
+    grid = grid_of(shapes, rows, resolution)
+    if grid is None:
+        return None, None, None, ["no surface: everything is cut away"], used
+    lo, hi, voxel, dims, capped = grid
+    if capped:
+        notes.append(f"resolution capped at {int(dims.max())} cells")
+    if sparse_ok(shapes, rows) and int(np.prod(dims)) > SPARSE_FROM:
+        return fuse_sparse(shapes, rows, lo, voxel, dims, notes, used)
+    volume, started = fuse_volume(shapes, rows, lo, voxel, dims, notes, used)
     if not started or volume.min() >= 0 or volume.max() <= 0:
         return None, None, None, notes + ["no surface: everything is cut away"], used
     try:
@@ -2652,7 +2935,7 @@ def main():
                            "Final: meshed at Final Resolution, for an export or a render."),
         chunk.Slider("resolution", "Resolution", default_value=64, min_value=8, max_value=256, is_int=True,
                      flags=_LABELED, tooltip="Preview: cells along the form's longest side."),
-        chunk.Slider("final_resolution", "Final Resolution", default_value=200, min_value=16, max_value=400,
+        chunk.Slider("final_resolution", "Final Resolution", default_value=200, min_value=16, max_value=2000,
                      is_int=True, flags=_LABELED, tooltip="Final: cells along the form's longest side."),
         chunk.Menu("parts", "Materials As", menu_items=PARTS, default_value="Subsets", flags=_LABELED,
                    tooltip="Subsets: one mesh, a face subset per Material (bind each with Bind Material).\n"
