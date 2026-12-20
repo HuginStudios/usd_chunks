@@ -635,14 +635,25 @@ def test_materials_as_meshes_makes_a_mesh_each(scene):
     assert len(_points(stage, "/sculpt/rubber")[1]) > 50
 
 
-def test_a_tube_worked_out_in_bins_is_the_tube_worked_out_everywhere():
+def _tube_everywhere(m, q, ctrl, r0, r1):
+    """Every piece of the tube worked out at every point: what sdf_tube's skipping must match."""
+    knots = m.bezier(ctrl, np.linspace(0.0, 1.0, m.CURVE_SEGMENTS + 1))
+    ends = m.tube_radii(r0, r1, None, m.CURVE_SEGMENTS)
+    return np.min([m.sdf_round_cone(q, knots[i], knots[i + 1], ends[i], ends[i + 1])
+                   for i in range(m.CURVE_SEGMENTS)], axis=0)
+
+
+@pytest.mark.parametrize("spread", ["box", "line"])
+def test_a_tube_skipping_pieces_is_the_tube_worked_out_everywhere(spread):
     m = _module()
     ctrl = np.array([[0.0, 0.0, 0.0], [1.0, 2.0, 0.5], [2.0, -1.0, 1.0], [3.0, 0.5, 2.0]])
-    q = np.random.default_rng(3).uniform(-1.0, 4.0, (20000, 3))     # enough points for bins
-    binned = m.sdf_tube(q, ctrl, 0.05, 0.2)
-    # A thousand at a time is too few for bins: every piece at every point.
-    every = np.concatenate([m.sdf_tube(q[k:k + 1000], ctrl, 0.05, 0.2) for k in range(0, len(q), 1000)])
-    assert np.allclose(binned, every, atol=1e-12)
+    rng = np.random.default_rng(3)
+    if spread == "box":
+        q = rng.uniform(-1.0, 4.0, (100000, 3))
+    else:   # points along a line, a hair off it: a ray through a twisted Curve
+        t = rng.uniform(0.0, 1.0, (100000, 1))
+        q = np.array([-1.0, -1.0, 0.0]) + t * np.array([5.0, 3.0, 2.0]) + rng.normal(0.0, 1e-7, (100000, 3))
+    assert np.allclose(m.sdf_tube(q, ctrl, 0.05, 0.2), _tube_everywhere(m, q, ctrl, 0.05, 0.2), atol=1e-12)
 
 
 def test_a_curve_with_a_radius_on_each_point_swells_between_them(scene):

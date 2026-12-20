@@ -398,7 +398,6 @@ def bezier(ctrl, t):
 
 
 #: Points a bin of sdf_tube holds, about: a bin is skipped by every piece that cannot be nearest.
-TUBE_BIN = 512
 
 
 def _to_pieces(q, a, e):
@@ -451,34 +450,41 @@ def sdf_tube(q, ctrl, r0, r1, segments=CURVE_SEGMENTS, radii=None):
     (sdf_round_cone): the exact surface round two balls, so a steep taper joins smoothly where
     a radius taken at the nearest point of the axis would step at every knot.
 
-    Many points are put in bins, and a piece is worked out only in the bins where it can be the
-    nearest (its distance from the bin's middle, less the bin's half diagonal and its radius,
-    under the most any piece can be there): a long cable lying across its box costs the cells
-    near it, not the box's. The same answer as working out every piece everywhere."""
+    Each point works out only the pieces that can be its nearest. A piece's round cone holds the
+    capsule of its smaller radius and is held by the capsule of its larger one, so its distance
+    is between the distance to its axis less either radius: a piece whose least is more than
+    another piece's most is never nearest. Points are put in bins half a piece long (only the
+    bins that hold some), and that is worked out at each bin's middle, less its half diagonal:
+    the same for points packed in a box, strewn in a sparse grid's blocks or along a line. The
+    same answer as working out every piece everywhere."""
     knots = bezier(ctrl, np.linspace(0.0, 1.0, segments + 1))
     a, e = knots[:-1], np.diff(knots, axis=0)
     ends = tube_radii(r0, r1, radii, segments)
+    r_min, r_max = np.minimum(ends[:-1], ends[1:]), np.maximum(ends[:-1], ends[1:])
     best = np.full(len(q), np.inf)
-    if len(q) < 4 * TUBE_BIN:
-        everywhere = np.arange(len(q))
-        todo = [everywhere] * segments
-    else:
-        lo, hi = q.min(axis=0), q.max(axis=0)
-        size = max(float(np.prod(np.maximum(hi - lo, 1e-9)) * TUBE_BIN / len(q)) ** (1.0 / 3.0), 1e-9)
-        span = np.floor((hi - lo) / size).astype(np.int64) + 1
-        cells = np.minimum(np.floor((q - lo) / size).astype(np.int64), span - 1)
-        which = (cells[:, 0] * span[1] + cells[:, 1]) * span[2] + cells[:, 2]        # every bin, empty ones too
-        bins = np.stack(np.unravel_index(np.arange(int(np.prod(span))), tuple(span)), axis=1)
-        dist, _h = _to_pieces(lo + (bins + 0.5) * size, a, e)
-        half = size * np.sqrt(3.0) / 2.0
-        r_min, r_max = np.minimum(ends[:-1], ends[1:]), np.maximum(ends[:-1], ends[1:])
-        most = (dist + half - r_min).min(axis=1)                      # every point in the bin is at most this
-        can = dist - half - r_max <= most[:, None]                     # bins x pieces: may be the nearest there
-        todo = [np.flatnonzero(can[which, i]) for i in range(segments)]
+    if not len(q):
+        return best
+    lo, hi = q.min(axis=0), q.max(axis=0)
+    piece = float(np.mean(_length(e)))
+    size = max(piece / 2.0, float(np.max(hi - lo)) / 1024.0, 1e-9)
+    cells = np.floor((q - lo) / size).astype(np.int64)
+    span = cells.max(axis=0) + 1
+    keys = (cells[:, 0] * span[1] + cells[:, 1]) * span[2] + cells[:, 2]
+    used, which = np.unique(keys, return_inverse=True)
+    which = which.reshape(-1)
+    middle = lo + (np.stack(np.unravel_index(used, tuple(span)), axis=1) + 0.5) * size
+    dist, _h = _to_pieces(middle, a, e)
+    half = size * np.sqrt(3.0) / 2.0
+    most = (dist + half - r_min).min(axis=1)                      # every point in the bin is at most this
+    can = dist - half - r_max <= most[:, None]                     # bins x pieces: may be the nearest there
+    by_bin = np.argsort(which, kind="stable")
+    starts = np.searchsorted(which[by_bin], np.arange(len(used) + 1))
     for i in range(segments):
-        at = todo[i]
-        if not len(at):
+        bins = np.flatnonzero(can[:, i])
+        if not len(bins):
             continue
+        at = np.concatenate([by_bin[starts[b]:starts[b + 1]] for b in bins]) if len(bins) < 64 else \
+            np.flatnonzero(can[which, i])
         best[at] = np.minimum(best[at], sdf_round_cone(q[at], a[i], a[i] + e[i], ends[i], ends[i + 1]))
     return best
 
