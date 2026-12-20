@@ -1121,3 +1121,18 @@ def test_sharp_cuts_and_blends_stay_closed_and_keep_their_volume(scene):
     pts, tris = _points(scene.get_stage(), "/sharp")
     assert _welded_closed(pts, tris)
     assert _volume(pts, tris) == pytest.approx(_volume(dense_pts, dense_tris), rel=0.01)
+
+
+def test_simplify_merges_a_flat_face_s_cells_and_keeps_its_corners_and_closure(scene):
+    rows = [_row_of("Cube", sx=1.0, sy=1.0, sz=1.0, rx=20.0, ry=30.0),
+            _row_of("Cylinder", op="Subtract", sx=0.4, sy=2.0, sz=0.4)]
+    _own(scene, rows, resolution=64, surface="Sharp", simplify=0.0)
+    full_pts, full_tris = _points(scene.get_stage(), "/sculpt")
+    _own(scene, rows, resolution=64, surface="Sharp", simplify=0.05, prim_path="/merged")
+    pts, tris = _points(scene.get_stage(), "/merged")
+    assert _welded_closed(pts, tris)
+    assert len(tris) < 0.5 * len(full_tris), (len(tris), len(full_tris))
+    assert _volume(pts, tris) == pytest.approx(_volume(full_pts, full_tris), rel=0.003)
+    # Still on the surface: every merged vertex near one of the full mesh's.
+    from scipy.spatial import cKDTree
+    assert cKDTree(full_pts).query(pts)[0].max() < 2.0 / 64

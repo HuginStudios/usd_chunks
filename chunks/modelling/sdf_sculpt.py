@@ -2042,7 +2042,7 @@ def _margin(shapes, rows, voxel):
     return 3.0 * voxel + noise + pushed
 
 
-def fuse_sparse(shapes, rows, lo, voxel, dims, notes, used, sharp=False):
+def fuse_sparse(shapes, rows, lo, voxel, dims, notes, used, sharp=False, simplify=0.0):
     """fuse's result worked out sparsely, for a big grid of formula shapes, by an octree: the
     field at the middles of a few big cells; a cell farther from the surface than its half
     diagonal holds none of it (a distance changes no faster than the way moved) and stops
@@ -2083,7 +2083,7 @@ def fuse_sparse(shapes, rows, lo, voxel, dims, notes, used, sharp=False):
         got = _mesh_leaves(shapes, rows, leaves, levels, cells, lo, voxel, corners_only=True)
         if got is None:
             return None, None, None, notes + ["no surface: everything is cut away"], used
-        verts, faces, normals = _dual_contour(shapes, rows, *got, lo, voxel, dims)
+        verts, faces, normals = _dual_contour(shapes, rows, *got, lo, voxel, dims, simplify)
         if not len(faces):
             return None, None, None, notes + ["no surface: everything is cut away"], used
         return verts, faces, normals, notes, used
@@ -2239,6 +2239,10 @@ QEF_REACH = 0.5
 CREASE = 0.2
 #: Faces at a crease vertex smoothed together when their normals are within this (degrees).
 CREASE_ANGLE = 40.0
+#: Sharp's Simplify: cells merged up to 2 ** this a side (an octree tile's size).
+MERGE_LEVELS = 5
+#: Normals in a merged block within this of their mean (degrees): one sheet, flat enough.
+MERGE_CONE = 30.0
 
 
 def field_gradient(shapes, rows, points, voxel):
@@ -2271,13 +2275,51 @@ def _qef(points, normals, owner, n, lo_cell):
     return x, w[:, 1] / top[:, 0]
 
 
-def _dual_contour(shapes, rows, cells, values, lo, voxel, dims):
+def _corner_pieces():
+    """(piece, count): for each of a cell's 256 inside/outside patterns, the piece of surface each
+    inside corner's crossings make (-1 outside), and how many: inside corners joined along the
+    cube's edges are one piece; two that only touch across a face's diagonal are two (the
+    choice its neighbour makes too, from the same face, so the pieces meet up)."""
+    piece = np.full((256, 8), -1, dtype=np.int64)
+    count = np.zeros(256, dtype=np.int64)
+    links = [(int(a), int(b)) for a, b, _x in _EDGES]
+    for config in range(256):
+        inside = [(config >> k) & 1 for k in range(8)]
+        label = list(range(8))
+
+        def root(k):
+            while label[k] != k:
+                k = label[k]
+            return k
+        for a, b in links:
+            if inside[a] and inside[b]:
+                label[root(a)] = root(b)
+        roots = sorted({root(k) for k in range(8) if inside[k]})
+        for k in range(8):
+            if inside[k]:
+                piece[config, k] = roots.index(root(k))
+        count[config] = len(roots)
+    return piece, count
+
+
+_PIECE, _PIECES = _corner_pieces()
+#: Each axis's cell edge from a lower corner: _EDGE_OF[axis, corner] is its number in _EDGES.
+_EDGE_OF = np.full((3, 8), -1, dtype=np.int64)
+for _k, (_a, _b, _x) in enumerate(_EDGES):
+    _EDGE_OF[_x, _a] = _k
+
+
+def _dual_contour(shapes, rows, cells, values, lo, voxel, dims, simplify=0.0):
     """(verts, faces, normals) by dual contouring the cells (n x 3, in grid cells) the surface
-    crosses, their eight corners' field values (n x 8)."""
-    n = len(cells)
+    crosses, their eight corners' field values (n x 8). A vertex for each piece of surface in a
+    cell (_corner_pieces): two sheets through one cell stay two. simplify: merge blocks of cells
+    on flat parts into one vertex while it stays this many cells from their crossings' planes."""
     order = np.argsort(_cell_key(cells, dims))
     cells, values = cells[order], values[order]
     ckey = _cell_key(cells, dims)
+    config = ((values < 0) * (1 << np.arange(8))).sum(axis=1)
+    first_v = np.concatenate([[0], np.cumsum(_PIECES[config])])
+    n = int(first_v[-1])                                           # vertices: pieces of cells
     va, vb = values[:, _EDGES[:, 0]], values[:, _EDGES[:, 1]]
     ci, ei = np.nonzero((va < 0) != (vb < 0))
     a, b = va[ci, ei].astype(np.float64), vb[ci, ei].astype(np.float64)
@@ -2286,32 +2328,127 @@ def _dual_contour(shapes, rows, cells, values, lo, voxel, dims):
     axis = _EDGES[ei, 2]
     at = start.astype(np.float64)
     at[np.arange(len(at)), axis] += t
+    inside_corner = np.where(a < 0, _EDGES[ei, 0], _EDGES[ei, 1])
+    owner = first_v[ci] + _PIECE[config[ci], inside_corner]        # each crossing's vertex
+    v_cell = np.repeat(np.arange(len(cells)), _PIECES[config])
     # Each crossing's normal once (an edge is in four cells).
     ekey = _cell_key(start, dims) * 3 + axis
     _u, first, inverse = np.unique(ekey, return_index=True, return_inverse=True)
     normal = field_gradient(shapes, rows, lo + at[first] * voxel, voxel)[inverse.reshape(-1)]
-    vert, second = _qef(at, normal, ci, n, cells.astype(np.float64))
+    vert, second = _qef(at, normal, owner, n, cells[v_cell].astype(np.float64))
     smooth = np.zeros((n, 3))
-    np.add.at(smooth, ci, normal)
+    np.add.at(smooth, owner, normal)
     smooth /= np.maximum(_length(smooth)[:, None], 1e-20)
-    # A quad round each crossed edge whose lower end is a cell's first corner.
+    crease = second > CREASE
+    vid = np.arange(n)
+    if simplify > 0:
+        vid, vert, smooth, crease = _merge_flat(cells[v_cell], at, normal, owner, vert, smooth, crease, dims,
+                                                simplify)
+    # A quad round each crossed edge whose lower end is a cell's first corner: in each of the four
+    # cells, the vertex of the piece that edge is in.
     own = _OCTANTS[_EDGES[ei, 0]].sum(axis=1) == 0
     e_cell, e_axis = cells[ci[own]], axis[own]
     inside = va[ci[own], ei[own]] < 0                              # inside at the lower end: faces +axis
     quad_cells = e_cell[:, None, :] + _ROUND[e_axis]               # (m, 4, 3)
     qkey = _cell_key(quad_cells.reshape(-1, 3), dims)
-    pos = np.minimum(np.searchsorted(ckey, qkey), n - 1)
-    found = (ckey[pos] == qkey).reshape(-1, 4).all(axis=1)
-    quads = pos.reshape(-1, 4)[found]
-    flip = ~inside[found]
+    pos = np.minimum(np.searchsorted(ckey, qkey), len(ckey) - 1).reshape(-1, 4)
+    found = (ckey[pos.reshape(-1)] == qkey).reshape(-1, 4).all(axis=1)
+    pos, e_axis, inside, quad_cells, e_cell = pos[found], e_axis[found], inside[found], quad_cells[found], e_cell[found]
+    lower = (e_cell[:, None, :] - quad_cells)                      # the edge's lower end in each cell
+    corner = (lower[:, :, 0] * 4 + lower[:, :, 1] * 2 + lower[:, :, 2])
+    upper = corner + np.array([4, 2, 1])[e_axis][:, None]
+    in_corner = np.where(inside[:, None], corner, upper)
+    quads = first_v[pos] + _PIECE[config[pos], in_corner]
+    flip = ~inside
     quads[flip] = quads[flip][:, ::-1]
     # Two triangles each, split along the shorter diagonal.
-    p = vert[quads]
+    p = vert[vid[quads]]
     short = _length(p[:, 0] - p[:, 2]) <= _length(p[:, 1] - p[:, 3])
     tris = np.concatenate([np.where(short[:, None], quads[:, [0, 1, 2]], quads[:, [0, 1, 3]]),
                            np.where(short[:, None], quads[:, [0, 2, 3]], quads[:, [1, 2, 3]])])
-    tris = tris[(tris[:, 0] != tris[:, 1]) & (tris[:, 1] != tris[:, 2]) & (tris[:, 0] != tris[:, 2])]
-    return _crease_split(lo + vert * voxel, tris, smooth, second > CREASE)
+    cell_tris = tris
+    for _round in range(8):
+        tris = vid[cell_tris]
+        tris = tris[(tris[:, 0] != tris[:, 1]) & (tris[:, 1] != tris[:, 2]) & (tris[:, 0] != tris[:, 2])]
+        if simplify <= 0:
+            break
+        # A merge can fold two triangles onto each other, back to back: both go.
+        _u, inverse, counts = np.unique(np.sort(tris, axis=1), axis=0, return_inverse=True, return_counts=True)
+        tris = tris[counts[inverse.reshape(-1)] == 1]
+        # An edge more than two faces share: the merged vertices at its ends are taken apart again.
+        half = np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
+        key = half[:, 0].astype(np.int64) * len(vert) + half[:, 1]
+        _k, counts = np.unique(key, return_counts=True)
+        bad = _k[counts > 1]
+        if not len(bad):
+            break
+        apart = np.unique(np.concatenate([bad // len(vert), bad % len(vert)]))
+        apart = apart[apart >= n]                                   # merged ones only
+        if not len(apart):
+            break
+        undo = np.isin(vid, apart)
+        vid[undo] = np.arange(n)[undo]
+    if simplify > 0:
+        used, tris = np.unique(tris, return_inverse=True)
+        tris = tris.reshape(-1, 3)
+        vert, smooth, crease = vert[used], smooth[used], crease[used]
+    return _crease_split(lo + vert * voxel, tris, smooth, crease)
+
+
+def _merge_flat(cells, at, normal, ci, vert, smooth, crease, dims, tolerance):
+    """(vid, verts, smooth, crease): blocks of 2, 4, ... cells a side merged into one vertex, a level
+    at a time, while every block below merged too, their crossings' normals are within MERGE_CONE
+    of their mean and the planes through them meet within `tolerance` cells (RMS) of one point in
+    the block: a flat face's cells, not an edge's or a thin wall's two sides. vid: each cell's vertex."""
+    n = len(cells)
+    vid = np.arange(n)
+    verts, smooth_l, crease_l = [vert], [smooth], [crease]
+    count = n
+    ok = np.ones(n, dtype=bool)                                    # the cell's block merged so far
+    proj = np.einsum("ij,ij->i", normal, at)
+    nn = normal[:, :, None] * normal[:, None, :]
+    cos_cone = np.cos(np.radians(MERGE_CONE))
+    for level in range(1, MERGE_LEVELS + 1):
+        block = cells >> level
+        _u, inv = np.unique(_cell_key(block, dims), return_inverse=True)
+        inv = inv.reshape(-1)
+        m = len(_u)
+        e = inv[ci]                                                # each crossing's block
+        def total(x):
+            return np.stack([np.bincount(e, weights=x[:, k], minlength=m) for k in range(x.shape[1])], axis=1)
+        cnt = np.bincount(e, minlength=m).astype(np.float64)
+        a = total(nn.reshape(-1, 9)).reshape(-1, 3, 3)
+        b = total(normal * proj[:, None])
+        c = np.bincount(e, weights=proj * proj, minlength=m)
+        mass = total(at) / np.maximum(cnt, 1)[:, None]
+        mean = total(normal)
+        mean /= np.maximum(_length(mean)[:, None], 1e-20)
+        w, v = np.linalg.eigh(a)
+        top = np.maximum(w[:, 2:3], 1e-30)
+        winv = np.where(w > QEF_FLAT * top, 1.0 / np.maximum(w, 1e-30), 0.0)
+        x = mass + np.einsum("nij,nj,nkj,nk->ni", v, winv, v, b - np.einsum("nij,nj->ni", a, mass))
+        corner = (block[np.unique(inv, return_index=True)[1]] << level).astype(np.float64)
+        inside = np.all((x >= corner) & (x <= corner + (1 << level)), axis=1)   # its own point, unclamped
+        err = np.einsum("ni,nij,nj->n", x, a, x) - 2 * np.einsum("ni,ni->n", x, b) + c
+        rms = np.sqrt(np.maximum(err, 0.0) / np.maximum(cnt, 1))
+        wide = np.bincount(e, weights=(np.einsum("ij,ij->i", normal, mean[e]) < cos_cone).astype(np.float64),
+                           minlength=m) > 0
+        all_ok = np.bincount(inv, weights=(~ok).astype(np.float64), minlength=m) == 0
+        many = np.bincount(inv, minlength=m) > 1
+        merge = all_ok & ~wide & (rms < tolerance) & many & inside
+        alone = all_ok & ~many                                     # one cell: as good as merged
+        if not merge.any() and not alone.any():
+            break
+        new_id = np.full(m, -1)
+        new_id[merge] = count + np.arange(merge.sum())
+        count += int(merge.sum())
+        verts.append(x[merge])
+        smooth_l.append(mean[merge])
+        crease_l.append(np.zeros(int(merge.sum()), dtype=bool))
+        took = merge[inv]
+        vid[took] = new_id[inv[took]]
+        ok = took | alone[inv]
+    return vid, np.concatenate(verts), np.concatenate(smooth_l), np.concatenate(crease_l)
 
 
 def _cell_key(c, dims):
@@ -2356,12 +2493,13 @@ def _crease_split(verts, tris, smooth, crease):
     return verts[corner_v[first]], inverse.reshape(-1, 3), out_n
 
 
-def fuse(shapes, rows, resolution, sharp=False):
+def fuse(shapes, rows, resolution, sharp=False, simplify=0.0):
     """(verts, faces, normals, notes, used) of the shapes joined by their rows' ops.
 
     shapes[i] is row i's shape as read_shape gives it (or None); verts is None when there is
     no surface. `used` are the rows whose shape went into the result. `sharp`: by dual
-    contouring (its edges and corners where the shapes' are), for formula shapes only.
+    contouring (its edges and corners where the shapes' are), for formula shapes only;
+    `simplify` merges its cells on flat parts (see _merge_flat).
     """
     notes, used = [], []
     if not any(s is not None and r["op"] == "Add" and r.get("on", True) for s, r in zip(shapes, rows)):
@@ -2376,7 +2514,7 @@ def fuse(shapes, rows, resolution, sharp=False):
         notes.append("Sharp needs formula shapes only (a Mesh row): smooth instead")
         sharp = False
     if sharp or (sparse_ok(shapes, rows) and int(np.prod(dims)) > SPARSE_FROM):
-        return fuse_sparse(shapes, rows, lo, voxel, dims, notes, used, sharp)
+        return fuse_sparse(shapes, rows, lo, voxel, dims, notes, used, sharp, simplify)
     volume, started = fuse_volume(shapes, rows, lo, voxel, dims, notes, used)
     if not started or volume.min() >= 0 or volume.max() <= 0:
         return None, None, None, notes + ["no surface: everything is cut away"], used
@@ -2770,11 +2908,12 @@ def _result(node, stage, out_path, found):
     by_path = {str(p): read_shape(stage, p, out_path, cache) for p in found}
     shapes = [shape_of(stage, r, out_path, cache, by_path) if r["on"] else None for r in rows]
     sharp = node.get_param("surface").value == "Sharp"
-    key = (repr(rows), resolution, sharp, tuple(_key_of(s) for s in shapes))
+    simplify = float(node.get_param("simplify").value) if sharp else 0.0
+    key = (repr(rows), resolution, sharp, simplify, tuple(_key_of(s) for s in shapes))
     cached = _CACHE.get(id(node))
     if cached is not None and cached[0] == key:
         return cached[1]
-    result = fuse(shapes, rows, resolution, sharp)
+    result = fuse(shapes, rows, resolution, sharp, simplify)
     verts, used = result[0], result[4]
     note = field_note(shapes, rows, used, resolution, verts) if verts is not None else None
     result = (*result, note)
@@ -3282,6 +3421,9 @@ def main():
                    tooltip="Smooth: marching cubes, every edge rounded a little.\n"
                            "Sharp: dual contouring -- the shapes' own edges and corners kept sharp "
                            "(formula shapes only)."),
+        chunk.Slider("simplify", "Simplify", default_value=0.05, min_value=0.0, max_value=0.5, flags=_LABELED,
+                     tooltip="Sharp: cells on flat parts merged into bigger triangles while the surface "
+                             "stays within this many cells. 0: every cell its own vertex."),
         chunk.Menu("parts", "Materials As", menu_items=PARTS, default_value="Subsets", flags=_LABELED,
                    tooltip="Subsets: one mesh, a face subset per Material (bind each with Bind Material).\n"
                            "Meshes: a mesh per Material under Prim Path."),
