@@ -70,6 +70,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import zlib
 
 import numpy as np
@@ -293,8 +294,34 @@ def join_of(row):
 # Each takes points in the shape's own frame (unscaled; its axis along Y) and its sizes there.
 
 
+#: Points from which sdf_polygon measures a loop by bins (profile_distance), not every edge.
+POLYGON_BINNED = 4096
+
+
 def sdf_polygon(p, loops):
     """Signed distance in 2D from points p (n, 2) to the region inside the loops (even-odd: holes work).
+
+    Many points: each loop by profile_distance, which measures an edge only from the bins where it
+    can be nearest, and tells inside by the nearest edge's side (a loop is simple); a point is
+    inside when it is inside an odd number of loops. Few: every edge, by crossings."""
+    if len(p) >= POLYGON_BINNED:
+        best = np.full(len(p), np.inf)
+        inside = np.zeros(len(p), dtype=bool)
+        for loop in sorted(loops, key=len, reverse=True):
+            lo, hi = loop.min(axis=0), loop.max(axis=0)
+            gap = np.maximum(np.maximum(lo - p, p - hi), 0.0)
+            idx = np.flatnonzero((gap * gap).sum(axis=1) < best * best)
+            if not len(idx):
+                continue
+            d, ins = profile_distance(p[idx], loop, True, axis=False)
+            best[idx] = np.minimum(best[idx], d)
+            inside[idx] ^= ins
+        return np.where(inside, -1.0, 1.0) * best
+    return _sdf_polygon_edges(p, loops)
+
+
+def _sdf_polygon_edges(p, loops):
+    """sdf_polygon by every edge of every loop near enough, inside by crossings.
 
     A loop is measured only from the points it can be nearest to (its box nearer than the best
     so far), and its crossings counted only for the points in its box: a point outside a closed
@@ -745,12 +772,13 @@ def smooth_profile(pts, closed, steps=PROFILE_STEPS):
 PROFILE_BIN = 1024
 
 
-def profile_distance(p, line, closed):
+def profile_distance(p, line, closed, axis=True):
     """(distance, inside) of 2D points p (n, 2) from the profile `line` (m, 2): an open polyline,
     or closed, a loop whose edges along x = 0 bound it but are no surface (a profile spun round
     that axis). inside: for a closed one, the side of the nearest edge, or at a corner of the
     sum of its two edges' outward normals -- exact for a simple outline, and it needs only the
-    edges near, not every edge's crossing; None for an open one.
+    edges near, not every edge's crossing; None for an open one. axis=False: every edge is
+    surface (an Outline's loop, not a profile spun round x = 0).
 
     Many points are put in bins, and an edge is measured only in the bins where it can be the
     nearest (as sdf_tube): a thin pot's cells near its wall cost the few edges near them."""
@@ -759,14 +787,13 @@ def profile_distance(p, line, closed):
     a = a if closed else line[:-1]
     e = b - a
     ee = np.maximum((e * e).sum(axis=1), 1e-30)
-    axis_edge = (np.abs(a[:, 0]) < 1e-9) & (np.abs(b[:, 0]) < 1e-9) if closed else np.zeros(len(a), bool)
+    axis_edge = ((np.abs(a[:, 0]) < 1e-9) & (np.abs(b[:, 0]) < 1e-9) if closed and axis
+                 else np.zeros(len(a), bool))
     live = np.flatnonzero(~axis_edge)
     n = len(p)
-    best = np.full(n, np.inf)
-    seg = np.zeros(n, dtype=np.int64)
-    h_at = np.zeros(n)
-    if n < 4 * PROFILE_BIN:
-        todo = [np.arange(n)] * len(live)
+    if n < 4 * PROFILE_BIN or len(live) <= 4:
+        which = np.zeros(n, dtype=np.int64)
+        can = np.ones((1, len(live)), dtype=bool)
     else:
         lo, hi = p.min(axis=0), p.max(axis=0)
         size = max(float(np.prod(np.maximum(hi - lo, 1e-9)) * PROFILE_BIN / n) ** 0.5, 1e-9)
@@ -780,17 +807,38 @@ def profile_distance(p, line, closed):
         half = size * np.sqrt(2.0) / 2.0
         most = (dist + half).min(axis=1)
         can = dist - half <= most[:, None]
-        todo = [np.flatnonzero(can[which, j]) for j in range(len(live))]
-    for j, i in enumerate(live):
-        at = todo[j]
-        if not len(at):
+    # Each bin's candidate edges, one after another (bin_start: where a bin's begin).
+    b_idx, b_edge = np.nonzero(can)
+    b_edge = live[b_edge]
+    per_bin = np.bincount(b_idx, minlength=len(can))
+    bin_start = np.concatenate([[0], np.cumsum(per_bin)[:-1]])
+    best = np.full(n, np.inf)
+    seg = np.zeros(n, dtype=np.int64)
+    h_at = np.zeros(n)
+    # Every (point, candidate edge) pair measured at once, in blocks of points, each point's nearest kept.
+    count = per_bin[which]
+    step = max(1, _BATCH // max(int(count.max(initial=1)), 1))
+    for s0 in range(0, n, step):
+        pts = np.arange(s0, min(s0 + step, n))
+        c = count[pts]
+        if not c.sum():
             continue
-        w = p[at] - a[i]
-        h = np.clip((w @ e[i]) / ee[i], 0.0, 1.0)
-        d = np.linalg.norm(w - h[:, None] * e[i], axis=1)
-        closer = d < best[at]
-        got = at[closer]
-        best[got], seg[got], h_at[got] = d[closer], i, h[closer]
+        first = np.concatenate([[0], np.cumsum(c)[:-1]])
+        owner = np.repeat(np.arange(len(pts)), c)
+        k = np.arange(int(c.sum())) - first[owner]
+        edge = b_edge[bin_start[which[pts]][owner] + k]
+        wv = p[pts][owner] - a[edge]
+        hv = np.clip((wv * e[edge]).sum(axis=1) / ee[edge], 0.0, 1.0)
+        dv = wv - hv[:, None] * e[edge]
+        dv = np.sqrt((dv * dv).sum(axis=1))
+        has = c > 0
+        low = np.minimum.reduceat(dv, first[has])
+        mins = np.full(len(pts), np.inf)
+        mins[has] = low
+        at = np.where(dv == mins[owner], np.arange(len(dv)), len(dv))
+        pick = np.minimum.reduceat(at, first[has])
+        got = pts[has]
+        best[got], seg[got], h_at[got] = low, edge[pick], hv[pick]
     if not closed:
         return best, None
     area = float((a[:, 0] * b[:, 1] - b[:, 0] * a[:, 1]).sum())
@@ -2156,7 +2204,41 @@ def _shape_near(shape, points, pad, buckets, scratch=None, stamp=None):
     return idx, finish(d, shape).astype(np.float32)
 
 
+#: Points below which fuse_points works on one thread; above, a slab of them a thread.
+THREAD_MIN = 1 << 16
+#: Threads fuse_points uses: SDF_THREADS, else the machine's cores (at most 16).
+THREADS = int(os.environ.get("SDF_THREADS", "0")) or min(os.cpu_count() or 1, 16)
+_POOL = None
+
+
+def _pool():
+    global _POOL
+    if _POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+        _POOL = ThreadPoolExecutor(max_workers=THREADS, thread_name_prefix="sdf_sculpt")
+    return _POOL
+
+
 def fuse_points(shapes, rows, points, voxel, bucket, notes, used, extra=0.0):
+    """_fuse_points on threads: the points split into runs in their order (each a slab of space,
+    as the callers list them, so each run's buckets stay small), each run fused on its own --
+    a point's field needs nothing from any other point -- and put back together. numpy lets go
+    of Python's lock in its array work, so the runs really run at once. The notes and the rows
+    used are the first run's: every run reads the same rows."""
+    n = len(points)
+    parts = min(THREADS, n // THREAD_MIN)
+    if parts < 2:
+        return _fuse_points(shapes, rows, points, voxel, bucket, notes, used, extra)
+    cuts = np.linspace(0, n, parts + 1).astype(np.int64)
+    logs = [(notes, used)] + [([], []) for _ in range(parts - 1)]
+    jobs = [_pool().submit(_fuse_points, shapes, rows, points[a:b], voxel, bucket, *logs[k], extra)
+            for k, (a, b) in enumerate(zip(cuts[:-1], cuts[1:]))]
+    got = [j.result() for j in jobs]
+    return (np.concatenate([g[0] for g in got]), any(g[1] for g in got),
+            np.concatenate([g[2] for g in got]))
+
+
+def _fuse_points(shapes, rows, points, voxel, bucket, notes, used, extra=0.0):
     """(field, started, slack): the rows joined at points (n x 3) as fuse_volume joins them on its grid
     -- each row only at the points within its reach, by its Op, Blend, Blend Mode and Avoid,
     groups fused first -- for formula shapes. `bucket`: how big the cubes points are sorted in
