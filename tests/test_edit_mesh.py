@@ -880,3 +880,34 @@ def test_v_rips_the_pick(scene):
     edit_mesh = _edit_mesh_module()
     edit_mesh._delete_pick(node, 0, "Rip")
     assert _ops(node) == ["Rip"]
+
+
+def test_a_circle_puts_a_grid_patch_round(scene):
+    # The cube's top, cut 3 x 3, then Circle on the top: its border points end at one radius.
+    cube = scene.add("mesh", mesh_type="cube", prim_path="/cube")
+    node = scene.add("loop_cut", cube, prim_path="/cube", along="X", cuts=2)
+    node = scene.add("loop_cut", node, prim_path="/cube", along="Z", cuts=2)
+    sel = scene.add("select_elements", node, prim_path="/cube", group="top", method="Facing", dx=0.0, dy=1.0, dz=0.0)
+    edit = scene.add("edit_mesh", sel, prim_path="/cube")
+    _set_steps(edit, [{"op": "Circle", "mode": "Faces", "pick": "top"}])
+    points, _c, _i = _mesh(scene.get_stage())
+    top = [p for p in points if p[1] > 0.999]
+    assert len(top) == 16
+    radii = sorted(((p[0]) ** 2 + (p[2]) ** 2) ** 0.5 for p in top)
+    assert abs(radii[-1] - 0.5) < 1e-6 and abs(radii[4] - 0.5) < 1e-6, "the 12 border points on r = 0.5"
+    assert abs(radii[0] - 0.5 / 3) < 1e-6, "the 4 inner points on a third of it"
+    assert "put 16 points on a circle" in edit.get_param("readout").value
+
+
+def test_a_circle_is_round_on_a_turned_patch(scene):
+    # A square patch has no axes of its own: the rings must follow its edges, however it is turned.
+    cube = scene.add("mesh", mesh_type="cube", prim_path="/cube")
+    node = scene.add("loop_cut", cube, prim_path="/cube", along="X", cuts=2)
+    node = scene.add("loop_cut", node, prim_path="/cube", along="Z", cuts=2)
+    sel = scene.add("select_elements", node, prim_path="/cube", group="top", method="Facing", dx=0.0, dy=1.0, dz=0.0)
+    edit = scene.add("edit_mesh", sel, prim_path="/cube")
+    _set_steps(edit, [{"op": "Move", "pick": "*", "ry": 30.0}, {"op": "Circle", "mode": "Faces", "pick": "top"}])
+    points, _c, _i = _mesh(scene.get_stage())
+    top = [p for p in points if p[1] > 0.999]
+    radii = sorted(((p[0]) ** 2 + (p[2]) ** 2) ** 0.5 for p in top)
+    assert abs(radii[4] - 0.5) < 1e-6 and abs(radii[-1] - 0.5) < 1e-6

@@ -148,7 +148,7 @@ not a smoothed one further down, unless the viewport is in wireframe.
 
 | Column | For |
 | --- | --- |
-| `op` | `Move`, `Extrude`, `Delete`, `Loop Cut`, `Rip` |
+| `op` | `Move`, `Extrude`, `Delete`, `Loop Cut`, `Rip`, `Circle` (the picked points round onto a circle in their plane, as LoopTools' Circle: a 3 x 3 patch becomes round) |
 | `pick` | What it works on: a group name (`top`, `extruded`), `faces 0-3 8`, `points 3 7`, `edges 3/7`; `*` is all, `^name` takes away. Bare numbers are faces |
 | `mode` | `Auto` (faces for Extrude and Delete, points for the rest), `Points`, `Edges`, `Faces` |
 | `tx` `ty` `tz`, `rx` `ry` `rz`, `sx` `sy` `sz`, `soft` | Move: by how much, about the pick's middle; Soft Radius pulls the points round it along |

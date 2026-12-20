@@ -1,4 +1,4 @@
-"""Edit Mesh chunk: hand edits on one mesh, as a stack of steps -- move, extrude, delete, loop cut, rip.
+"""Edit Mesh chunk: hand edits on one mesh, as a stack of steps -- move, extrude, delete, loop cut, rip, circle.
 
 Box modelling as in Blender's edit mode, kept as a list you can go back into. Start from a
 Cube (or any mesh) and model a shape no chunk makes: a stool, a banana, a bottle.
@@ -29,6 +29,10 @@ Mode column.
     points): the faces on either side get their own copies of the points. Faces picked tear off
     along their border, as Blender's Y. A closed loop parts the mesh in two, so a parting line
     on a loop makes a top and bottom shell (Separate, Each Piece, then makes them prims).
+  - Circle: LoopTools' Circle. The picked points (or the points of picked faces) go round onto a
+    circle in their own plane, about their middle: the outer ring on the circle, inner rings on
+    smaller ones in step. A 3 x 3 patch of quads becomes a round 12-sided patch, so a hole or a
+    stick extruded from it is round.
 
 **In the viewport**, with the chunk selected, the step being edited (Edit Step; -1 is the last)
 shows its mesh as edges and dots by its Mode: a dot on each point in Points mode; in Edges and
@@ -93,7 +97,7 @@ _move = _load("_edit_mesh_move_points", "move_points.py")
 _cut = _load("_edit_mesh_loop_cut", "loop_cut.py")
 
 LIST = "steps"
-OPS = ["Move", "Extrude", "Delete", "Loop Cut", "Rip"]
+OPS = ["Move", "Extrude", "Delete", "Loop Cut", "Rip", "Circle"]
 #: The edge group a Loop Cut step leaves: its new edges.
 LOOP_GROUP = "loop_cut"
 #: What a step picks, as Blender's select modes. Auto: faces for FACE_OPS, points for the rest.
@@ -407,6 +411,18 @@ def _step(state, row, notes):
             raise mesh_edit.SelectionError("it would delete every face")
         notes.append(f"deleted {mesh_edit.describe(faces, mesh_edit.FACE)}")
         return mesh_edit.keep_faces(state, ~faces)
+    if op == "Circle":
+        points = mesh_edit.convert(state.topo, mask, element, mesh_edit.POINT)
+        if np.count_nonzero(points) < 3:
+            notes.append("pick at least three points, or faces, to put on a circle")
+            return None
+        edges = state.topo.edges[points[state.topo.edges[:, 0]] & points[state.topo.edges[:, 1]]]
+        along = state.points[edges[0, 1]] - state.points[edges[0, 0]] if len(edges) else None
+        moved = circle_points(state.points, points, along)
+        notes.append(f"put {mesh_edit.describe(points, mesh_edit.POINT)} on a circle")
+        edit = mesh_edit.identity_edit(state, moved)
+        edit.place = lambda pts, mask=points, along=along: circle_points(np.asarray(pts, dtype=np.float64), mask, along)
+        return edit
     if op == "Rip":
         edges = _rip_edges(state.topo, mask, element)
         if not edges.any():
@@ -433,6 +449,52 @@ def _step(state, row, notes):
                        LOOP_GROUP: mesh_edit.Group(mesh_edit.EDGE, np.asarray(pairs, dtype=np.int64).reshape(-1, 2))}
         return edit
     return None
+
+
+def circle_points(points, mask, along=None):
+    """`points` with those in `mask` put round onto circles about their middle, in their plane.
+
+    Each point keeps its direction from the middle; its ring (how far out it is, by the larger of
+    its two in-plane coordinates over the patch's half-size that way) sets its radius, so a grid
+    patch's border goes onto the circle and its inner rings onto smaller ones; each ring's points
+    are spaced evenly. The circle's radius is the smaller half-size, so it stays inside the patch;
+    heights off the plane are kept. `along`
+    (an edge of the patch) sets the in-plane axes: a square patch has no axes of its own, and
+    rings measured on its diagonals come out as a diamond, not a circle.
+    """
+    out = np.array(points, dtype=np.float64)
+    picked = out[mask]
+    middle = picked.mean(axis=0)
+    rel = picked - middle
+    _u, _s, vt = np.linalg.svd(rel, full_matrices=False)
+    if along is not None:
+        normal = vt[2] if len(vt) > 2 else np.cross(vt[0], vt[1])
+        u = np.asarray(along, dtype=np.float64) - np.dot(along, normal) * normal
+        if np.linalg.norm(u) > 1e-12:
+            u /= np.linalg.norm(u)
+            vt = np.stack([u, np.cross(normal, u), normal])
+    a, b = rel @ vt[0], rel @ vt[1]
+    half_a, half_b = max(np.abs(a).max(), 1e-12), max(np.abs(b).max(), 1e-12)
+    ua, ub = a / half_a, b / half_b
+    ring = np.maximum(np.abs(ua), np.abs(ub))
+    radius = min(half_a, half_b)   # inside the patch: a thin one would fold over its neighbours
+    # Each ring's points evenly round it, in the order they go round (LoopTools' Regular): a
+    # trapezoid's corners would land bunched otherwise, a skewed square.
+    angle = np.arctan2(ub, ua)
+    new_a, new_b = np.zeros(len(a)), np.zeros(len(a))
+    level = np.round(ring, 3)
+    for r in np.unique(level):
+        idx = np.flatnonzero(level == r)
+        if r < 1e-9:
+            continue
+        order = idx[np.argsort(angle[idx])]
+        step = 2 * np.pi / len(order)
+        offset = np.angle(np.exp(1j * (angle[order] - step * np.arange(len(order)))).mean())
+        theta = offset + step * np.arange(len(order))
+        size = ring[order].mean() * radius
+        new_a[order], new_b[order] = size * np.cos(theta), size * np.sin(theta)
+    out[mask] = picked + np.outer(new_a - a, vt[0]) + np.outer(new_b - b, vt[1])
+    return out
 
 
 def _rip_edges(topo, mask, element):
