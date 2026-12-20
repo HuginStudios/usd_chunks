@@ -750,7 +750,7 @@ def test_a_loop_cut_shows_its_loop_under_the_mouse_before_the_click(scene):
 
 def test_the_node_says_its_keys(scene):
     node = _picked_top(scene)
-    text = node.get_param("shortcuts").value
+    text = node.get_param("_shortcuts").value
     assert "E extrude" in text and "R rotate" in text and "Esc" in text
 
 

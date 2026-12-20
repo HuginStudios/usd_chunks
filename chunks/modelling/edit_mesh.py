@@ -828,7 +828,7 @@ def gizmo_changed(node, gizmo, value):
 
 # -- keys: Blender's E, S, G, R, X, L over the dots ----------------------------------------
 
-#: What the node says about the keys, under Edit Step.
+#: What the node says about the keys, under Edit Step (a _-named Label: shown, but not a readout).
 SHORTCUTS = ("Over the dots: click pick, Shift add, Ctrl toggle, C brush\n"
              "1 points  2 edges  3 faces\n"
              "E extrude  S scale  G move  R rotate  X delete  L loop cut\n"
@@ -1270,7 +1270,8 @@ def main():
         chunk.LineEdit("prim_path", "Mesh", flags=_LABELED | chunk.ChunkFlags.ParamFlags.PRIM_SELECTION),
         chunk.Slider("active", "Edit Step", default_value=-1, min_value=-1, max_value=200, is_int=True,
                      flags=_LABELED, tooltip="The step the viewport shows and edits. -1: the last one."),
-        chunk.Label("shortcuts", "", default_value=SHORTCUTS),
+        # "_": help for a person at the node, not a readout: agents reading the status skip _-names.
+        chunk.Label("_shortcuts", "", default_value=SHORTCUTS),
         *buttons.values(), remove, steps,
         chunk.Label("readout", "", default_value=""),
     ])
