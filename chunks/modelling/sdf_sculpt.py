@@ -3303,7 +3303,11 @@ def cache_key(node):
     space, its output's parent: their geometry and transforms are inputs the params can't
     show. None while a handle is dragged: that cook is a rough preview, which must not be
     stored under the full cook's key, nor read one back.
+
+    Labels the rows too: asked before every cook, a read-back's as well, which runs no
+    execute, and the rows' folded labels are the editor's, not the cook's.
     """
+    _label_rows(node)
     if chunk.preview_cook(node):
         return None
     out_path = _out_path(node)
@@ -3434,12 +3438,69 @@ def gizmo_points(node, gizmo):
     return np.asarray([m if m is not None else (0.0, 0.0, 0.0) for m in middles], dtype=np.float64).reshape(-1, 3)
 
 
+def _stage_mesh(node):
+    """(verts, triangles) of the mesh the sculpt last wrote, its parts' meshes together; None
+    when there is none."""
+    out_path, stage = _out_path(node), node.get_stage()
+    prim = stage.GetPrimAtPath(out_path) if out_path is not None and stage is not None else None
+    if not prim:
+        return None
+    verts, tris, at = [], [], 0
+    for p in Usd.PrimRange(prim):
+        if not p.IsA(UsdGeom.Mesh):
+            continue
+        m = UsdGeom.Mesh(p)
+        pts = np.asarray(m.GetPointsAttr().Get() or [], dtype=np.float64).reshape(-1, 3)
+        counts = np.asarray(m.GetFaceVertexCountsAttr().Get() or [], dtype=np.int64)
+        idx = np.asarray(m.GetFaceVertexIndicesAttr().Get() or [], dtype=np.int64)
+        if not len(pts) or not len(counts):
+            continue
+        if np.all(counts == 3):
+            tri = idx.reshape(-1, 3)
+        else:                                  # fans, for a mesh with other faces
+            start = np.concatenate([[0], np.cumsum(counts)[:-1]])
+            tri = np.array([(idx[s0], idx[s0 + k], idx[s0 + k + 1])
+                            for s0, c in zip(start, counts) for k in range(1, c - 1)], dtype=np.int64).reshape(-1, 3)
+        verts.append(pts)
+        tris.append(tri + at)
+        at += len(pts)
+    if not verts:
+        return None
+    return np.concatenate(verts), np.concatenate(tris)
+
+
+def _held(node):
+    """The last fuse this process made for the sculpt, while it is still the mesh on the stage;
+    else that mesh and the rows' shapes, read from the stage: a cook read back from the cook
+    cache runs no fuse, and what an earlier fuse held is not its mesh."""
+    held = _CACHE.get(id(node))
+    mesh = _stage_mesh(node)
+    if mesh is None:
+        return held
+    verts, faces = mesh
+    if (held is not None and held[1][0] is not None and len(held[1][0]) == len(verts)
+            and len(held[1][1]) == len(faces)
+            and np.allclose(np.asarray(held[1][0], dtype=np.float64).sum(axis=0), verts.sum(axis=0), atol=1e-3)):
+        return held
+    out_path, stage = _out_path(node), node.get_stage()
+    rows = [_row(node, i) for i in range(_rows(node).size)]
+    ours = [r["mesh"] for r in rows if r["form"] == "Mesh"]
+    found = find_shapes(stage, node.get_param("shapes_path").value, out_path, ours)
+    cache = UsdGeom.XformCache()
+    by_path = {str(p): read_shape(stage, p, out_path, cache) for p in found}
+    shapes = [shape_of(stage, r, out_path, cache, by_path) if r["on"] else None for r in rows]
+    # No key: the next cook's _result fuses, as it would have.
+    held = (None, (verts, faces), {"shapes": shapes, "rows": rows})
+    _CACHE[id(node)] = held
+    return held
+
+
 def gizmo_elements(node, gizmo):
     """What each dot stands for: the part of the mesh its shape made, lit whole under the mouse
     and when picked, and picked by a click anywhere on it."""
     if gizmo != "pick":
         return None
-    held = _CACHE.get(id(node))
+    held = _held(node)
     if held is None or held[1][0] is None:
         return None
     verts, faces = held[1][0], held[1][1]

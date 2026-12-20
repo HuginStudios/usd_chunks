@@ -1278,3 +1278,23 @@ def test_text_engraves_with_subtract(scene):
     pts, tris = _points(scene.get_stage(), "/sculpt")
     assert _is_closed(tris) and _parts(tris) == 1
     assert _volume(pts, tris) < 0.4 * 0.2 - 0.001              # the letters cut 0.05 deep
+
+
+def test_a_sculpt_read_back_from_the_cook_cache_still_labels_and_picks_its_rows(scene, tmp_path, monkeypatch):
+    from usd_chunks import cook_cache
+    from usd_chunks.gizmo import runtime
+
+    monkeypatch.setenv(cook_cache.ENV_DIR, str(tmp_path / "cook_cache"))
+    monkeypatch.setattr(cook_cache, "_MIN_COOK_S", 0.0)
+    node = _own(scene, [_row_of("Cube", name="mug"), _row_of("Sphere", name="ear", tx=1.0, sx=0.6, sy=0.6, sz=0.6)],
+                resolution=40)
+    node.get_param("resolution").value = 44
+    node.get_param("resolution").value = 40            # read back: no execute, no fuse
+    group = node.get_param("shapes").proxy_params[1]
+    assert group.label.startswith("1  ear  Add")
+    kind, points, corners, whose = runtime.handle_elements(node, "pick")
+    whose = np.asarray(whose)
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    assert len(points) == len(pts) and len(whose) == len(tris)     # the mesh on the stage, not the 44 one
+    middles = np.asarray(points)[np.asarray(corners).reshape(-1, 3)].mean(axis=1)
+    assert np.all(whose[middles[:, 0] > 1.1] == 1) and np.all(whose[middles[:, 0] < -0.3] == 0)
