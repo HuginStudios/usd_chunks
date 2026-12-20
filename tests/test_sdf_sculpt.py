@@ -788,3 +788,31 @@ def test_the_field_note_carries_arrays_and_profiles(scene):
             shape["profile"] = np.asarray(s["profile"]).reshape(-1, 2)
         d = m.join_of(s)(d, m.shape_field(shape, pts), s["blend"])
     assert np.abs(d).max() < note["voxel"]
+
+
+@pytest.mark.parametrize("profile", [
+    "0,-0.5 0,-0.5 0.5,-0.5 0.5,-0.5 0.5,0.5 0.5,0.5 0,0.5 0,0.5 0,-0.5",   # a cylinder: corners, the axis
+    "0,0 0.3,0.1 0.2,0.4 0.35,0.6 0,0.8 0,0",                                # a wavy solid on the axis
+    "0.1,0 0.3,0 0.3,0.2 0.1,0.2 0.1,0",                                     # a ring off it
+    "0,0.004  0.1,0.004  0.1,0.004  0.11,0.02  0.11,0.16  0.115,0.17",       # open: a pot's wall
+])
+def test_a_profile_measured_in_bins_is_the_profile_measured_everywhere(profile):
+    import importlib
+
+    m = importlib.import_module("chunks.modelling.sdf_sculpt")
+    pts, closed = m.parse_profile(profile)
+    line = m.smooth_profile(pts, closed)
+    rng = np.random.default_rng(1)
+    p = np.stack([rng.uniform(0, 0.6, 100000), rng.uniform(-0.7, 0.9, 100000)], axis=1)
+    d, inside = m.profile_distance(p, line, closed)
+    a, b = (line, np.roll(line, -1, 0)) if closed else (line[:-1], line[1:])
+    surface = ~((np.abs(a[:, 0]) < 1e-9) & (np.abs(b[:, 0]) < 1e-9))
+    every = np.full(len(p), np.inf)
+    for x, y in zip(a[surface], b[surface]):
+        e = y - x
+        h = np.clip(((p - x) @ e) / max(e @ e, 1e-30), 0.0, 1.0)
+        every = np.minimum(every, np.linalg.norm(p - x - h[:, None] * e, axis=1))
+    assert np.abs(d - every).max() < 1e-12
+    if closed:
+        crossings = m.sdf_polygon(p, [line]) < 0
+        assert np.array_equal(inside[every > 1e-9], crossings[every > 1e-9])

@@ -222,18 +222,13 @@ def join_of(row):
 # Each takes points in the shape's own frame (unscaled; its axis along Y) and its sizes there.
 
 
-def sdf_polygon(p, loops, on_axis=False):
-    """Signed distance in 2D from points p (n, 2) to the region inside the loops (even-odd: holes work).
-    on_axis: edges lying along x = 0 bound the region but are no surface (a profile spun round
-    that axis): only the other edges are measured to."""
+def sdf_polygon(p, loops):
+    """Signed distance in 2D from points p (n, 2) to the region inside the loops (even-odd: holes work)."""
     best = np.full(len(p), np.inf)
     inside = np.zeros(len(p), dtype=bool)
     for loop in loops:
         a, b = loop, np.roll(loop, -1, axis=0)
         e = b - a
-        far = np.zeros(len(a))
-        if on_axis:
-            far = np.where((np.abs(a[:, 0]) < 1e-9) & (np.abs(b[:, 0]) < 1e-9), np.inf, 0.0)
         ee = np.maximum((e * e).sum(axis=1), 1e-30)
         step = max(1, _BATCH // max(len(a), 1))
         for s0 in range(0, len(p), step):
@@ -241,7 +236,7 @@ def sdf_polygon(p, loops, on_axis=False):
             w = q - a[None]
             h = np.clip((w * e[None]).sum(axis=2) / ee[None], 0.0, 1.0)
             d = w - e[None] * h[..., None]
-            best[s0:s0 + step] = np.minimum(best[s0:s0 + step], ((d * d).sum(axis=2) + far[None]).min(axis=1))
+            best[s0:s0 + step] = np.minimum(best[s0:s0 + step], (d * d).sum(axis=2).min(axis=1))
             y = q[..., 1]
             cross = (a[None, :, 1] > y) != (b[None, :, 1] > y)
             x_at = a[None, :, 0] + (y - a[None, :, 1]) * e[None, :, 0] / np.where(e[None, :, 1] == 0, 1e-30, e[None, :, 1])
@@ -488,27 +483,78 @@ def smooth_profile(pts, closed, steps=PROFILE_STEPS):
     return line
 
 
-def sdf_polyline(p, line):
-    """Unsigned distance in 2D from points p (n, 2) to the open polyline `line` (m, 2)."""
-    a, e = line[:-1], np.diff(line, axis=0)
+PROFILE_BIN = 1024
+
+
+def profile_distance(p, line, closed):
+    """(distance, inside) of 2D points p (n, 2) from the profile `line` (m, 2): an open polyline,
+    or closed, a loop whose edges along x = 0 bound it but are no surface (a profile spun round
+    that axis). inside: for a closed one, the side of the nearest edge, or at a corner of the
+    sum of its two edges' outward normals -- exact for a simple outline, and it needs only the
+    edges near, not every edge's crossing; None for an open one.
+
+    Many points are put in bins, and an edge is measured only in the bins where it can be the
+    nearest (as sdf_tube): a thin pot's cells near its wall cost the few edges near them."""
+    a = line
+    b = np.roll(line, -1, axis=0) if closed else line[1:]
+    a = a if closed else line[:-1]
+    e = b - a
     ee = np.maximum((e * e).sum(axis=1), 1e-30)
-    best = np.full(len(p), np.inf)
-    step = max(1, _BATCH // max(len(a), 1))
-    for s0 in range(0, len(p), step):
-        w = p[s0:s0 + step, None, :] - a[None]
-        h = np.clip((w * e[None]).sum(axis=2) / ee[None], 0.0, 1.0)
-        d = w - e[None] * h[..., None]
-        best[s0:s0 + step] = (d * d).sum(axis=2).min(axis=1)
-    return np.sqrt(best)
+    axis_edge = (np.abs(a[:, 0]) < 1e-9) & (np.abs(b[:, 0]) < 1e-9) if closed else np.zeros(len(a), bool)
+    live = np.flatnonzero(~axis_edge)
+    n = len(p)
+    best = np.full(n, np.inf)
+    seg = np.zeros(n, dtype=np.int64)
+    h_at = np.zeros(n)
+    if n < 4 * PROFILE_BIN:
+        todo = [np.arange(n)] * len(live)
+    else:
+        lo, hi = p.min(axis=0), p.max(axis=0)
+        size = max(float(np.prod(np.maximum(hi - lo, 1e-9)) * PROFILE_BIN / n) ** 0.5, 1e-9)
+        span = np.floor((hi - lo) / size).astype(np.int64) + 1
+        cells = np.minimum(np.floor((p - lo) / size).astype(np.int64), span - 1)
+        which = cells[:, 0] * span[1] + cells[:, 1]
+        mid = lo + (np.stack(np.unravel_index(np.arange(int(np.prod(span))), tuple(span)), axis=1) + 0.5) * size
+        w = mid[:, None, :] - a[None, live]
+        h = np.clip((w * e[None, live]).sum(axis=2) / ee[None, live], 0.0, 1.0)
+        dist = np.linalg.norm(w - e[None, live] * h[..., None], axis=2)
+        half = size * np.sqrt(2.0) / 2.0
+        most = (dist + half).min(axis=1)
+        can = dist - half <= most[:, None]
+        todo = [np.flatnonzero(can[which, j]) for j in range(len(live))]
+    for j, i in enumerate(live):
+        at = todo[j]
+        if not len(at):
+            continue
+        w = p[at] - a[i]
+        h = np.clip((w @ e[i]) / ee[i], 0.0, 1.0)
+        d = np.linalg.norm(w - h[:, None] * e[i], axis=1)
+        closer = d < best[at]
+        got = at[closer]
+        best[got], seg[got], h_at[got] = d[closer], i, h[closer]
+    if not closed:
+        return best, None
+    area = float((a[:, 0] * b[:, 1] - b[:, 0] * a[:, 1]).sum())
+    out_n = np.stack([e[:, 1], -e[:, 0]], axis=1) / np.sqrt(ee)[:, None]
+    if area < 0:
+        out_n = -out_n
+    corner_n = out_n + np.roll(out_n, 1, axis=0)                 # at a[i]: edges i-1 and i
+    at_start, at_end = h_at <= 0.0, h_at >= 1.0
+    normal = out_n[seg]
+    normal[at_start] = corner_n[seg[at_start]]
+    normal[at_end] = corner_n[(seg[at_end] + 1) % len(a)]
+    near = a[seg] + h_at[:, None] * e[seg]
+    return best, ((p - near) * normal).sum(axis=1) < 0.0
 
 
 def sdf_revolve(q, line, closed, radius):
     """The profile `line` (radius from Y, height) spun round the Y axis: exact. Closed, the solid
     it bounds; open, a wall `radius` round the line (a bowl, a vase, a lampshade)."""
     rz = np.stack([np.hypot(q[:, 0], q[:, 2]), q[:, 1]], axis=1)
+    d, inside = profile_distance(rz, line, closed)
     if closed:
-        return sdf_polygon(rz, [line], on_axis=True)
-    return sdf_polyline(rz, line) - radius
+        return np.where(inside, -d, d)
+    return d - radius
 
 
 _TO_Y = {"X": [1, 0, 2], "Y": [0, 1, 2], "Z": [0, 2, 1]}
@@ -934,10 +980,12 @@ def implicit_field(shape, lo, voxel, a0, a1, reach=None):
     within reach of its own box, and the cells past it are left _FAR: the box of a pair of
     cups holds the gap between them, where neither changes anything."""
     every = copies(shape)
+    band = None if reach is None else (reach + max(float(shape.get("shell", 0.0)), 0.0)
+                                       + abs(float(shape.get("inflate", 0.0))))
     if reach is None or len(every) == 1:
         out = None
         for one in every:
-            d = _implicit_one(one, lo, voxel, a0, a1)
+            d = _implicit_one(one, lo, voxel, a0, a1, band)
             out = d if out is None else np.minimum(out, d)
         return out
     out = np.full(tuple(a1 - a0), _FAR, dtype=np.float32)
@@ -949,11 +997,50 @@ def implicit_field(shape, lo, voxel, a0, a1, reach=None):
         if np.any(b1 <= b0):
             continue
         sl = tuple(slice(int(x0 - y0), int(x1 - y0)) for x0, x1, y0 in zip(b0, b1, a0))
-        out[sl] = np.minimum(out[sl], _implicit_one(one, lo, voxel, b0, b1))
+        out[sl] = np.minimum(out[sl], _implicit_one(one, lo, voxel, b0, b1, band))
     return out
 
 
-def _implicit_one(shape, lo, voxel, a0, a1):
+#: Shapes slow to work out, done first on every BLOCK-th cell (_banded).
+BANDED = ("Revolve",)
+BLOCK = 4
+
+
+def _at(shape, formula, order, pts):
+    return formula(((pts - shape["t"]) @ shape["rot"].T)[:, order])
+
+
+def _banded(shape, lo, voxel, a0, a1, band):
+    """A slow shape's distance on cells a0..a1, exact within `band` of its surface: worked out on
+    every BLOCK-th cell first, then a block of cells whose corners are all on one side and more
+    than `band` away (less the block's size: a distance changes no faster than the length moved)
+    gets that bound, with its side, and only the other blocks are worked out cell by cell. Past
+    `band` nothing reads the value but its side and that it is past it."""
+    formula, order = _implicit_local(shape)
+    n = a1 - a0
+    nb = -(-n // BLOCK)
+    axes = [lo[i] + (a0[i] + BLOCK * np.arange(nb[i] + 1)) * voxel for i in range(3)]
+    corners = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
+    c = _at(shape, formula, order, corners).reshape(*(nb + 1))
+    views = [c[x:x + nb[0], y:y + nb[1], z:z + nb[2]] for x in (0, 1) for y in (0, 1) for z in (0, 1)]
+    least = np.min([np.abs(v) for v in views], axis=0)
+    outside = np.all([v > 0 for v in views], axis=0)
+    inside = np.all([v < 0 for v in views], axis=0)
+    bound = least - BLOCK * np.sqrt(3.0) * voxel
+    far = (bound > band) & (outside | inside)
+    fill = np.where(inside, -bound, bound).astype(np.float32)
+    out = np.repeat(np.repeat(np.repeat(fill, BLOCK, 0), BLOCK, 1), BLOCK, 2)[:n[0], :n[1], :n[2]]
+    near = ~np.repeat(np.repeat(np.repeat(far, BLOCK, 0), BLOCK, 1), BLOCK, 2)[:n[0], :n[1], :n[2]]
+    idx = np.argwhere(near)
+    for s0 in range(0, len(idx), _BATCH):
+        part = idx[s0:s0 + _BATCH]
+        out[part[:, 0], part[:, 1], part[:, 2]] = _at(shape, formula, order, lo + (a0 + part) * voxel)
+    return out
+
+
+def _implicit_one(shape, lo, voxel, a0, a1, band=None):
+    if band is not None and shape["kind"] in BANDED and np.all(a1 - a0 >= 2 * BLOCK):
+        return _banded(shape, lo, voxel, a0, a1, band)
     if shape["kind"] == "Prism":
         fast = _prism_on_axes(shape, lo, voxel, a0, a1)
         if fast is not None:
