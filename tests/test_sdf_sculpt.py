@@ -1187,3 +1187,94 @@ def test_going_back_to_a_sculpt_cooked_before_reads_it_back_from_the_cook_cache(
     assert not fused                # read back, not fused again
     again = _points(scene.get_stage(), "/sculpt")
     assert np.array_equal(first[0], again[0]) and np.array_equal(first[1], again[1])
+
+
+# -- Outline and Text ----------------------------------------------------------------------
+
+_SQUARE = "-0.5,-0.5  0.5,-0.5  0.5,0.5  -0.5,0.5"
+
+
+def test_an_outline_is_its_plan_pushed_scale_z_deep(scene):
+    _own(scene, [_row_of("Outline", curve=_SQUARE, sz=0.2)], resolution=120)
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    assert _is_closed(tris)
+    assert _volume(pts, tris) == pytest.approx(0.2, rel=0.02)
+    assert np.abs(pts[:, 2]).max() == pytest.approx(0.1, abs=0.01)
+
+
+def test_an_outline_rounds_each_corner_by_its_own_radius_and_scale_stretches_it(scene):
+    r = 0.2
+    rounded = "  ".join(f"{x},{y},{r}" for x, y in ((-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)))
+    _own(scene, [_row_of("Outline", curve=rounded, sx=2.0, sz=0.2)], resolution=160)
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    area = 2.0 - (4.0 - np.pi) * r * r              # stretched first, then rounded: corners stay round
+    assert _volume(pts, tris) == pytest.approx(area * 0.2, rel=0.02)
+    assert np.abs(pts[:, 0]).max() == pytest.approx(1.0, abs=0.01)
+    # nothing out at the corner: it is a quarter circle
+    cx, cy = np.abs(pts[:, 0]) - (1.0 - r), np.abs(pts[:, 1]) - (0.5 - r)
+    corner = (cx > 0) & (cy > 0)
+    assert corner.any() and np.hypot(cx[corner], cy[corner]).max() < r + 0.01
+
+
+def test_a_loop_inside_an_outline_is_a_hole(scene):
+    hole = "-0.2,-0.2  0.2,-0.2  0.2,0.2  -0.2,0.2"
+    _own(scene, [_row_of("Outline", curve=f"{_SQUARE} | {hole}", sz=0.2)], resolution=160)
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    assert _is_closed(tris)
+    assert _volume(pts, tris) == pytest.approx((1.0 - 0.16) * 0.2, rel=0.03)
+
+
+def test_bevel_rounds_an_outlines_faces_and_keeps_its_outline(scene):
+    _own(scene, [_row_of("Outline", curve=_SQUARE, sz=0.2, bevel=0.05)], resolution=160)
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    assert np.abs(pts[:, 0]).max() == pytest.approx(0.5, abs=0.01)
+    assert np.abs(pts[:, 2]).max() == pytest.approx(0.1, abs=0.01)
+    # the rim is round: less than the sharp slab by about (1 - pi/4) r^2 along its edges
+    lost = (4 - np.pi) * 0.05 ** 2 * 4.0 * 2 / 4      # two rims, each 4 units round
+    assert _volume(pts, tris) == pytest.approx(0.2 - lost, rel=0.03)
+
+
+def test_a_turned_outline_is_the_same_solid(scene):
+    _own(scene, [_row_of("Outline", curve=_SQUARE, sz=0.2, rx=30.0, ry=20.0)], resolution=120)
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    assert _volume(pts, tris) == pytest.approx(0.2, rel=0.03)
+
+
+def test_sharp_keeps_an_outlines_corners(scene):
+    tri = "-0.5,-0.4  0.5,-0.4  0,0.5"
+    _own(scene, [_row_of("Outline", curve=tri, sz=0.3)], resolution=96, surface="Sharp")
+    pts, _tris = _points(scene.get_stage(), "/sculpt")
+    for corner in ((-0.5, -0.4, 0.15), (0.5, -0.4, -0.15), (0.0, 0.5, 0.15)):
+        assert np.linalg.norm(pts - corner, axis=1).min() < 0.5 / 96     # within half a cell
+
+
+def test_text_is_its_letters_pushed_through(scene):
+    import importlib
+
+    m = importlib.import_module("chunks.modelling.sdf_sculpt")
+    if m.default_font() is None:
+        pytest.skip("no font")
+    _own(scene, [_row_of("Text", curve="IO", sx=0.2, sy=0.2, sz=0.05)], resolution=160)
+    stage = scene.get_stage()
+    pts, tris = _points(stage, "/sculpt")
+    assert _is_closed(tris)
+    assert _parts(tris) == 2                                   # the I and the O; the O's hole kept
+    assert pts[:, 1].max() - pts[:, 1].min() == pytest.approx(0.2, abs=0.03)   # capitals Scale Y tall
+    assert abs(pts[:, 0].max() + pts[:, 0].min()) < 0.01       # centred
+    note = _note(stage)
+    assert note["shapes"][0]["kind"] == "Outline" and len(note["shapes"][0]["counts"]) == 3
+    assert np.abs(_field_from_note(note, pts)).max() < note["voxel"]
+
+
+def test_text_engraves_with_subtract(scene):
+    import importlib
+
+    m = importlib.import_module("chunks.modelling.sdf_sculpt")
+    if m.default_font() is None:
+        pytest.skip("no font")
+    rows = [_row_of("Cube", sx=1.0, sy=0.4, sz=0.2),
+            _row_of("Text", op="Subtract", curve="HI", sx=0.25, sy=0.25, sz=0.1, tz=0.1)]
+    _own(scene, rows, resolution=160)
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    assert _is_closed(tris) and _parts(tris) == 1
+    assert _volume(pts, tris) < 0.4 * 0.2 - 0.001              # the letters cut 0.05 deep

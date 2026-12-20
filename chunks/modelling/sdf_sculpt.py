@@ -1,7 +1,7 @@
 """SDF Sculpt chunk: fuse shapes into one mesh, as signed distance fields added, cut away and blended.
 
 The quick way is the sculpt's own shapes: + Cube, + Sphere, + Superellipsoid, + Cylinder,
-+ Cone, + Torus, + Curve, + Revolve each add a row to the Shapes List, a shape with no chunk or prim of
++ Cone, + Torus, + Curve, + Revolve, + Outline, + Text each add a row to the Shapes List, a shape with no chunk or prim of
 its own. Each row is the shape's Form, its Translate, Rotate and Scale (a Scale of 1 is a shape
 one unit across), how it joins (Op, Blend, Blend Mode: a smooth fillet or a flat chamfer), and
 what is done to it: Bevel rounds its edges, Thickness hollows it to a shell that deep, Inflate
@@ -22,7 +22,12 @@ along a cubic Bezier (Curve: its four points, in the shape's own frame), Radius 
 and Radius End at its end, or a radius on each point ('x,y,z,r') to swell and pinch it; a Torus's tube is Radius thick.
 A Revolve spins a profile round its Y axis (Curve: 'r,y' points, distance from the axis and
 height, smooth through them, a point given twice a corner): a closed profile a solid, an open
-one a wall Radius each side of it -- a pot, a bowl, a vase, a knob, a lampshade. The row being edited (Edit Shape,
+one a wall Radius each side of it -- a pot, a bowl, a vase, a knob, a lampshade. An Outline is a
+flat shape pushed through (Curve: 'x,y,r' corners in X and Y, straight between them, each corner
+rounded r; Scale Z its depth; loops split by '|', holes inside): a shell's plan, a bracket, a
+window. Text is words the same way (Curve: the words, Font: a font file, capitals 1 tall at
+Scale 1, Scale Z deep): embossed with Add, engraved with Subtract. Bevel rounds an Outline's or a
+Text's face edges and keeps its outline. The row being edited (Edit Shape,
 -1 the last) has a transform handle in the viewport; the part of the mesh each shape made
 lights under the mouse, and a click on it edits that shape; Ctrl+C there copies it and
 Ctrl+V pastes the copy after it, following the mouse until a click. Name a row (ear, mug) to know
@@ -89,7 +94,8 @@ LIST = "shapes"
 OPS = ["Add", "Subtract", "Intersect", "Extrude"]
 DETAILS = ["Preview", "Final"]
 #: What a row is: a shape of the sculpt's own, or Mesh, a shape on the stage (the Shape column).
-FORMS = ["Mesh", "Cube", "Sphere", "Superellipsoid", "Cylinder", "Cone", "Torus", "Curve", "Revolve"]
+FORMS = ["Mesh", "Cube", "Sphere", "Superellipsoid", "Cylinder", "Cone", "Torus", "Curve", "Revolve", "Outline",
+         "Text"]
 #: How a join is rounded: a round fillet, a flat 45-degree chamfer, or a groove: a round channel
 #: Blend wide cut along the seam, where the two surfaces meet (a panel line).
 BLEND_MODES = ["Smooth", "Chamfer", "Groove"]
@@ -106,7 +112,7 @@ TURN_AXES = ["X", "Y", "Z"]
 _ELONGATE = ("elongate_x", "elongate_y", "elongate_z")
 _DEFORM = ("twist", "bend", "taper", *_ELONGATE, "noise", "noise_size")
 _COLUMNS = ("name", "form", "on", "group", "material", "color", "mesh", "op", "blend", "blend_mode", "avoid",
-            *_TRANSLATE, *_ROTATE, *_SCALE, "ew", "ns", "radius", "radius_end", "curve", "bevel", "shell", "inflate",
+            *_TRANSLATE, *_ROTATE, *_SCALE, "ew", "ns", "radius", "radius_end", "curve", "font", "bevel", "shell", "inflate",
             "distance", *_MIRROR, *_ARRAY, *_DEFORM)
 #: How the parts' materials come out: face subsets of the one mesh, or a mesh each.
 PARTS = ["Subsets", "Meshes"]
@@ -122,6 +128,12 @@ CURVE = "0,-0.5,0  0.35,-0.15,0  -0.35,0.15,0  0,0.5,0"
 PROFILE = "0,-0.5  0.3,-0.5  0.3,-0.5  0.42,-0.15  0.16,0.3  0.24,0.5"
 #: Points worked out along each span of a Revolve's profile, smoothed through its points.
 PROFILE_STEPS = 12
+#: A new Outline row's outline ('x,y,r': a corner, rounded r): a plate, its corners rounded.
+OUTLINE = "-0.5,-0.3,0.08  0.5,-0.3,0.08  0.5,0.3,0.08  -0.5,0.3,0.08"
+#: A new Text row's words.
+TEXT = "Text"
+#: Segments a quarter circle of an Outline's rounded corner, or of a letter's curve, is followed by.
+ARC_STEPS = 12
 #: The most copies an Array makes of one row.
 MAX_COPIES = 1024
 #: Cells along the longest side while a handle is dragged (chunk.preview_cook): a third of
@@ -138,7 +150,7 @@ PRISM_KEY = "sdf:prism"
 #: The note Superellipsoid leaves on its mesh: the exact superellipsoid it is (see superellipsoid.shape_data).
 SUPER_KEY = "sdf:superellipsoid"
 #: The shapes with a formula: the shape prims, a Superellipsoid's mesh, and the sculpt's own.
-FORMULA = (*IMPLICIT, "Superellipsoid", "Torus", "Curve", "Revolve")
+FORMULA = (*IMPLICIT, "Superellipsoid", "Torus", "Curve", "Revolve", "Outline")
 #: The note this chunk leaves on its mesh: the field it meshed (see field_note).
 FIELD_KEY = "sdf:field"
 #: Voxels past which a field is not built (about 1.3 GB of float32 working memory).
@@ -282,33 +294,215 @@ def join_of(row):
 
 
 def sdf_polygon(p, loops):
-    """Signed distance in 2D from points p (n, 2) to the region inside the loops (even-odd: holes work)."""
+    """Signed distance in 2D from points p (n, 2) to the region inside the loops (even-odd: holes work).
+
+    A loop is measured only from the points it can be nearest to (its box nearer than the best
+    so far), and its crossings counted only for the points in its box: a point outside a closed
+    loop's box crosses it an even number of times. The letters of a word cost a few each."""
     best = np.full(len(p), np.inf)
     inside = np.zeros(len(p), dtype=bool)
-    for loop in loops:
+    for loop in sorted(loops, key=len, reverse=True):
         a, b = loop, np.roll(loop, -1, axis=0)
         e = b - a
         ee = np.maximum((e * e).sum(axis=1), 1e-30)
+        lo, hi = loop.min(axis=0), loop.max(axis=0)
+        gap = np.maximum(np.maximum(lo - p, p - hi), 0.0)
+        idx = np.flatnonzero((gap * gap).sum(axis=1) < best)
         step = max(1, _BATCH // max(len(a), 1))
-        for s0 in range(0, len(p), step):
-            q = p[s0:s0 + step, None, :]
+        for s0 in range(0, len(idx), step):
+            at = idx[s0:s0 + step]
+            q = p[at, None, :]
             w = q - a[None]
             h = np.clip((w * e[None]).sum(axis=2) / ee[None], 0.0, 1.0)
             d = w - e[None] * h[..., None]
-            best[s0:s0 + step] = np.minimum(best[s0:s0 + step], (d * d).sum(axis=2).min(axis=1))
-            y = q[..., 1]
+            best[at] = np.minimum(best[at], (d * d).sum(axis=2).min(axis=1))
+            box = np.all((q[:, 0, :] >= lo) & (q[:, 0, :] <= hi), axis=1)
+            if not box.any():
+                continue
+            qb = q[box]
+            y = qb[..., 1]
             cross = (a[None, :, 1] > y) != (b[None, :, 1] > y)
             x_at = a[None, :, 0] + (y - a[None, :, 1]) * e[None, :, 0] / np.where(e[None, :, 1] == 0, 1e-30, e[None, :, 1])
-            inside[s0:s0 + step] ^= (np.count_nonzero(cross & (q[..., 0] < x_at), axis=1) % 2).astype(bool)
+            inside[at[box]] ^= (np.count_nonzero(cross & (qb[..., 0] < x_at), axis=1) % 2).astype(bool)
     return np.where(inside, -1.0, 1.0) * np.sqrt(best)
 
 
-def sdf_prism(q, loops, uvw, lo, hi):
-    """An outline pushed along axis w from lo to hi: exact (Quilez's extrusion)."""
+def sdf_prism(q, loops, uvw, lo, hi, rim=0.0):
+    """An outline pushed along axis w from lo to hi: exact (Quilez's extrusion). rim rounds the
+    edges round its two faces by that radius, its outline kept."""
     u, v, w = uvw
     d2 = sdf_polygon(q[:, [u, v]], loops)
     dz = np.abs(q[:, w] - (lo + hi) / 2.0) - (hi - lo) / 2.0
-    return np.hypot(np.maximum(d2, 0.0), np.maximum(dz, 0.0)) + np.minimum(np.maximum(d2, dz), 0.0)
+    return extrusion(d2, dz, rim)
+
+
+def extrusion(d2, dz, rim=0.0):
+    """The solid an outline (its 2D distance d2) makes between two faces (dz: the distance past
+    them along the push), the edges round the faces rounded by rim."""
+    d2, dz = d2 + rim, dz + rim
+    return np.hypot(np.maximum(d2, 0.0), np.maximum(dz, 0.0)) + np.minimum(np.maximum(d2, dz), 0.0) - rim
+
+
+def parse_outline(text):
+    """An Outline's corners from its text, 'x,y,r  x,y,r  ...' (r, how round the corner is, may be
+    left off: sharp), at least three; several loops split by '|' (a loop inside another is a hole).
+    [(points (n, 2), radii (n,))], the default plate's when it reads as none."""
+    out = []
+    for part in (text or "").split("|"):
+        pts, radii = [], []
+        for tok in part.split():
+            try:
+                vals = [float(v) for v in tok.split(",") if v.strip()]
+            except ValueError:
+                vals = []
+            if len(vals) in (2, 3):
+                pts.append(vals[:2])
+                radii.append(max(vals[2], 0.0) if len(vals) == 3 else 0.0)
+        if len(pts) > 1 and np.allclose(pts[0], pts[-1]):
+            pts, radii = pts[:-1], radii[:-1]
+        if len(pts) >= 3:
+            out.append((np.asarray(pts, dtype=np.float64), np.asarray(radii, dtype=np.float64)))
+    return out or parse_outline(OUTLINE)
+
+
+def round_corners(pts, radii, steps=ARC_STEPS):
+    """The loop through pts with each corner rounded by an arc of its radius (tangent to both
+    edges; made smaller where the edges are too short for it, each taking at most half of one)."""
+    n = len(pts)
+    out = []
+    for i in range(n):
+        p, prev, nxt = pts[i], pts[i - 1], pts[(i + 1) % n]
+        r = radii[i]
+        u1, u2 = prev - p, nxt - p
+        l1, l2 = np.linalg.norm(u1), np.linalg.norm(u2)
+        if r <= 0 or l1 < 1e-12 or l2 < 1e-12:
+            out.append(p[None])
+            continue
+        u1, u2 = u1 / l1, u2 / l2
+        half = np.arccos(np.clip(u1 @ u2, -1.0, 1.0)) / 2.0
+        if half < 1e-6 or half > np.pi / 2 - 1e-6:
+            out.append(p[None])
+            continue
+        tan_len = min(r / np.tan(half), l1 / 2.0, l2 / 2.0)
+        r = tan_len * np.tan(half)
+        centre = p + (u1 + u2) / np.linalg.norm(u1 + u2) * (r / np.sin(half))
+        a0 = np.arctan2(*(p + u1 * tan_len - centre)[::-1])
+        a1 = np.arctan2(*(p + u2 * tan_len - centre)[::-1])
+        sweep = (a1 - a0 + np.pi) % (2 * np.pi) - np.pi
+        k = max(2, int(np.ceil(abs(sweep) / (np.pi / 2) * steps)))
+        ang = a0 + sweep * np.linspace(0.0, 1.0, k + 1)
+        out.append(centre + r * np.stack([np.cos(ang), np.sin(ang)], axis=1))
+    return np.concatenate(out)
+
+
+_FONTS: dict = {}
+
+
+def default_font():
+    """A font file to write Text with when a row names none: DejaVu Sans (it comes with
+    matplotlib), else a system sans; None when there is none."""
+    try:
+        import matplotlib
+        from pathlib import Path
+        path = Path(matplotlib.get_data_path()) / "fonts" / "ttf" / "DejaVuSans.ttf"
+        if path.is_file():
+            return str(path)
+    except ImportError:
+        pass
+    from pathlib import Path
+    for path in ("C:/Windows/Fonts/arial.ttf", "/System/Library/Fonts/Supplemental/Arial.ttf",
+                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf"):
+        if Path(path).is_file():
+            return path
+    return None
+
+
+def text_loops(text, font=""):
+    """(loops, width, height): the words' letters as outline loops, in a frame where the font's
+    capital letters are 1 tall, the words centred on the middle of a capital; their box's width
+    and height. Curves are followed by short straight pieces. ([], 0, 0) with no font or words."""
+    path = (font or "").strip() or default_font()
+    key = (path, text)
+    if key in _FONTS:
+        return _FONTS[key]
+    if not path or not (text or "").strip():
+        return [], 0.0, 0.0
+    from fontTools.pens.basePen import BasePen
+    from fontTools.ttLib import TTFont
+
+    if path not in _FONTS:
+        _FONTS[path] = TTFont(path, lazy=True)
+    tt = _FONTS[path]
+    os2 = tt["OS/2"] if "OS/2" in tt else None
+    cap = float(getattr(os2, "sCapHeight", 0) or 0) or 0.7 * tt["head"].unitsPerEm
+    cmap, glyphs, hmtx = tt.getBestCmap(), tt.getGlyphSet(), tt["hmtx"]
+
+    class Flatten(BasePen):
+        def __init__(self):
+            super().__init__(glyphs)
+            self.loops, self.cur, self.at = [], [], (0.0, 0.0)
+
+        def _moveTo(self, pt):
+            self._close()
+            self.cur, self.at = [pt], pt
+
+        def _lineTo(self, pt):
+            self.cur.append(pt)
+            self.at = pt
+
+        def _curveToOne(self, p1, p2, p3):
+            p0 = np.asarray(self.at, dtype=np.float64)
+            t = np.linspace(0.0, 1.0, ARC_STEPS + 1)[1:, None]
+            c = ((1 - t) ** 3 * p0 + 3 * (1 - t) ** 2 * t * np.asarray(p1) + 3 * (1 - t) * t * t * np.asarray(p2)
+                 + t ** 3 * np.asarray(p3))
+            self.cur += [tuple(v) for v in c]
+            self.at = p3
+
+        def _qCurveToOne(self, p1, p2):
+            p0 = np.asarray(self.at, dtype=np.float64)
+            t = np.linspace(0.0, 1.0, ARC_STEPS // 2 + 1)[1:, None]
+            c = (1 - t) ** 2 * p0 + 2 * (1 - t) * t * np.asarray(p1) + t * t * np.asarray(p2)
+            self.cur += [tuple(v) for v in c]
+            self.at = p2
+
+        def _closePath(self):
+            self._close()
+
+        def _endPath(self):
+            self._close()
+
+        def _close(self):
+            if len(self.cur) >= 3:
+                loop = np.asarray(self.cur, dtype=np.float64)
+                if np.allclose(loop[0], loop[-1]):
+                    loop = loop[:-1]
+                if len(loop) >= 3:
+                    self.loops.append(loop)
+            self.cur = []
+
+    loops, x = [], 0.0
+    for ch in text:
+        name = cmap.get(ord(ch)) if cmap else None
+        if name is None:
+            name = ".notdef" if ch.strip() else None
+        if name is None:            # a space with no glyph: a quarter of a line
+            x += 0.25 * tt["head"].unitsPerEm
+            continue
+        pen = Flatten()
+        glyphs[name].draw(pen)
+        pen._close()
+        loops += [loop + (x, 0.0) for loop in pen.loops]
+        x += hmtx[name][0]
+    if not loops:
+        _FONTS[key] = ([], 0.0, 0.0)
+        return _FONTS[key]
+    allp = np.concatenate(loops)
+    lo, hi = allp.min(axis=0), allp.max(axis=0)
+    middle = np.array([(lo[0] + hi[0]) / 2.0, cap / 2.0])
+    loops = [(loop - middle) / cap for loop in loops]
+    out = (loops, float((hi[0] - lo[0]) / cap), float((hi[1] - lo[1]) / cap))
+    _FONTS[key] = out
+    return out
 
 
 def _length(v):
@@ -721,9 +915,26 @@ def row_shape(row):
     elif form == "Revolve":
         pts, closed = parse_profile(row["curve"])
         shape.update(profile=smooth_profile(pts, closed), closed=closed, radius=max(float(row["radius"]), 1e-4))
+    elif form in ("Outline", "Text"):
+        # Scale X and Y stretch the outline (its corners' rounds kept round), Scale Z is its depth:
+        # put into the outline, so its distance stays exact.
+        if form == "Outline":
+            loops = [round_corners(pts * scale[:2], radii) for pts, radii in parse_outline(row["curve"])]
+        else:
+            loops = [loop * scale[:2] for loop in text_loops(row["curve"], row.get("font", ""))[0]]
+            if not loops:
+                return None
+        counts = [len(loop) for loop in loops]
+        shape.update(kind="Outline", scale=np.ones(3), outline=np.concatenate(loops), counts=counts,
+                     lo=-scale[2] / 2.0, hi=scale[2] / 2.0)
     else:
         return None
     return shape
+
+
+def outline_loops(shape):
+    """An Outline shape's loops: its outline split by its counts."""
+    return np.split(np.asarray(shape["outline"]).reshape(-1, 2), np.cumsum(shape["counts"])[:-1])
 
 
 def _local_box(shape):
@@ -755,6 +966,9 @@ def _plain_box(shape):
         out = float(line[:, 0].max()) + pad
         return (np.array([-out, line[:, 1].min() - pad, -out]) * s,
                 np.array([out, line[:, 1].max() + pad, out]) * s)
+    if kind == "Outline":
+        pts = np.asarray(shape["outline"]).reshape(-1, 2)
+        return (np.array([*pts.min(axis=0), shape["lo"]]), np.array([*pts.max(axis=0), shape["hi"]]))
     if kind == "Cube":
         e = shape["size"] / 2.0 * s
     elif kind == "Sphere":
@@ -777,7 +991,12 @@ def _plain_box(shape):
 def bevel(shape, amount):
     """The shape with its edges rounded over `amount`: shrunk by it each way, then grown back
     round (its distance less `amount`). Unchanged for shapes with no edges to round."""
-    if amount <= 0 or shape is None or shape["kind"] not in BEVELLED:
+    if amount <= 0 or shape is None:
+        return shape
+    if shape["kind"] == "Outline":
+        # Its outline is kept (its corners have their own rounds): the edges round its faces round.
+        return {**shape, "rim": float(min(amount, (shape["hi"] - shape["lo"]) / 2.0 * 0.999))}
+    if shape["kind"] not in BEVELLED:
         return shape
     _lo, half = _local_box(shape)
     factor = np.maximum(half - amount, 1e-4 * np.maximum(half, 1e-9)) / np.maximum(half, 1e-12)
@@ -991,6 +1210,9 @@ def _implicit_raw(shape):
     if kind == "Prism":
         args = (shape["loops"], shape["uvw"], shape["lo"], shape["hi"])
         return (lambda q: s * sdf_prism(q / s, *args)), [0, 1, 2]
+    if kind == "Outline":
+        args = (outline_loops(shape), (0, 1, 2), shape["lo"], shape["hi"], float(shape.get("rim", 0.0)))
+        return (lambda q: sdf_prism(q, *args)), [0, 1, 2]
     if kind == "Cube":
         return (lambda q: sdf_box(q, shape["size"] / 2.0 * s)), [0, 1, 2]
     if kind == "Sphere":
@@ -1204,20 +1426,22 @@ def _region(shape, k, lo, voxel, dims):
 def _prism_on_axes(shape, lo, voxel, a0, a1):
     """A prism lying along the grid's axes on cells a0..a1: its outline's distance once per column
     down its depth, not once per cell. None when it lies across them."""
+    if shape.get("deform"):
+        return None
     rot = shape["rot"]
     axis = np.abs(rot).argmax(axis=1)                 # the grid axis each built axis runs along
     if sorted(axis) != [0, 1, 2] or np.abs(np.abs(rot[np.arange(3), axis]) - 1).max() > 1e-9:
         return None
-    u, v, w = shape["uvw"]
+    u, v, w = shape.get("uvw", (0, 1, 2))
     sign = np.sign(rot[np.arange(3), axis])
     # Built coordinate i along its grid axis: (grid - t) . rot[i] = sign * (grid[axis] - t[axis]).
     along = [sign[i] * (lo[axis[i]] + np.arange(a0[axis[i]], a1[axis[i]]) * voxel - shape["t"][axis[i]])
              for i in range(3)]
     gu, gv = np.meshgrid(along[u], along[v], indexing="ij")
-    d2 = sdf_polygon(np.stack([gu.ravel(), gv.ravel()], axis=1), shape["loops"]).reshape(gu.shape)
+    loops = shape["loops"] if "loops" in shape else outline_loops(shape)
+    d2 = sdf_polygon(np.stack([gu.ravel(), gv.ravel()], axis=1), loops).reshape(gu.shape)
     dz = np.abs(along[w] - (shape["lo"] + shape["hi"]) / 2.0) - (shape["hi"] - shape["lo"]) / 2.0
-    d2, dz = d2[:, :, None], dz[None, None, :]
-    d = np.hypot(np.maximum(d2, 0.0), np.maximum(dz, 0.0)) + np.minimum(np.maximum(d2, dz), 0.0)
+    d = extrusion(d2[:, :, None], dz[None, None, :], float(shape.get("rim", 0.0)))
     # (u, v, w) order -> the grid's (x, y, z).
     return np.transpose(d, np.argsort([axis[u], axis[v], axis[w]])).astype(np.float32)
 
@@ -1291,7 +1515,7 @@ def _banded(shape, lo, voxel, a0, a1, band):
 def _implicit_one(shape, lo, voxel, a0, a1, band=None):
     if band is not None and shape["kind"] in BANDED and np.all(a1 - a0 >= 2 * BLOCK):
         return _banded(shape, lo, voxel, a0, a1, band)
-    if shape["kind"] == "Prism":
+    if shape["kind"] in ("Prism", "Outline"):
         fast = _prism_on_axes(shape, lo, voxel, a0, a1)
         if fast is not None:
             return fast
@@ -1609,7 +1833,9 @@ def field_note(shapes, rows, used, resolution, points):
     half extents, ew and ns its exponents), sdf_torus (ring, radius) and sdf_tube (ctrl: four
     points, r0, r1, and radii when it has one per point: see tube_radii; each piece a round
     cone, sdf_round_cone), sdf_revolve (profile: (r, y) pairs, already smoothed; closed: the
-    solid it bounds, else a wall radius round it; scaled unevenly a bound, as a torus), a
+    solid it bounds, else a wall radius round it; scaled unevenly a bound, as a torus),
+    Outline (outline: its loops' (x, y) points one after another, counts: each loop's length,
+    even-odd; pushed along z from lo to hi, its face edges rounded by rim: sdf_prism), a
     round's radius scaled by its mean (_implicit_local). Then, when there: less
     bevel; array (count, step, turn, axis, pivot, count2, step2: the nearest of its copies, see
     arrayed; turns right-handed about the sculpt's axis named, through pivot),
@@ -1658,13 +1884,16 @@ def field_note(shapes, rows, used, resolution, points):
             item["deform"] = {k: (list(v) if isinstance(v, (list, tuple)) else float(v))
                               for k, v in shape["deform"].items()}
         for key in ("size", "radius", "height", "axis", "ew", "ns", "ring", "r0", "r1", "radii", "bevel", "shell", "inflate",
-                    "closed", "array"):
+                    "closed", "array",
+                    "counts", "lo", "hi", "rim"):
             if key in shape:
                 item[key] = shape[key]
         if "profile" in shape:
             item["profile"] = np.asarray(shape["profile"], dtype=np.float64).reshape(-1).tolist()
         if "ctrl" in shape:
             item["ctrl"] = np.asarray(shape["ctrl"], dtype=np.float64).reshape(-1).tolist()
+        if "outline" in shape:
+            item["outline"] = np.asarray(shape["outline"], dtype=np.float64).reshape(-1).tolist()
         if any(shape.get("mirror") or ()):
             item["mirror"] = [bool(v) for v in shape["mirror"]]
         out.append(item)
@@ -1715,6 +1944,8 @@ def note_shape(item):
         shape["profile"] = np.asarray(item["profile"], dtype=np.float64).reshape(-1, 2)
     if "ctrl" in item:
         shape["ctrl"] = np.asarray(item["ctrl"], dtype=np.float64).reshape(-1, 3)
+    if "outline" in item:
+        shape["outline"] = np.asarray(item["outline"], dtype=np.float64).reshape(-1, 2)
     return shape
 
 
@@ -2595,7 +2826,7 @@ def _defaults(node, form):
     return {"name": "", "form": form, "on": True, "material": "", "color": DEFAULT_COLOR, "mesh": "", "op": "Add", "blend": float(node.get_param("blend").value),
             "blend_mode": "Smooth", **{n: 0.0 for n in (*_TRANSLATE, *_ROTATE)}, **{n: 1.0 for n in _SCALE},
             "ew": 0.3, "ns": 0.3, "radius": {"Torus": 0.15, "Revolve": 0.03}.get(form, 0.1), "radius_end": 0.1,
-            "curve": PROFILE if form == "Revolve" else CURVE,
+            "curve": {"Revolve": PROFILE, "Outline": OUTLINE, "Text": TEXT}.get(form, CURVE), "font": "",
             "bevel": 0.0, "shell": 0.0, "inflate": 0.0, "distance": 0.05, **{n: False for n in _MIRROR},
             "count": 1, **{n: 0.0 for n in _STEP}, "turn": 0.0, "turn_axis": "Y", **{n: 0.0 for n in _PIVOT},
             "count2": 1, **{n: 0.0 for n in _STEP2},
@@ -3379,9 +3610,16 @@ def main():
                                "Radius and Radius End: it swells and pinches smoothly between them.\n"
                                "Revolve: its profile 'r,y  r,y  ...' (distance from the Y axis, height), spun round\n"
                                "Y; smooth through its points, a point given twice a corner. Ending where it starts:\n"
-                               "a solid; open: a wall Radius each side of it (a bowl, a vase, a lampshade)."),
+                               "a solid; open: a wall Radius each side of it (a bowl, a vase, a lampshade).\n"
+                               "Outline: its corners 'x,y,r  x,y,r  ...' in X and Y (r: how round that corner is;\n"
+                               "0 or left off, sharp), straight between them, pushed Scale Z deep along Z; loops\n"
+                               "split by '|', one inside another a hole. Text: the words, capitals 1 tall at Scale 1,\n"
+                               "centred, Scale Z deep."),
+        chunk.LineEdit("font", "Font", default_value="",
+                       tooltip="Text: a .ttf or .otf font file. Empty: DejaVu Sans."),
         chunk.Slider("bevel", "Bevel", default_value=0.0, min_value=0.0, max_value=1.0,
-                     tooltip="Rounds the shape's edges over this distance (Cube, Cylinder, Cone, ...)."),
+                     tooltip="Rounds the shape's edges over this distance (Cube, Cylinder, Cone, ...).\n"
+                             "Outline and Text: the edges round their faces; the outline is kept."),
         chunk.Slider("shell", "Thickness", default_value=0.0, min_value=0.0, max_value=1.0,
                      tooltip="Hollows the shape to a shell this thick, its outside where it was. 0: solid.\n"
                              "Subtract a shape from it to see in."),
@@ -3484,7 +3722,8 @@ def config():
     return chunk.DefaultConfig(
         category=chunk.StandardCategory.MODELLING,
         icon="merge",
-        requirements=["numpy>=2,<3", "scipy>=1.11,<2", "scikit-image>=0.22,<1", "fast-simplification>=0.2,<1"],
+        requirements=["numpy>=2,<3", "scipy>=1.11,<2", "scikit-image>=0.22,<1", "fast-simplification>=0.2,<1",
+                      "fonttools>=4.40,<5"],
         # A Final cook of a big model takes minutes: keep it on disk (cache_key adds the shapes it reads).
         cache_cook=True,
         description="""
@@ -3493,7 +3732,7 @@ def config():
         over its Blend, then meshed once.
 
         The quick way: + Cube, + Sphere, + Superellipsoid, + Cylinder, + Cone, + Torus, + Curve,
-        + Revolve add the sculpt's own shapes, one row each, with no chunks or prims of their own. Move
+        + Revolve, + Outline, + Text add the sculpt's own shapes, one row each, with no chunks or prims of their own. Move
         the one being edited (Edit Shape, -1 the last) with its transform handle; click a
         shape on the mesh to edit it, and Name it (ear, mug). Each row has its Translate, Rotate, Scale (1: one unit
         across), Bevel (round edges), Thickness (hollow it), Inflate, Mirror X/Y/Z, and an
@@ -3503,13 +3742,17 @@ def config():
         or Groove (a channel along the seam), Avoid (rows its Blend keeps off) and Group (rows
         with one Group fused first, then joined as one by the first's Op). A Curve is
         a tube along a Bezier (Curve: four points; Radius, Radius End). A Revolve spins a
-        profile round Y (Curve: 'r,y' points; closed: solid, open: a wall Radius thick).
+        profile round Y (Curve: 'r,y' points; closed: solid, open: a wall Radius thick). An
+        Outline pushes a flat outline Scale Z deep (Curve: 'x,y,r' corners, r rounding each;
+        '|' splits loops, holes inside); Text pushes words (Curve: the words, Font: a file).
 
         Agents and scripts write the rows: shapes=[{"form": "Superellipsoid", "sx": 2, "sy": 1,
         "sz": 1.2, "ew": 0.3, "ns": 0.3}, {"form": "Sphere", "op": "Subtract", "ty": 0.5,
         "blend": 0.05}, {"form": "Curve", "curve": "0,0,0 0,1,0 1,1,0 1,2,0", "radius": 0.1,
         "mirror_x": true}, {"form": "Cube", "sx": 0.2, "sy": 0.03, "sz": 0.03, "count": 6,
         "step_x": 0.6}, {"form": "Revolve", "curve": "0,0 0.4,0.05 0.5,0.3", "radius": 0.01},
+        {"form": "Outline", "curve": "-1,0,0.1 1,0,0.1 0.7,0.5,0.2 -0.7,0.5,0.2", "sz": 0.1, "bevel": 0.01},
+        {"form": "Text", "curve": "HELLO", "sx": 0.1, "sy": 0.1, "sz": 0.01, "op": "Subtract"},
         {"form": "Cylinder", "sx": 0.2, "sz": 0.2, "bend": 90, "twist": 45}, {"form": "Cube",
         "group": "knob", "op": "Subtract"}, {"form": "Sphere", "group": "knob", "ty": 0.5},
         {"form": "Cube", "blend_mode": "Groove", "blend": 0.02, "name": "lid"},
