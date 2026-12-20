@@ -1749,7 +1749,6 @@ def fuse(shapes, rows, resolution):
     # needs the body's distance that far out, or the hips' fillet is cut off flat.
     blends = [max(float(r["blend"]), 0.0) + _push(r) if r.get("on", True) else 0.0 for r in rows]
     later = np.maximum.accumulate(blends[::-1])[::-1] if blends else []
-    whole = (np.zeros(3, int), np.asarray(dims))
 
     def field(i, reach):
         """(a0, a1, d): row i's distance on the cells it can change, or None when it is skipped."""
@@ -1772,10 +1771,12 @@ def fuse(shapes, rows, resolution):
             d = finish(d, shape)
         return a0, a1, d
 
-    def join_in(target, i, row, a0, a1, d):
-        """Row i's distance d on cells a0..a1 joined into target by row's Op and Blend (faded by its Avoid)."""
+    def join_in(target, i, row, a0, a1, d, at=None):
+        """Row i's distance d on cells a0..a1 joined into target by row's Op and Blend (faded by its Avoid).
+        `at`: the grid cell target's first cell is (a group's box); the grid's own when None."""
         k = max(float(row["blend"]), 0.0)
-        sl = tuple(slice(int(x0), int(x1)) for x0, x1 in zip(a0, a1))
+        base = np.zeros(3, int) if at is None else np.asarray(at)
+        sl = tuple(slice(int(x0 - b), int(x1 - b)) for x0, x1, b in zip(a0, a1, base))
         if row["op"] == "Extrude":
             # The surface inside the region moves along its normal by Distance: out, or in
             # when negative. A distance field's normal step is a shift of its value.
@@ -1811,9 +1812,9 @@ def fuse(shapes, rows, resolution):
             used.append(run[0])
             continue
         # A group: its rows fused on their own first (its first row starts it), then joined to
-        # what is above as one, by its first row's Op, Blend, Blend Mode and Avoid.
-        group = np.full(tuple(dims), _FAR, dtype=np.float32)
-        begun = False
+        # what is above as one, by its first row's Op, Blend, Blend Mode and Avoid. Fused in the
+        # box of its rows' cells only: past them its field is far.
+        members, begun = [], False
         for i in run:
             row = rows[i] if i != run[0] else {**first, "op": "Add", "blend": 0.0, "avoid": ""}
             if not begun and row["op"] != "Add":
@@ -1822,12 +1823,23 @@ def fuse(shapes, rows, resolution):
             got = field(i, max(float(later[i]), blends[run[0]]))
             if got is None:
                 continue
-            join_in(group, i, row, *got)
+            members.append((i, row, got))
             begun = begun or row["op"] != "Extrude"
+        if not begun:
+            continue
+        boxes = [(a0, a1) for _i, _r, (a0, a1, d) in members if d is not None and np.all(a1 > a0)]
+        if not boxes:
+            continue
+        g0, g1 = np.min([b[0] for b in boxes], axis=0), np.max([b[1] for b in boxes], axis=0)
+        group = np.full(tuple(g1 - g0), _FAR, dtype=np.float32)
+        for i, row, (a0, a1, d) in members:
+            a0, a1 = np.maximum(a0, g0), np.minimum(a1, g1)      # an Intersect's own cells: within the box
+            if d is not None and d.shape != tuple(a1 - a0):
+                continue
+            join_in(group, i, row, a0, a1, d, at=g0)
             used.append(i)
-        if begun:
-            join_in(volume, run[0], first, *whole, group)
-            started = True
+        join_in(volume, run[0], first, g0, g1, group)
+        started = True
     np.nan_to_num(volume, copy=False, nan=_FAR, posinf=_FAR, neginf=-_FAR)   # a degenerate shape: no surface of its own
     if not started or volume.min() >= 0 or volume.max() <= 0:
         return None, None, None, notes + ["no surface: everything is cut away"], used
