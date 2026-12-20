@@ -19,7 +19,8 @@ A Revolve spins a profile round its Y axis (Curve: 'r,y' points, distance from t
 height, smooth through them, a point given twice a corner): a closed profile a solid, an open
 one a wall Radius each side of it -- a pot, a bowl, a vase, a knob, a lampshade. The row being edited (Edit Shape,
 -1 the last) has a transform handle in the viewport; the part of the mesh each shape made
-lights under the mouse, and a click on it edits that shape. Name a row (ear, mug) to know
+lights under the mouse, and a click on it edits that shape; Ctrl+C there copies it and
+Ctrl+V pastes the copy after it, following the mouse until a click. Name a row (ear, mug) to know
 it by; each row folds to one line, its name first. While a handle is dragged the mesh is
 rough (DRAG_RESOLUTION), to keep up; it is meshed in full when it is let go.
 
@@ -1974,6 +1975,91 @@ def gizmo_changed(node, gizmo, value):
     return True
 
 
+# -- copy and paste ----------------------------------------------------------------------
+
+#: The keys the dots answer: Ctrl+C copies the shape being edited, Ctrl+V pastes it.
+KEYS = ["CTRL+C", "CTRL+V"]
+
+# The row last copied, any sculpt's: a shape copied in one pastes into another.
+_CLIPBOARD: dict = {}
+# A paste whose place the mouse is still choosing, {id(chunk): (its row, Edit Shape before)}.
+_PASTING: dict = {}
+
+
+def gizmo_keys(node, gizmo):
+    return KEYS if gizmo == "pick" else []
+
+
+def copy_shape(node, i):
+    """Row i on the clipboard. False for a Mesh row: its shape is the stage's, not the row's."""
+    row = _row(node, i)
+    if row["form"] == "Mesh":
+        return False
+    _CLIPBOARD.clear()
+    _CLIPBOARD.update(row)
+    return True
+
+
+def paste_shape(node, after=None):
+    """The clipboard's shape as a new row after row `after` (the end when None), named as a
+    copy and made the one being edited. Its row, or None with nothing copied."""
+    if not _CLIPBOARD:
+        return None
+    rows = _rows(node)
+    at = rows.size if after is None else min(int(after) + 1, rows.size)
+    row = dict(_CLIPBOARD)
+    if row.get("name"):
+        row["name"] = f"{row['name']} copy"
+    with chunk.change_block():
+        rows.size = rows.size + 1
+        for j in range(rows.size - 1, at, -1):
+            _set_row(node, j, _row(node, j - 1))
+        _set_row(node, at, row)
+        node.get_param("active").value = at
+    return at
+
+
+def _take_out(node, i):
+    rows = _rows(node)
+    with chunk.change_block():
+        for j in range(i, rows.size - 1):
+            _set_row(node, j, _row(node, j + 1))
+        rows.size = rows.size - 1
+
+
+def gizmo_key(node, gizmo, key):
+    """Ctrl+C over the dots copies the shape being edited; Ctrl+V pastes it after it, and the
+    copy follows the mouse until a click (Esc: no paste), as Blender's duplicate."""
+    if gizmo != "pick":
+        return None
+    i = _active(node)
+    if key == "CTRL+C":
+        if i is not None and not copy_shape(node, i):
+            logger.info("A Mesh row's shape is on the stage: copy it there (it comes in as its own row).")
+        return None
+    if key != "CTRL+V":
+        return None
+    before = int(node.get_param("active").value)
+    at = paste_shape(node, i)
+    if at is None:
+        return None
+    _PASTING[id(node)] = (at, before)
+    start = tuple(float(_CLIPBOARD[n]) for n in _TRANSLATE)
+    return {"kind": "move", "params": [f"{LIST}.{n}[{at}]" for n in _TRANSLATE], "start": start,
+            "origin": _middle(node, at) or start, "label": "Paste"}
+
+
+def gizmo_key_done(node, gizmo, key, accepted):
+    """A paste let go with Esc or a right click goes again."""
+    pasting = _PASTING.pop(id(node), None)
+    if pasting is None or accepted:
+        return
+    at, before = pasting
+    if at < _rows(node).size:
+        _take_out(node, at)
+    node.get_param("active").value = before
+
+
 # -- adding and taking away shapes ---------------------------------------------------------
 
 
@@ -1998,11 +2084,8 @@ def _remove_shape(owner, notice, sender):
     i = _active(owner)
     if i is None:
         return
-    rows = _rows(owner)
     with chunk.change_block():
-        for j in range(i, rows.size - 1):
-            _set_row(owner, j, _row(owner, j + 1))
-        rows.size = rows.size - 1
+        _take_out(owner, i)
         owner.get_param("active").value = -1
 
 
@@ -2010,7 +2093,8 @@ _LABELED = chunk.ChunkFlags.ParamFlags.LABELED
 
 #: What the node says about the viewport.
 HOW = ("+ a shape, then move it with its handle (W move, E rotate, R scale)\n"
-       "Click a shape on the mesh to edit it; name it in its row")
+       "Click a shape on the mesh to edit it; name it in its row\n"
+       "Ctrl+C copies it, Ctrl+V pastes the copy (it follows the mouse; click to place, Esc: no paste)")
 
 
 def main():

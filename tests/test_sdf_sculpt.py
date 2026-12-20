@@ -816,3 +816,37 @@ def test_a_profile_measured_in_bins_is_the_profile_measured_everywhere(profile):
     if closed:
         crossings = m.sdf_polygon(p, [line]) < 0
         assert np.array_equal(inside[every > 1e-9], crossings[every > 1e-9])
+
+
+def test_ctrl_c_and_ctrl_v_over_the_dots_paste_a_copy_after_it_that_follows_the_mouse(scene):
+    import importlib
+
+    from usd_chunks.gizmo import runtime as gz
+
+    m = importlib.import_module("chunks.modelling.sdf_sculpt")
+
+    def rows_of(node):
+        return [m._row(node, i) for i in range(m._rows(node).size)]
+
+    node = _own(scene, [_row_of("Cube", name="fin", sx=0.2, tx=1.0), _row_of("Sphere", ty=1.0)], active=0)
+    assert gz.handle_keys(node, "pick") == ["CTRL+C", "CTRL+V"]
+    assert gz.press_key(node, "pick", "CTRL+C") is None
+    node.start_gizmo()
+    drag = gz.press_key(node, "pick", "ctrl+v")
+    assert drag["kind"] == "move" and drag["start"] == (1.0, 0.0, 0.0)
+    assert drag["params"] == ("shapes.tx[1]", "shapes.ty[1]", "shapes.tz[1]")
+    rows = rows_of(node)
+    assert [r["name"] for r in rows] == ["fin", "fin copy", ""]           # right after the one copied
+    assert rows[1]["sx"] == pytest.approx(0.2) and node.get_param("active").value == 1
+    gz.apply_key(node, "pick", drag["params"], (1.0, 0.5, 0.0))
+    gz.end_key(node, "pick", "CTRL+V", True)
+    node.stop_gizmo()
+    assert rows_of(node)[1]["ty"] == pytest.approx(0.5)
+
+    node.start_gizmo()
+    gz.press_key(node, "pick", "CTRL+V")
+    assert len(rows_of(node)) == 4
+    gz.end_key(node, "pick", "CTRL+V", False)                             # Esc: no paste
+    node.stop_gizmo()
+    assert [r["name"] for r in rows_of(node)] == ["fin", "fin copy", ""]
+    assert node.get_param("active").value == 1
