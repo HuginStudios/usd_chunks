@@ -3,6 +3,8 @@ blended -- by a list that fills itself, with the meshes fused taken out of the s
 
 from __future__ import annotations
 
+import sys
+
 import numpy as np
 import pytest
 from pxr import Gf, Sdf, Usd, UsdGeom, Vt
@@ -626,6 +628,15 @@ def test_materials_make_face_subsets_coloured_and_a_cut_takes_its_neighbour_s(sc
     assert colors.shape == (len(tris), 3) and np.allclose(colors[rubber[0]], (0.8, 0.2, 0.2))
 
 
+def test_one_material_on_every_face_makes_no_subset(scene):
+    """A subset of every face says nothing: the one material binds to the mesh itself."""
+    node = _own(scene, [_row_of("Cube", material="steel"), _row_of("Sphere", op="Subtract", ty=0.5, material="steel")])
+    mesh = UsdGeom.Mesh(scene.get_stage().GetPrimAtPath("/sculpt"))
+    assert not UsdGeom.Subset.GetGeomSubsets(mesh, UsdGeom.Tokens.face, "materialBind")
+    assert not mesh.GetPrim().GetChildren()
+    assert "subsets" not in node.get_param("readout").value
+
+
 def test_materials_as_meshes_makes_a_mesh_each(scene):
     rows = [_row_of("Cube", material="plastic"), _row_of("Sphere", material="rubber", tx=0.8, sx=0.6, sy=0.6, sz=0.6)]
     _own(scene, rows, parts="Meshes")
@@ -1136,3 +1147,43 @@ def test_simplify_merges_a_flat_face_s_cells_and_keeps_its_corners_and_closure(s
     # Still on the surface: every merged vertex near one of the full mesh's.
     from scipy.spatial import cKDTree
     assert cKDTree(full_pts).query(pts)[0].max() < 2.0 / 64
+
+
+def test_the_cache_key_follows_the_shapes_read_from_the_stage_and_skips_drags(scene, monkeypatch):
+    m = _sculpt_module()
+    own = _own(scene, [_row_of("Cube")], prim_path="/own")
+    assert m.cache_key(own) == ()   # its own rows only: the params are the whole key
+
+    _prim_shape(scene, "box", "Cube")
+    node = _sculpt(scene, resolution=48)
+    before = m.cache_key(node)
+    assert before and before == m.cache_key(node)
+    UsdGeom.XformCommonAPI(scene.get_stage().GetPrimAtPath("/sculpt_shapes/box")).SetTranslate(Gf.Vec3d(0.3, 0, 0))
+    assert m.cache_key(node) != before
+
+    monkeypatch.setattr(chunk, "preview_cook", lambda _node: True)
+    assert m.cache_key(node) is None
+
+
+def test_going_back_to_a_sculpt_cooked_before_reads_it_back_from_the_cook_cache(scene, tmp_path, monkeypatch):
+    """The in-memory cache holds only the last cook; going back to earlier rows (an undo, a
+    row turned off and on) reads that cook back from disk instead of fusing again."""
+    from usd_chunks import cook_cache
+
+    monkeypatch.setenv(cook_cache.ENV_DIR, str(tmp_path / "cook_cache"))
+    monkeypatch.delenv(cook_cache.ENV, raising=False)
+    monkeypatch.setattr(cook_cache, "_MIN_COOK_S", 0.0)
+    assert _sculpt_module().config().cache_cook
+    node = _own(scene, [_row_of("Cube"), _row_of("Sphere", op="Subtract", ty=0.5)], resolution=40)
+    first = _points(scene.get_stage(), "/sculpt")
+    fused = []
+    # Count fuses in each copy of the module: the registry loads it under its own name.
+    for mod in [v for k, v in sys.modules.items() if k.endswith("sdf_sculpt") and hasattr(v, "fuse")]:
+        monkeypatch.setattr(mod, "fuse", (lambda real: lambda *a, **k: fused.append(1) or real(*a, **k))(mod.fuse))
+    node.get_param("resolution").value = 44
+    assert fused, "a new resolution fuses"
+    fused.clear()
+    node.get_param("resolution").value = 40
+    assert not fused                # read back, not fused again
+    again = _points(scene.get_stage(), "/sculpt")
+    assert np.array_equal(first[0], again[0]) and np.array_equal(first[1], again[1])

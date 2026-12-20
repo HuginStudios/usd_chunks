@@ -2858,7 +2858,8 @@ def write_parts(stage, out_path, verts, faces, normals, rows, whose, mode):
     """The parts the rows' Materials make: face subsets (family materialBind) of the mesh at
     out_path, named for them, or (Meshes) a mesh each under out_path, an Xform; a face no
     Material is nearest to goes in REST. Each face is coloured its row's Colour
-    (primvars:displayColor), so the parts show before any material is bound."""
+    (primvars:displayColor), so the parts show before any material is bound. When every face
+    has the one Material, the mesh has no subset: its material binds to the mesh itself."""
     names = [_part_name(r) for r in rows] + [""]
     face_names = np.asarray(names, dtype=object)[np.where(whose >= 0, whose, len(rows))]
     colors = _colors(rows, whose)
@@ -2880,6 +2881,8 @@ def write_parts(stage, out_path, verts, faces, normals, rows, whose, mode):
     _write_mesh(stage, out_path, verts, faces, normals)
     mesh = UsdGeom.Mesh(stage.GetPrimAtPath(out_path))
     _color_faces(mesh, colors)
+    if len(groups) == 1:
+        return 0    # every face one Material: a subset of them all says nothing; bind it to the mesh
     count = 0
     for name, picked in groups.items():
         if not name:
@@ -2970,6 +2973,39 @@ def _label_rows(node) -> None:
                 group.label = label
     finally:
         _LABELLING.discard(id(node))
+
+
+def _stable_key(shape):
+    """_key_of, the same between processes (hash() of a str is salted per process): for the disk cache."""
+    if shape is None or shape["kind"] in ("Mesh", "Prism"):
+        return _key_of(shape)
+    return zlib.crc32(repr({k: (v.round(9).tolist() if isinstance(v, np.ndarray) else v)
+                            for k, v in shape.items()}).encode())
+
+
+def cache_key(node):
+    """What the cook cache keys a sculpt on beyond its params: the shapes it reads from the stage.
+
+    Shapes (shapes_path) and Mesh rows read prims, and every shape is placed in the sculpt's
+    space, its output's parent: their geometry and transforms are inputs the params can't
+    show. None while a handle is dragged: that cook is a rough preview, which must not be
+    stored under the full cook's key, nor read one back.
+    """
+    if chunk.preview_cook(node):
+        return None
+    out_path = _out_path(node)
+    stage = node.get_stage()
+    if out_path is None or stage is None:
+        return ()
+    rows = [_row(node, i) for i in range(_rows(node).size)]
+    ours = [r["mesh"] for r in rows if r["form"] == "Mesh"]
+    found = find_shapes(stage, node.get_param("shapes_path").value, out_path, ours)
+    if not found and not ours:
+        return ()      # the sculpt's own shapes only: its params say everything
+    cache = UsdGeom.XformCache()
+    by_path = {str(p): read_shape(stage, p, out_path, cache) for p in found}
+    shapes = [shape_of(stage, r, out_path, cache, by_path) if r["on"] else None for r in rows]
+    return ([str(p) for p in found], [_stable_key(sh) for sh in shapes])
 
 
 def execute(node: chunk.Chunk) -> None:
@@ -3449,6 +3485,8 @@ def config():
         category=chunk.StandardCategory.MODELLING,
         icon="merge",
         requirements=["numpy>=2,<3", "scipy>=1.11,<2", "scikit-image>=0.22,<1", "fast-simplification>=0.2,<1"],
+        # A Final cook of a big model takes minutes: keep it on disk (cache_key adds the shapes it reads).
+        cache_cook=True,
         description="""
         Sculpts a form from shapes fused into one mesh: each a signed distance field, added,
         subtracted or intersected in turn, each join rounded (Smooth) or cut flat (Chamfer)
