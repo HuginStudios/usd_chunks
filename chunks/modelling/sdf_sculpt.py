@@ -1,17 +1,23 @@
 """SDF Sculpt chunk: fuse shapes into one mesh, as signed distance fields added, cut away and blended.
 
 The quick way is the sculpt's own shapes: + Cube, + Sphere, + Superellipsoid, + Cylinder,
-+ Cone, + Torus, + Curve each add a row to the Shapes List, a shape with no chunk or prim of
++ Cone, + Torus, + Curve, + Revolve each add a row to the Shapes List, a shape with no chunk or prim of
 its own. Each row is the shape's Form, its Translate, Rotate and Scale (a Scale of 1 is a shape
 one unit across), how it joins (Op, Blend, Blend Mode: a smooth fillet or a flat chamfer), and
 what is done to it: Bevel rounds its edges, Thickness hollows it to a shell that deep, Inflate
-grows it, Mirror X/Y/Z adds its mirror image across the sculpt's own axes. An Extrude row
+grows it, Mirror X/Y/Z adds its mirror image across the sculpt's own axes, and an Array
+(Count copies Step apart, each turned Turn degrees about the sculpt's Y axis; Count 2 rows of
+those Step 2 apart) repeats it: pulls along a cabinet, a ring of legs, a grid of tiles, one
+row each. An Extrude row
 is a region, not a solid: where the surface above passes through its shape, the surface
 moves along its normal by Distance (out, or in when negative) -- a slab across a tube makes a
 ring that follows the tube, a box on a face a raised panel or a recess; Blend 0 gives a sharp
 step, more a soft one. A Curve is a tube
 along a cubic Bezier (Curve: its four points, in the shape's own frame), Radius at its start
-and Radius End at its end, or a radius on each point ('x,y,z,r') to swell and pinch it; a Torus's tube is Radius thick. The row being edited (Edit Shape,
+and Radius End at its end, or a radius on each point ('x,y,z,r') to swell and pinch it; a Torus's tube is Radius thick.
+A Revolve spins a profile round its Y axis (Curve: 'r,y' points, distance from the axis and
+height, smooth through them, a point given twice a corner): a closed profile a solid, an open
+one a wall Radius each side of it -- a pot, a bowl, a vase, a knob, a lampshade. The row being edited (Edit Shape,
 -1 the last) has a transform handle in the viewport; the part of the mesh each shape made
 lights under the mouse, and a click on it edits that shape. Name a row (ear, mug) to know
 it by; each row folds to one line, its name first. While a handle is dragged the mesh is
@@ -77,15 +83,18 @@ LIST = "shapes"
 OPS = ["Add", "Subtract", "Intersect", "Extrude"]
 DETAILS = ["Preview", "Final"]
 #: What a row is: a shape of the sculpt's own, or Mesh, a shape on the stage (the Shape column).
-FORMS = ["Mesh", "Cube", "Sphere", "Superellipsoid", "Cylinder", "Cone", "Torus", "Curve"]
+FORMS = ["Mesh", "Cube", "Sphere", "Superellipsoid", "Cylinder", "Cone", "Torus", "Curve", "Revolve"]
 #: How a join is rounded: a round fillet, or a flat 45-degree chamfer.
 BLEND_MODES = ["Smooth", "Chamfer"]
 _TRANSLATE = ("tx", "ty", "tz")
 _ROTATE = ("rx", "ry", "rz")
 _SCALE = ("sx", "sy", "sz")
 _MIRROR = ("mirror_x", "mirror_y", "mirror_z")
+_STEP = ("step_x", "step_y", "step_z")
+_STEP2 = ("step2_x", "step2_y", "step2_z")
+_ARRAY = ("count", *_STEP, "turn", "count2", *_STEP2)
 _COLUMNS = ("name", "form", "on", "material", "color", "mesh", "op", "blend", "blend_mode", *_TRANSLATE, *_ROTATE, *_SCALE,
-            "ew", "ns", "radius", "radius_end", "curve", "bevel", "shell", "inflate", "distance", *_MIRROR)
+            "ew", "ns", "radius", "radius_end", "curve", "bevel", "shell", "inflate", "distance", *_MIRROR, *_ARRAY)
 #: How the parts' materials come out: face subsets of the one mesh, or a mesh each.
 PARTS = ["Subsets", "Meshes"]
 #: The subsets' family: what UsdShade binds a material to a subset by.
@@ -96,6 +105,12 @@ DEFAULT_COLOR = (0.7, 0.7, 0.7)
 REST = "rest"
 #: A new Curve: an S in the shape's own frame, from its foot to its top.
 CURVE = "0,-0.5,0  0.35,-0.15,0  -0.35,0.15,0  0,0.5,0"
+#: A new Revolve row's profile (radius, height): a vase, open at the top, its wall Radius thick.
+PROFILE = "0,-0.5  0.3,-0.5  0.3,-0.5  0.42,-0.15  0.16,0.3  0.24,0.5"
+#: Points worked out along each span of a Revolve's profile, smoothed through its points.
+PROFILE_STEPS = 12
+#: The most copies an Array makes of one row.
+MAX_COPIES = 1024
 #: Cells along the longest side while a handle is dragged (chunk.preview_cook): a third of
 #: Resolution at most, so the mesh keeps up with the mouse. Full on release.
 DRAG_RESOLUTION = 56
@@ -110,7 +125,7 @@ PRISM_KEY = "sdf:prism"
 #: The note Superellipsoid leaves on its mesh: the exact superellipsoid it is (see superellipsoid.shape_data).
 SUPER_KEY = "sdf:superellipsoid"
 #: The shapes with a formula: the shape prims, a Superellipsoid's mesh, and the sculpt's own.
-FORMULA = (*IMPLICIT, "Superellipsoid", "Torus", "Curve")
+FORMULA = (*IMPLICIT, "Superellipsoid", "Torus", "Curve", "Revolve")
 #: The note this chunk leaves on its mesh: the field it meshed (see field_note).
 FIELD_KEY = "sdf:field"
 #: Voxels past which a field is not built (about 1.3 GB of float32 working memory).
@@ -207,13 +222,18 @@ def join_of(row):
 # Each takes points in the shape's own frame (unscaled; its axis along Y) and its sizes there.
 
 
-def sdf_polygon(p, loops):
-    """Signed distance in 2D from points p (n, 2) to the region inside the loops (even-odd: holes work)."""
+def sdf_polygon(p, loops, on_axis=False):
+    """Signed distance in 2D from points p (n, 2) to the region inside the loops (even-odd: holes work).
+    on_axis: edges lying along x = 0 bound the region but are no surface (a profile spun round
+    that axis): only the other edges are measured to."""
     best = np.full(len(p), np.inf)
     inside = np.zeros(len(p), dtype=bool)
     for loop in loops:
         a, b = loop, np.roll(loop, -1, axis=0)
         e = b - a
+        far = np.zeros(len(a))
+        if on_axis:
+            far = np.where((np.abs(a[:, 0]) < 1e-9) & (np.abs(b[:, 0]) < 1e-9), np.inf, 0.0)
         ee = np.maximum((e * e).sum(axis=1), 1e-30)
         step = max(1, _BATCH // max(len(a), 1))
         for s0 in range(0, len(p), step):
@@ -221,7 +241,7 @@ def sdf_polygon(p, loops):
             w = q - a[None]
             h = np.clip((w * e[None]).sum(axis=2) / ee[None], 0.0, 1.0)
             d = w - e[None] * h[..., None]
-            best[s0:s0 + step] = np.minimum(best[s0:s0 + step], (d * d).sum(axis=2).min(axis=1))
+            best[s0:s0 + step] = np.minimum(best[s0:s0 + step], ((d * d).sum(axis=2) + far[None]).min(axis=1))
             y = q[..., 1]
             cross = (a[None, :, 1] > y) != (b[None, :, 1] > y)
             x_at = a[None, :, 0] + (y - a[None, :, 1]) * e[None, :, 0] / np.where(e[None, :, 1] == 0, 1e-30, e[None, :, 1])
@@ -424,6 +444,73 @@ def parse_curve(text):
     return np.asarray(values, dtype=np.float64).reshape(4, 3), None
 
 
+def parse_profile(text):
+    """(points, closed): a Revolve's profile from its text, 'r,y  r,y  ...', at least two points,
+    radius from the axis and height; closed when its last point is its first. The default vase
+    when it reads as none (or is a Curve's text)."""
+    try:
+        values = [float(v) for v in (text or "").replace(",", " ").split()]
+    except ValueError:
+        values = []
+    if len(values) < 4 or len(values) % 2 or (text or "").strip() == CURVE:
+        values = [float(v) for v in PROFILE.replace(",", " ").split()]
+    pts = np.asarray(values, dtype=np.float64).reshape(-1, 2)
+    pts[:, 0] = np.maximum(pts[:, 0], 0.0)
+    closed = len(pts) > 2 and np.allclose(pts[0], pts[-1])
+    return (pts[:-1] if closed else pts), bool(closed)
+
+
+def smooth_profile(pts, closed, steps=PROFILE_STEPS):
+    """The profile smoothed through its points (Catmull-Rom), `steps` points a span; a point
+    given twice is a corner. A closed one wraps round, its first point not repeated."""
+    n = len(pts)
+    if n < 3 and not closed:
+        return pts.copy()
+    idx = np.arange(n)
+    spans = n if closed else n - 1
+    out = []
+    t = np.linspace(0.0, 1.0, steps, endpoint=False)[:, None]
+    for i in range(spans):
+        i1, i2 = i, (i + 1) % n
+        i0 = (i - 1) % n if closed else max(i - 1, 0)
+        i3 = (i + 2) % n if closed else min(i + 2, n - 1)
+        p0, p1, p2, p3 = pts[idx[i0]], pts[idx[i1]], pts[idx[i2]], pts[idx[i3]]
+        if np.allclose(p1, p2):
+            continue
+        m1, m2 = (p2 - p0) / 2.0, (p3 - p1) / 2.0
+        h00, h10 = 2 * t**3 - 3 * t**2 + 1, t**3 - 2 * t**2 + t
+        h01, h11 = -2 * t**3 + 3 * t**2, t**3 - t**2
+        out.append(h00 * p1 + h10 * m1 + h01 * p2 + h11 * m2)
+    if not closed:
+        out.append(pts[-1:])
+    line = np.concatenate(out) if out else pts.copy()
+    line[:, 0] = np.maximum(line[:, 0], 0.0)
+    return line
+
+
+def sdf_polyline(p, line):
+    """Unsigned distance in 2D from points p (n, 2) to the open polyline `line` (m, 2)."""
+    a, e = line[:-1], np.diff(line, axis=0)
+    ee = np.maximum((e * e).sum(axis=1), 1e-30)
+    best = np.full(len(p), np.inf)
+    step = max(1, _BATCH // max(len(a), 1))
+    for s0 in range(0, len(p), step):
+        w = p[s0:s0 + step, None, :] - a[None]
+        h = np.clip((w * e[None]).sum(axis=2) / ee[None], 0.0, 1.0)
+        d = w - e[None] * h[..., None]
+        best[s0:s0 + step] = (d * d).sum(axis=2).min(axis=1)
+    return np.sqrt(best)
+
+
+def sdf_revolve(q, line, closed, radius):
+    """The profile `line` (radius from Y, height) spun round the Y axis: exact. Closed, the solid
+    it bounds; open, a wall `radius` round the line (a bowl, a vase, a lampshade)."""
+    rz = np.stack([np.hypot(q[:, 0], q[:, 2]), q[:, 1]], axis=1)
+    if closed:
+        return sdf_polygon(rz, [line], on_axis=True)
+    return sdf_polyline(rz, line) - radius
+
+
 _TO_Y = {"X": [1, 0, 2], "Y": [0, 1, 2], "Z": [0, 2, 1]}
 
 
@@ -520,6 +607,9 @@ def row_shape(row):
         shape.update(ctrl=ctrl, r0=max(float(row["radius"]), 1e-4), r1=max(float(row["radius_end"]), 1e-4))
         if radii is not None:
             shape.update(radii=radii.tolist(), r0=float(radii[0]), r1=float(radii[3]))
+    elif form == "Revolve":
+        pts, closed = parse_profile(row["curve"])
+        shape.update(profile=smooth_profile(pts, closed), closed=closed, radius=max(float(row["radius"]), 1e-4))
     else:
         return None
     return shape
@@ -531,6 +621,11 @@ def _local_box(shape):
     if kind == "Curve":
         c, r = shape["ctrl"] * s, float(np.max(tube_radii(shape["r0"], shape["r1"], shape.get("radii")))) * float(np.cbrt(np.prod(s)))
         return c.min(axis=0) - r, c.max(axis=0) + r
+    if kind == "Revolve":
+        line, pad = shape["profile"], (0.0 if shape["closed"] else shape["radius"])
+        out = float(line[:, 0].max()) + pad
+        return (np.array([-out, line[:, 1].min() - pad, -out]) * s,
+                np.array([out, line[:, 1].max() + pad, out]) * s)
     if kind == "Cube":
         e = shape["size"] / 2.0 * s
     elif kind == "Sphere":
@@ -558,6 +653,38 @@ def bevel(shape, amount):
     _lo, half = _local_box(shape)
     factor = np.maximum(half - amount, 1e-4 * np.maximum(half, 1e-9)) / np.maximum(half, 1e-12)
     return {**shape, "scale": np.asarray(shape["scale"], dtype=np.float64) * factor, "bevel": float(amount)}
+
+
+def _turn_y(degrees):
+    """A turn about the sculpt's Y axis, as a 3x3 for row vectors (p @ m)."""
+    a = np.radians(degrees)
+    c, s = np.cos(a), np.sin(a)
+    return np.array([[c, 0.0, -s], [0.0, 1.0, 0.0], [s, 0.0, c]])
+
+
+def arrayed(shape):
+    """The shape and its Array's copies: Count along Step, each turned Turn degrees more about
+    the sculpt's Y axis (moved, then turned: a ring, a spiral), and that row Count 2 times
+    along Step 2 (a grid)."""
+    spec = shape.get("array")
+    if not spec:
+        return [shape]
+    out = []
+    step, step2 = np.asarray(spec["step"], dtype=np.float64), np.asarray(spec["step2"], dtype=np.float64)
+    for j in range(spec["count2"]):
+        for i in range(spec["count"]):
+            m = _turn_y(i * spec["turn"])
+            off = i * step + j * step2
+            copy = {**shape, "rot": shape["rot"] @ m, "t": (shape["t"] + off) @ m}
+            if "points" in shape:
+                copy["points"] = (shape["points"] + off) @ m
+            out.append(copy)
+    return out
+
+
+def copies(shape):
+    """Every copy of the shape that is drawn: its Array's, then their mirror images."""
+    return [m for a in arrayed(shape) for m in mirrored(a)]
 
 
 def mirrored(shape):
@@ -708,6 +835,11 @@ def _implicit_raw(shape):
         # Scaled unevenly, a bound: the distance in its unscaled frame times its least scale.
         s3 = np.asarray(s, dtype=np.float64)
         return (lambda q: sdf_torus(q / s3, shape["ring"], shape["radius"]) * float(s3.min())), [0, 1, 2]
+    if kind == "Revolve":
+        # Like a torus: scaled unevenly, a bound.
+        s3 = np.asarray(s, dtype=np.float64)
+        return (lambda q: sdf_revolve(q / s3, shape["profile"], shape["closed"], shape["radius"])
+                * float(s3.min())), [0, 1, 2]
     if kind == "Curve":
         s3 = np.asarray(s, dtype=np.float64)
         ctrl, mean = shape["ctrl"] * s3, float(np.cbrt(np.prod(s3)))
@@ -746,7 +878,7 @@ def _bounds_one(shape):
 def shape_bounds(shape):
     """(lo, hi) of the shape in the sculpt's space: its mirror images too, grown by its Bevel
     (it was shrunk by it) and its Inflate."""
-    boxes = [_bounds_one(s) for s in mirrored(shape)]
+    boxes = [_bounds_one(s) for s in copies(shape)]
     pad = float(shape.get("bevel", 0.0)) + max(float(shape.get("inflate", 0.0)), 0.0)
     return np.min([b[0] for b in boxes], axis=0) - pad, np.max([b[1] for b in boxes], axis=0) + pad
 
@@ -796,21 +928,21 @@ def _prism_on_axes(shape, lo, voxel, a0, a1):
 
 def implicit_field(shape, lo, voxel, a0, a1, reach=None):
     """The shape's signed distance on the grid cells a0..a1, by its formula, a slab at a time;
-    the nearest of it and its mirror images.
+    the nearest of it and its copies (Array, Mirror).
 
-    With reach (a length: the Blend and a few cells), each mirror image is worked out only
+    With reach (a length: the Blend and a few cells), each copy is worked out only
     within reach of its own box, and the cells past it are left _FAR: the box of a pair of
     cups holds the gap between them, where neither changes anything."""
-    copies = mirrored(shape)
-    if reach is None or len(copies) == 1:
+    every = copies(shape)
+    if reach is None or len(every) == 1:
         out = None
-        for one in copies:
+        for one in every:
             d = _implicit_one(one, lo, voxel, a0, a1)
             out = d if out is None else np.minimum(out, d)
         return out
     out = np.full(tuple(a1 - a0), _FAR, dtype=np.float32)
     pad = reach + float(shape.get("bevel", 0.0)) + max(float(shape.get("inflate", 0.0)), 0.0)
-    for one in copies:
+    for one in every:
         b_lo, b_hi = _bounds_one(one)
         b0 = np.maximum(np.floor((b_lo - pad - lo) / voxel).astype(int), a0)
         b1 = np.minimum(np.ceil((b_hi + pad - lo) / voxel).astype(int) + 1, a1)
@@ -1105,9 +1237,12 @@ def field_note(shapes, rows, used, resolution, points):
     sdf_box, sdf_sphere, sdf_cylinder, sdf_capsule, sdf_cone, sdf_superellipsoid (size: its three
     half extents, ew and ns its exponents), sdf_torus (ring, radius) and sdf_tube (ctrl: four
     points, r0, r1, and radii when it has one per point: see tube_radii; each piece a round
-    cone, sdf_round_cone), a round's radius scaled by its mean (_implicit_local). Then, when there: less
-    bevel; mirror (per axis: the nearest of it and its reflections across the sculpt's axes,
-    see mirrored); less inflate; shell (max(d, -d - shell)), see finish. An Extrude shape
+    cone, sdf_round_cone), sdf_revolve (profile: (r, y) pairs, already smoothed; closed: the
+    solid it bounds, else a wall radius round it; scaled unevenly a bound, as a torus), a
+    round's radius scaled by its mean (_implicit_local). Then, when there: less
+    bevel; array (count, step, turn, count2, step2: the nearest of its copies, see arrayed),
+    and of those mirror (per axis: the nearest of it and its reflections across the sculpt's
+    axes, see mirrored); less inflate; shell (max(d, -d - shell)), see finish. An Extrude shape
     is a region: the field so far less distance * extrude_mask(its d, blend), not a join.
     """
     picked = [(shapes[i], rows[i]) for i in used]
@@ -1124,9 +1259,12 @@ def field_note(shapes, rows, used, resolution, points):
                 "op": row["op"], "blend": max(float(row["blend"]), 0.0),
                 "distance": float(row.get("distance", 0.0)) if row["op"] == "Extrude" else 0.0,
                 "chamfer": row.get("blend_mode") == "Chamfer"}
-        for key in ("size", "radius", "height", "axis", "ew", "ns", "ring", "r0", "r1", "radii", "bevel", "shell", "inflate"):
+        for key in ("size", "radius", "height", "axis", "ew", "ns", "ring", "r0", "r1", "radii", "bevel", "shell", "inflate",
+                    "closed", "array"):
             if key in shape:
                 item[key] = shape[key]
+        if "profile" in shape:
+            item["profile"] = np.asarray(shape["profile"], dtype=np.float64).reshape(-1).tolist()
         if "ctrl" in shape:
             item["ctrl"] = np.asarray(shape["ctrl"], dtype=np.float64).reshape(-1).tolist()
         if any(shape.get("mirror") or ()):
@@ -1208,6 +1346,9 @@ def fuse(shapes, rows, resolution):
     if not started or volume.min() >= 0 or volume.max() <= 0:
         return None, None, None, notes + ["no surface: everything is cut away"], used
     try:
+        # A cell exactly on the surface (a profile's corner on the grid) is put a hair outside: left at
+        # 0, marching cubes can join it into both sides and leave an edge four faces share.
+        volume[volume == 0.0] = np.float32(1e-6 * voxel)
         verts, faces, field_n, _v = marching_cubes(volume, 0.0, spacing=(voxel, voxel, voxel), allow_degenerate=False)
     except RuntimeError:   # skimage finds no crossing (a surface only touching the grid's cells)
         return None, None, None, notes + ["no surface: everything is cut away"], used
@@ -1280,8 +1421,10 @@ def _defaults(node, form):
     """A new row of `form`: at the sculpt's middle, one unit across, Add, the New Blend."""
     return {"name": "", "form": form, "on": True, "material": "", "color": DEFAULT_COLOR, "mesh": "", "op": "Add", "blend": float(node.get_param("blend").value),
             "blend_mode": "Smooth", **{n: 0.0 for n in (*_TRANSLATE, *_ROTATE)}, **{n: 1.0 for n in _SCALE},
-            "ew": 0.3, "ns": 0.3, "radius": 0.15 if form == "Torus" else 0.1, "radius_end": 0.1, "curve": CURVE,
-            "bevel": 0.0, "shell": 0.0, "inflate": 0.0, "distance": 0.05, **{n: False for n in _MIRROR}}
+            "ew": 0.3, "ns": 0.3, "radius": {"Torus": 0.15, "Revolve": 0.03}.get(form, 0.1), "radius_end": 0.1,
+            "curve": PROFILE if form == "Revolve" else CURVE,
+            "bevel": 0.0, "shell": 0.0, "inflate": 0.0, "distance": 0.05, **{n: False for n in _MIRROR},
+            "count": 1, **{n: 0.0 for n in _STEP}, "turn": 0.0, "count2": 1, **{n: 0.0 for n in _STEP2}}
 
 
 def _out_path(node):
@@ -1343,7 +1486,22 @@ def shape_of(stage, row, out_path, cache, by_path):
     shape = {**shape, "shell": max(float(row["shell"]), 0.0), "inflate": float(row["inflate"])}
     if shape["kind"] != "Mesh":   # a triangle mesh's mirror image would overlap it: not one closed mesh
         shape["mirror"] = [bool(row[n]) for n in _MIRROR]
+        spec = array_of(row)
+        if spec:
+            shape["array"] = spec
     return shape
+
+
+def array_of(row):
+    """A row's Array (count, step, turn, count2, step2), None for one copy. At most MAX_COPIES."""
+    count, count2 = max(int(row.get("count", 1) or 1), 1), max(int(row.get("count2", 1) or 1), 1)
+    if count * count2 == 1:
+        return None
+    if count * count2 > MAX_COPIES:
+        count2 = max(MAX_COPIES // count, 1)
+        count = min(count, MAX_COPIES)
+    return {"count": count, "step": [float(row.get(n, 0.0)) for n in _STEP], "turn": float(row.get("turn", 0.0)),
+            "count2": count2, "step2": [float(row.get(n, 0.0)) for n in _STEP2]}
 
 
 def shape_field(shape, points):
@@ -1352,7 +1510,7 @@ def shape_field(shape, points):
     if shape["kind"] == "Mesh":
         return cKDTree(shape["points"]).query(points)[0] - float(shape.get("inflate", 0.0))
     best = None
-    for one in mirrored(shape):
+    for one in copies(shape):
         formula, order = _implicit_local(one)
         d = formula(((points - one["t"]) @ one["rot"].T)[:, order])
         best = d if best is None else np.minimum(best, d)
@@ -1812,14 +1970,18 @@ def main():
         chunk.Slider("ns", "Squareness Up", default_value=0.3, min_value=0.02, max_value=4.0,
                      tooltip="Superellipsoid: its round from top to bottom."),
         chunk.Slider("radius", "Radius", default_value=0.1, min_value=0.0, max_value=1.0,
-                     tooltip="Torus: its tube's radius. Curve: the tube's radius at its start."),
+                     tooltip="Torus: its tube's radius. Curve: the tube's radius at its start.\n"
+                             "Revolve with an open profile: half its wall's thickness."),
         chunk.Slider("radius_end", "Radius End", default_value=0.1, min_value=0.0, max_value=1.0,
                      tooltip="Curve: the tube's radius at its end."),
         chunk.LineEdit("curve", "Curve", default_value=CURVE,
                        tooltip="Curve: the Bezier's four points 'x,y,z  x,y,z  x,y,z  x,y,z', in the shape's own\n"
                                "frame (a Scale of 1: one unit across). It starts at the first, ends at the last.\n"
                                "A radius on every point, 'x,y,z,r', sets the tube's thickness there instead of\n"
-                               "Radius and Radius End: it swells and pinches smoothly between them."),
+                               "Radius and Radius End: it swells and pinches smoothly between them.\n"
+                               "Revolve: its profile 'r,y  r,y  ...' (distance from the Y axis, height), spun round\n"
+                               "Y; smooth through its points, a point given twice a corner. Ending where it starts:\n"
+                               "a solid; open: a wall Radius each side of it (a bowl, a vase, a lampshade)."),
         chunk.Slider("bevel", "Bevel", default_value=0.0, min_value=0.0, max_value=1.0,
                      tooltip="Rounds the shape's edges over this distance (Cube, Cylinder, Cone, ...)."),
         chunk.Slider("shell", "Thickness", default_value=0.0, min_value=0.0, max_value=1.0,
@@ -1833,6 +1995,18 @@ def main():
         *(chunk.Checkbox(n, f"Mirror {n[-1].upper()}", default_value=False,
                          tooltip="Also its mirror image across the sculpt's own axis (its middle plane).")
           for n in _MIRROR),
+        chunk.Slider("count", "Count", default_value=1, min_value=1, max_value=64, is_int=True,
+                     tooltip="Array: this many copies of the shape, each Step on from the last (and turned Turn\n"
+                             "about the sculpt's Y axis): door pulls, knobs, slats, a ring of legs. 1: just it."),
+        *(chunk.Slider(n, f"Step {n[-1].upper()}", default_value=0.0, min_value=-10.0, max_value=10.0,
+                       tooltip="Array: how far each copy is from the last, in the sculpt's space.") for n in _STEP),
+        chunk.Slider("turn", "Turn", default_value=0.0, min_value=-180.0, max_value=180.0,
+                     tooltip="Array: degrees each copy is turned on from the last, about the sculpt's Y axis\n"
+                             "(its middle): 4 copies at 90 make a ring. With a Step too, a spiral."),
+        chunk.Slider("count2", "Count 2", default_value=1, min_value=1, max_value=64, is_int=True,
+                     tooltip="Array: that row of copies this many times, Step 2 apart: a grid (tiles, keys, burners)."),
+        *(chunk.Slider(n, f"Step 2 {n[-1].upper()}", default_value=0.0, min_value=-10.0, max_value=10.0,
+                       tooltip="Array: how far each row of copies is from the last.") for n in _STEP2),
     ]
     shapes.add_params(columns)
     shapes.size = 0
@@ -1887,17 +2061,20 @@ def config():
         subtracted or intersected in turn, each join rounded (Smooth) or cut flat (Chamfer)
         over its Blend, then meshed once.
 
-        The quick way: + Cube, + Sphere, + Superellipsoid, + Cylinder, + Cone, + Torus, + Curve
-        add the sculpt's own shapes, one row each, with no chunks or prims of their own. Move
+        The quick way: + Cube, + Sphere, + Superellipsoid, + Cylinder, + Cone, + Torus, + Curve,
+        + Revolve add the sculpt's own shapes, one row each, with no chunks or prims of their own. Move
         the one being edited (Edit Shape, -1 the last) with its transform handle; click a
         shape on the mesh to edit it, and Name it (ear, mug). Each row has its Translate, Rotate, Scale (1: one unit
-        across), Bevel (round edges), Thickness (hollow it), Inflate, Mirror X/Y/Z. A Curve is
-        a tube along a Bezier (Curve: four points; Radius, Radius End).
+        across), Bevel (round edges), Thickness (hollow it), Inflate, Mirror X/Y/Z, and an
+        Array (Count, Step X/Y/Z, Turn about Y; Count 2, Step 2 X/Y/Z for a grid). A Curve is
+        a tube along a Bezier (Curve: four points; Radius, Radius End). A Revolve spins a
+        profile round Y (Curve: 'r,y' points; closed: solid, open: a wall Radius thick).
 
         Agents and scripts write the rows: shapes=[{"form": "Superellipsoid", "sx": 2, "sy": 1,
         "sz": 1.2, "ew": 0.3, "ns": 0.3}, {"form": "Sphere", "op": "Subtract", "ty": 0.5,
         "blend": 0.05}, {"form": "Curve", "curve": "0,0,0 0,1,0 1,1,0 1,2,0", "radius": 0.1,
-        "mirror_x": true}].
+        "mirror_x": true}, {"form": "Cube", "sx": 0.2, "sy": 0.03, "sz": 0.03, "count": 6,
+        "step_x": 0.6}, {"form": "Revolve", "curve": "0,0 0.4,0.05 0.5,0.3", "radius": 0.01}].
 
         Shapes on the stage work too: Shape's Cube, Sphere, Cylinder, Cone and Capsule, a
         Superellipsoid, a Profile Solid (exact fields) or any closed mesh, under Shapes, come

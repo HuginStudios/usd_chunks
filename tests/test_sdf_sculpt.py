@@ -703,3 +703,88 @@ def test_an_extrude_region_moves_the_surface_inside_it_out_or_in(scene):
     assert at(-0.5) == pytest.approx(0.15, abs=0.01)         # the groove: 0.2 - 0.05
     assert at(0.5) == pytest.approx(0.2, abs=0.01)           # the rod as it was
     assert at(0.08) == pytest.approx(0.2, abs=0.01)          # sharp: the ring stops at the slab
+
+
+def _parts(tris):
+    """How many separate pieces a triangle mesh is in."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    n = int(tris.max()) + 1
+    a = np.concatenate([tris[:, 0], tris[:, 1], tris[:, 2]])
+    b = np.concatenate([tris[:, 1], tris[:, 2], tris[:, 0]])
+    return connected_components(coo_matrix((np.ones(len(a)), (a, b)), shape=(n, n)))[0]
+
+
+def test_an_array_makes_copies_along_its_step_and_in_rows(scene):
+    box = _row_of("Cube", sx=0.2, sy=0.2, sz=0.2, count=4, step_x=0.5, count2=2, step2_z=0.6)
+    _own(scene, [box], resolution=128)
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    assert _is_closed(tris)
+    assert _parts(tris) == 8
+    assert _volume(pts, tris) == pytest.approx(8 * 0.2 ** 3, rel=0.03)
+    assert pts.min(axis=0)[[0, 2]] == pytest.approx([-0.1, -0.1], abs=0.01)
+    assert pts.max(axis=0)[[0, 2]] == pytest.approx([1.6, 0.7], abs=0.01)
+
+
+def test_an_array_turned_about_y_makes_a_ring(scene):
+    leg = _row_of("Cylinder", tx=1.0, sx=0.2, sy=1.0, sz=0.2, count=4, turn=90.0)
+    _own(scene, [leg], resolution=128)
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    assert _parts(tris) == 4
+    for x, z in ((1, 0), (0, -1), (-1, 0), (0, 1)):
+        near = np.hypot(pts[:, 0] - x, pts[:, 2] - z)
+        assert near.min() < 0.11 and np.sort(near)[50] < 0.11    # a leg stands there
+
+
+def test_a_closed_revolve_profile_is_the_solid_it_spins(scene):
+    # Every corner given twice: a cylinder half a unit round and one tall.
+    profile = "0,-0.5 0,-0.5 0.5,-0.5 0.5,-0.5 0.5,0.5 0.5,0.5 0,0.5 0,0.5 0,-0.5"
+    _own(scene, [_row_of("Revolve", curve=profile)], resolution=128)
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    assert _is_closed(tris)
+    assert _volume(pts, tris) == pytest.approx(np.pi * 0.25, rel=0.02)
+    assert np.hypot(pts[:, 0], pts[:, 2]).max() == pytest.approx(0.5, abs=0.01)
+
+
+def test_an_open_revolve_profile_is_a_wall_round_it(scene):
+    # A quarter circle from the bottom of the axis to the rim: a half-ball bowl, its wall 0.04 thick.
+    a = np.radians(np.linspace(-90, 0, 7))
+    profile = "  ".join(f"{0.5 * np.cos(t):.4f},{0.5 * np.sin(t):.4f}" for t in a)
+    _own(scene, [_row_of("Revolve", curve=profile, radius=0.02)], resolution=160)
+    pts, tris = _points(scene.get_stage(), "/sculpt")
+    assert _is_closed(tris)
+    r = np.linalg.norm(pts, axis=1)
+    below = pts[:, 1] < -0.05                      # away from the rounded rim
+    assert np.abs(r[below] - 0.5).max() < 0.03     # both faces of the wall
+    assert (r[below] < 0.49).any() and (r[below] > 0.51).any()
+    assert pts[:, 1].max() == pytest.approx(0.02, abs=0.01)    # open at the top: the rim's round
+
+
+def test_the_field_note_carries_arrays_and_profiles(scene):
+    import importlib
+
+    m = importlib.import_module("chunks.modelling.sdf_sculpt")
+    rows = [_row_of("Revolve", curve="0,0 0.4,0.05 0.5,0.3", radius=0.02),
+            _row_of("Cube", op="Subtract", blend=0.01, ty=0.3, sx=0.06, sy=0.2, sz=0.2, count=6, turn=60.0,
+                    tx=0.5),
+            _row_of("Sphere", ty=0.2, sx=0.12, sy=0.12, sz=0.12, tx=0.1, count=2, step_z=0.15, count2=2,
+                    step2_x=-0.2, blend=0.02)]
+    _own(scene, rows, resolution=128)
+    stage = scene.get_stage()
+    note = _note(stage)
+    assert note is not None
+    revolve, cuts, balls = note["shapes"]
+    assert revolve["kind"] == "Revolve" and revolve["closed"] is False and len(revolve["profile"]) % 2 == 0
+    assert cuts["array"]["count"] == 6 and cuts["array"]["turn"] == 60.0
+    assert balls["array"]["count2"] == 2
+
+    pts, _tris = _points(stage, "/sculpt")
+    d = np.full(len(pts), 1.0e6)
+    for s in note["shapes"]:
+        shape = {**s, "rot": np.asarray(s["rot"]).reshape(3, 3), "t": np.asarray(s["t"]),
+                 "scale": np.asarray(s["scale"])}
+        if "profile" in s:
+            shape["profile"] = np.asarray(s["profile"]).reshape(-1, 2)
+        d = m.join_of(s)(d, m.shape_field(shape, pts), s["blend"])
+    assert np.abs(d).max() < note["voxel"]
