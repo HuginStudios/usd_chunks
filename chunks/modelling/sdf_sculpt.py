@@ -1104,12 +1104,14 @@ def field_note(shapes, rows, used, resolution, points):
     module's: smooth_union, smooth_subtract and smooth_intersect (chamfer_* when chamfer),
     sdf_box, sdf_sphere, sdf_cylinder, sdf_capsule, sdf_cone, sdf_superellipsoid (size: its three
     half extents, ew and ns its exponents), sdf_torus (ring, radius) and sdf_tube (ctrl: four
-    points, r0, r1, and radii when it has one per point: see tube_radii), a round's radius scaled by its mean (_implicit_local). Then, when there: less
+    points, r0, r1, and radii when it has one per point: see tube_radii; each piece a round
+    cone, sdf_round_cone), a round's radius scaled by its mean (_implicit_local). Then, when there: less
     bevel; mirror (per axis: the nearest of it and its reflections across the sculpt's axes,
-    see mirrored); less inflate; shell (max(d, -d - shell)), see finish.
+    see mirrored); less inflate; shell (max(d, -d - shell)), see finish. An Extrude shape
+    is a region: the field so far less distance * extrude_mask(its d, blend), not a join.
     """
     picked = [(shapes[i], rows[i]) for i in used]
-    if not picked or any(s is None or s["kind"] not in FORMULA or r["op"] == "Extrude" for s, r in picked):
+    if not picked or any(s is None or s["kind"] not in FORMULA for s, _ in picked):
         return None
     grid = grid_of(shapes, rows, resolution)
     if grid is None:
@@ -1120,6 +1122,7 @@ def field_note(shapes, rows, used, resolution, points):
         item = {"kind": shape["kind"], "rot": shape["rot"].reshape(-1).tolist(), "t": shape["t"].tolist(),
                 "scale": np.asarray(shape["scale"], dtype=np.float64).tolist(),
                 "op": row["op"], "blend": max(float(row["blend"]), 0.0),
+                "distance": float(row.get("distance", 0.0)) if row["op"] == "Extrude" else 0.0,
                 "chamfer": row.get("blend_mode") == "Chamfer"}
         for key in ("size", "radius", "height", "axis", "ew", "ns", "ring", "r0", "r1", "radii", "bevel", "shell", "inflate"):
             if key in shape:
