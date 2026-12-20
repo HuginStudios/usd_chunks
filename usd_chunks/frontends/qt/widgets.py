@@ -611,6 +611,9 @@ class SpinSlider(QtWidgets.QWidget):
 SLIDER_FOLLOW = 0.25
 #: Milliseconds a slider held still waits, in a drag too slow to follow, before it cooks.
 SLIDER_REST = 120
+#: Milliseconds after the last edit in a slider's number field (typing, arrow keys) before the
+#: chunks below cook in full: until then each edit cooks as a drag step, a preview.
+SPIN_SETTLE = 400
 
 
 class ChunkSliderWidget(ChunkParamWidgetBase[chunk.Slider], SpinSlider):
@@ -638,7 +641,7 @@ class ChunkSliderWidget(ChunkParamWidgetBase[chunk.Slider], SpinSlider):
 
         self.setup_chunk_widget()
         self.slider.valueChanged.connect(self.value_changed)
-        self.spin_box.valueChanged.connect(lambda v: self.value_changed(int(v * self._step)))
+        self.spin_box.valueChanged.connect(self._spin_edited)
         chunk_of = param.get_chunk() if hasattr(param, "get_chunk") else None
         config = chunk_of.get_config() if chunk_of is not None else None
         if config is not None and config.cook_on_release:
@@ -656,6 +659,27 @@ class ChunkSliderWidget(ChunkParamWidgetBase[chunk.Slider], SpinSlider):
         self._rest = QtCore.QTimer(self)
         self._rest.setSingleShot(True)
         self._rest.timeout.connect(self._write_waiting)
+        #: Edits in the number field run as a drag, closed SPIN_SETTLE ms after the last one.
+        self._settling = None
+        self._settle = QtCore.QTimer(self)
+        self._settle.setSingleShot(True)
+        self._settle.timeout.connect(self._spin_settled)
+
+    def _spin_edited(self, v):
+        """The number field changed (typing, its arrows, a key held): a drag step, so a slow
+        chunk below cooks a preview at once, and in full once the edits pause (SPIN_SETTLE)."""
+        target = self._dragged_chunk()
+        if self._drag is None and target is not None:
+            if self._settling is None:
+                self._settling = target
+                chunk_core.start_param_drag(target)
+            self._settle.start(SPIN_SETTLE)
+        self.value_changed(int(v * self._step))
+
+    def _spin_settled(self):
+        target, self._settling = self._settling, None
+        if target is not None:
+            chunk_core.stop_param_drag(target)
 
     def _dragged_chunk(self):
         return self.param.get_chunk() if self.param is not None and hasattr(self.param, "get_chunk") else None
