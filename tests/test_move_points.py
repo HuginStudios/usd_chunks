@@ -249,7 +249,7 @@ def test_a_group_from_select_shows_as_picked_dots(scene):
 def test_the_dots_are_this_chunks_points_not_the_prims_after_a_later_chunk(scene):
     cube = scene.add("mesh", mesh_type="cube", prim_path="/cube")
     move = scene.add("move_points", cube, prim_path="/cube", group="points 0")
-    scene.add("subdivide", move, prim_path="/cube", levels=1)
+    scene.add("subdivide", move, prim_path="/cube", levels=1, method="Bake")
     stage = scene.get_stage()
     assert len(_points(stage, "/cube")) > 8
     assert len(chunk_gizmo.handle_points(move, "points")) == 8

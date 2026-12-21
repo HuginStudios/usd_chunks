@@ -13,6 +13,14 @@ A Group subdivides only those faces; the faces next to it take the new edge midd
 their outline, so no crack opens between them, and with Smooth the points they touch stay
 put. UVs, primvars and groups follow.
 
+Method picks who subdivides. Renderer (what a new Subdivide uses) leaves the cage as it is and
+marks it catmullClark (bilinear without Smooth): the renderer refines it with OpenSubdiv as it
+draws, creases included, at the viewer's complexity (usdview's Display > Complexity, usdrecord's
+--complexity: High is 2 levels, Very High 3), and Levels is only the level it is meant for.
+Nothing is cooked, so it costs nothing, but the chunks below see the cage: a Scatter, a field or a
+Boolean that must sit on the smooth surface wants Bake, which moves the points here. A Group
+always bakes: a renderer subdivides the whole mesh or none of it.
+
 Creased edges (the mesh's creaseIndices, as Edit Mesh's Crease writes them) stay sharp under
 Smooth, by OpenSubdiv's semi-sharp rules: an edge of sharpness 1 or more keeps its line, a point
 on two creased edges slides only along them and one on three or more stays put; a sharpness
@@ -27,6 +35,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+from pxr import UsdGeom
 
 from usd_chunks import chunk
 
@@ -280,10 +289,15 @@ def execute(node: chunk.Chunk) -> None:
     stage = node.get_stage()
     levels = max(0, int(node.get_param("levels").value))
     smooth = bool(node.get_param("smooth").value)
+    method = node.get_param("method").value if node.get_param("method") is not None else "Bake"
+    group = (node.get_param("group").value or "").strip()
     notes = []
     for mesh in meshes:
+        if method == "Renderer" and not group:
+            notes.append(_leave_to_renderer(stage, mesh, levels, smooth))
+            continue
         try:
-            mask = mesh_edit.resolve(node.get_param("group").value, mesh, mesh_edit.FACE, empty_is_all=True)
+            mask = mesh_edit.resolve(group, mesh, mesh_edit.FACE, empty_is_all=True)
         except mesh_edit.SelectionError as exc:
             notes.append(mesh_edit.warn(node, mesh, f"{mesh.prim.GetName()}: {exc}"))
             continue
@@ -295,11 +309,27 @@ def execute(node: chunk.Chunk) -> None:
             notes.append(edit)
             continue
         mesh_edit.author_edit(stage, mesh, edit)  # puts any colour under a pick highlight back, split too
-        notes.append(f"{mesh.topo.n_faces} -> {len(edit.counts)} faces")
+        notes.append(f"{mesh.topo.n_faces} -> {len(edit.counts)} faces"
+                     + (" (baked: a Group can't be left to the renderer)" if method == "Renderer" else ""))
     readout.value = "; ".join(notes)
 
 
+def _leave_to_renderer(stage, mesh, levels, smooth):
+    """Mark the mesh for the renderer to subdivide (OpenSubdiv, as it draws); the readout's note.
+
+    Only the scheme is written: the points, faces and creases are the cage's own, so nothing
+    is carried and the cook is instant."""
+    scheme = (UsdGeom.Tokens.catmullClark if smooth else UsdGeom.Tokens.bilinear) if levels else UsdGeom.Tokens.none
+    UsdGeom.Mesh.Define(stage, mesh.prim.GetPath()).CreateSubdivisionSchemeAttr().Set(scheme)
+    if not levels:
+        return "levels 0: drawn as the cage"
+    viewer = {1: "Medium", 2: "High"}.get(levels, "Very High")
+    return (f"{mesh.topo.n_faces} faces, {scheme}: the renderer subdivides it (OpenSubdiv) as it draws, "
+            f"{levels} level{'' if levels == 1 else 's'} at {viewer} complexity")
+
+
 _LABELED = chunk.ChunkFlags.ParamFlags.LABELED
+METHODS = ["Renderer", "Bake"]
 
 
 def main():
@@ -310,6 +340,10 @@ def main():
                        tooltip="The faces to split: a group or selection text. Empty: every face."),
         chunk.Slider("levels", "Levels", default_value=1, min_value=0, max_value=4, is_int=True, flags=_LABELED,
                      tooltip="How many times to split. Each level makes four quads of a quad."),
+        chunk.Menu("method", "Method", menu_items=METHODS, default_value="Bake", flags=_LABELED,
+                   tooltip="Renderer: mark the mesh catmullClark and let the renderer subdivide it with\n"
+                           "OpenSubdiv as it draws (instant; the chunks below see the cage).\n"
+                           "Bake: move the points here, for a Scatter, field or Boolean on the smooth surface."),
         chunk.Checkbox("smooth", "Smooth", default_value=False,
                        tooltip="Round the mesh off (Catmull-Clark) instead of keeping its shape.\n"
                                "Bevel the edges first to keep them crisper."),
@@ -320,6 +354,9 @@ def main():
 
 def config():
     return chunk.DefaultConfig(
+        waits_for_wiring=True,
+        # New ones leave it to the renderer; a saved one keeps baking, as it was made to.
+        new_values={"method": "Renderer"},
         category=chunk.StandardCategory.MODELLING,
         icon="grid",
         requirements=["numpy>=2,<3"],

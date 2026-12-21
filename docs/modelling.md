@@ -85,7 +85,7 @@ needs in its `requirements`, and usdview asks before installing it (see
 | Deform | Bends, twists or tapers along an axis, within a range, from either end or from the middle; a taper can narrow one way only (a V) | |
 | Displace | Pushes points by noise or a wave, along their normals or an axis: a boulder's lumps, bark, fabric creases (the mesh needs points across its faces) | |
 | UV Project | Box, planar, cylinder or sphere UVs on a group, projected at rest (so a bend below keeps them straight) or on the current shape | `st` |
-| Subdivide | Splits faces into quads at their centres and edge middles; keeps the shape, or Smooth rounds it, keeping creased edges sharp | |
+| Subdivide | Method Renderer (new chunks): marks the mesh catmullClark (bilinear without Smooth) and leaves the cage, so the renderer subdivides it with OpenSubdiv as it draws, at its complexity. Method Bake (saved networks, and any Group): splits faces into quads at their centres and edge middles; keeps the shape, or Smooth rounds it, keeping creased edges sharp | |
 | Mirror | Cuts the mesh at a plane, keeps one side and mirrors it across, welded down the middle | `mirrored` |
 | Bridge | Joins two patches of faces with a tube of quads, straight or curved: a handle, a strut, a tunnel; ends with different numbers of edges are lofted (a square to a circle) | `bridge` |
 | Solidify | Gives a surface thickness: a sheet becomes a closed plate, a closed mesh a hollow shell | `solidify_back`, `solidify_rim` |

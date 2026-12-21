@@ -97,7 +97,7 @@ def test_auto_mode_creases_a_face_groups_border_not_its_inside_edges(scene):
     radius = {round(float(np.hypot(*(pts[a][[0, 2]] - centre))), 6) for e in creases for a in e}
     assert len(creases) == 12 and len(radius) == 1
     assert "creased 12 edges at 3" in node.get_param("readout").value
-    smooth = scene.add("subdivide", node, prim_path="/cube", levels=3, smooth=True)
+    smooth = scene.add("subdivide", node, prim_path="/cube", levels=3, smooth=True, method="Bake")
     scene.cook(smooth)
     pts = _points(stage)
     rim = pts[pts[:, 1] > pts[:, 1].max() - 1e-6][:, [0, 2]] - centre
@@ -141,7 +141,7 @@ def test_a_move_after_a_crease_keeps_it(scene):
 def test_subdivide_keeps_a_sharpness_10_rim_on_the_top(scene):
     node = _creased_cube(scene)
     before = _points(scene.get_stage())
-    scene.add("subdivide", node, prim_path="/cube", levels=2, smooth=True)
+    scene.add("subdivide", node, prim_path="/cube", levels=2, smooth=True, method="Bake")
     pts = _points(scene.get_stage())
     assert abs(pts[:, 1].max() - before[:, 1].max()) < 1e-9   # the top stays flat out to its rim
     assert pts[:, 1].min() > before[:, 1].min() + 0.01         # the bottom still rounds off
@@ -156,7 +156,7 @@ def test_subdivide_rounds_the_rim_more_as_the_sharpness_falls(scene):
             node = s.add("edit_mesh", cube, prim_path="/cube")
             _set_steps(node, [{"op": "Crease", "mode": "Faces", "pick": _top_face_pick(s.get_stage()),
                                "sharpness": sharpness}])
-            s.add("subdivide", node, prim_path="/cube", levels=2, smooth=True)
+            s.add("subdivide", node, prim_path="/cube", levels=2, smooth=True, method="Bake")
             pts = _points(s.get_stage())
             # How far the rim's corner came in: the top's widest x at its own height.
             tops.append(pts[pts[:, 1] > pts[:, 1].max() - 1e-6][:, 0].max())
@@ -167,6 +167,6 @@ def test_subdivide_rounds_the_rim_more_as_the_sharpness_falls(scene):
 
 def test_subdivide_leaves_the_rest_of_the_sharpness(scene):
     node = _creased_cube(scene, sharpness=3.0)
-    scene.add("subdivide", node, prim_path="/cube", levels=2, smooth=True)
+    scene.add("subdivide", node, prim_path="/cube", levels=2, smooth=True, method="Bake")
     creases = _creases(scene.get_stage())
     assert len(creases) == 16 and set(creases.values()) == {1.0}   # 4 edges, each in 4 pieces, 3 - 2 left
