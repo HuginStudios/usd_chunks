@@ -258,6 +258,11 @@ def _apply_usd_hard_limits(param, attr) -> None:
             param.max_value = hard.get("maximum", None)  # type: ignore
 
 
+# Made once: an enum's | is slow, and get_type is asked of every param on every cook.
+_SLIDER_TYPES = ChunkFlags.ParamType.INT_SLIDER | ChunkFlags.ParamType.FLOAT_SLIDER
+_SPINBOX_TYPES = ChunkFlags.ParamType.INT_SPINBOX | ChunkFlags.ParamType.FLOAT_SPINBOX
+
+
 class Slider(ChunkParamBase[int | float]):
     """A slider param holding a float or int value.
 
@@ -282,7 +287,7 @@ class Slider(ChunkParamBase[int | float]):
     @classmethod
     @override
     def get_type(cls) -> ChunkFlags.ParamType:
-        return ChunkFlags.ParamType.INT_SLIDER | ChunkFlags.ParamType.FLOAT_SLIDER
+        return _SLIDER_TYPES
 
     @override
     def evaluate_type(self) -> ChunkFlags.ParamType:
@@ -313,7 +318,7 @@ class Spinbox(ChunkParamBase[float | int]):
     @classmethod
     @override
     def get_type(cls) -> ChunkFlags.ParamType:
-        return ChunkFlags.ParamType.INT_SPINBOX | ChunkFlags.ParamType.FLOAT_SPINBOX
+        return _SPINBOX_TYPES
 
     @override
     def evaluate_type(self) -> ChunkFlags.ParamType:
