@@ -81,6 +81,30 @@ def test_crease_marks_the_border_of_picked_faces(scene):
     assert "creased 4 edges at 10" in node.get_param("readout").value
 
 
+def test_auto_mode_creases_a_face_groups_border_not_its_inside_edges(scene):
+    """A 3 x 3 cap picked by its group, in Auto mode: the 12 edges round it, not the 12 inside,
+    so after Circle and Subdivide the rim is a smooth curve, not the 12-sided cage."""
+    cube = scene.add("mesh", mesh_type="cube", prim_path="/cube")
+    m = scene.add("loop_cut", cube, prim_path="/cube", along="X", cuts=2)
+    m = scene.add("loop_cut", m, prim_path="/cube", along="Z", cuts=2)
+    m = scene.add("select_elements", m, prim_path="/cube", group="cap", method="Facing", dx=0.0, dy=1.0, dz=0.0)
+    node = scene.add("edit_mesh", m, prim_path="/cube")
+    _set_steps(node, [{"op": "Circle", "pick": "cap"}, {"op": "Crease", "pick": "cap", "sharpness": 3.0}])
+    stage = scene.get_stage()
+    creases = _creases(stage)
+    pts = _points(stage)
+    centre = pts[pts[:, 1] > pts[:, 1].max() - 1e-6][:, [0, 2]].mean(axis=0)
+    radius = {round(float(np.hypot(*(pts[a][[0, 2]] - centre))), 6) for e in creases for a in e}
+    assert len(creases) == 12 and len(radius) == 1
+    assert "creased 12 edges at 3" in node.get_param("readout").value
+    smooth = scene.add("subdivide", node, prim_path="/cube", levels=3, smooth=True)
+    scene.cook(smooth)
+    pts = _points(stage)
+    rim = pts[pts[:, 1] > pts[:, 1].max() - 1e-6][:, [0, 2]] - centre
+    r = np.sort(np.hypot(rim[:, 0], rim[:, 1]))[-48:]
+    assert r.max() - r.min() < 0.01 * r.max()   # round: the 12-gon cage was 3.4 % out
+
+
 def test_sharpness_0_takes_a_crease_off(scene):
     cube = scene.add("mesh", mesh_type="cube", prim_path="/cube")
     stage = scene.get_stage()

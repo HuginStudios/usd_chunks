@@ -258,6 +258,24 @@ def _active(node):
     return n - 1 if i < 0 or i >= n else i
 
 
+def _picks_faces(text, state):
+    """Whether selection text names only faces: face groups ('extruded', a Select's group),
+    'faces N', bare numbers. A Crease in Auto mode then creases their border, not every edge."""
+    groups = state.groups
+    words = (text or "").replace(",", " ").split()
+    kind, kinds = mesh_edit.FACE, set()
+    for i, word in enumerate(words):
+        lower = word.lower()
+        if lower in mesh_edit._KIND_WORDS and not mesh_edit._names_group(word, groups, words[i + 1 : i + 2]):
+            kind = mesh_edit._KIND_WORDS[lower]
+            continue
+        word = word.lstrip("^")
+        if word in ("*", "all") and word not in groups:
+            return False
+        kinds.add(groups[word].element if word in groups else kind)
+    return kinds == {mesh_edit.FACE}
+
+
 def _element(row):
     """What a step picks: its Mode, or in Auto faces for Extrude and Delete, the edge to cut
     across for Loop Cut (Blender's Ctrl+R), and points for the rest."""
@@ -397,6 +415,8 @@ def _step(state, row, notes):
     text = _pick_text(row, state, notes)
     if op == "Loop Cut" and text.lstrip().startswith("points "):
         element = mesh_edit.POINT   # two neighbouring points: the edge between them, as it always took
+    if op == "Crease" and (row.get("mode") or "Auto") == "Auto" and _picks_faces(text, state):
+        element = mesh_edit.FACE   # faces picked by name: their border, as in Faces mode
     mask = mesh_edit.resolve(text, state, element, empty_is_all=False)
     if op == "Loop Cut" and mask.any():
         mask = mesh_edit.convert(state.topo, mask, element, mesh_edit.EDGE) if element != mesh_edit.EDGE else mask
