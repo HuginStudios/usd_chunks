@@ -33,6 +33,12 @@ Mode column.
     circle in their own plane, about their middle: the outer ring on the circle, inner rings on
     smaller ones in step. A 3 x 3 patch of quads becomes a round 12-sided patch, so a hole or a
     stick extruded from it is round.
+  - Crease: Blender's Shift+E. The picked edges (the edges between picked points, or the border
+    of picked faces) get a Sharpness, written as the mesh's creases: when it is subdivided
+    (Subdivide with Smooth, or the renderer for a catmullClark mesh) they stay sharp instead of
+    rounding off, so a hard edge needs no support loop. 0 takes the crease off. The steps after
+    it carry the creases: a loop cut across a creased edge leaves both halves creased, an
+    extruded creased edge's copy is creased too.
 
 **In the viewport**, with the chunk selected, the step being edited (Edit Step; -1 is the last)
 shows its mesh as edges and dots by its Mode: a dot on each point in Points mode; in Edges and
@@ -54,7 +60,7 @@ still picked, so E then S then E again works as in Blender. Picking never change
 only a key or a + button does.
 
 **From a script or an agent**, write the rows: one dict per step, by the column names (op,
-mode, pick, tx..sz, soft, direction, distance, inset, end_scale, cuts, position). Name
+mode, pick, tx..sz, soft, direction, distance, inset, end_scale, cuts, position, sharpness). Name
 faces first with Select (Facing +Y for a top) and pick them by group name, then chain
 'extruded'. The readout says how many steps ran and which were skipped (a pick that names no
 group). See docs/modelling.md, Edit Mesh.
@@ -97,7 +103,7 @@ _move = _load("_edit_mesh_move_points", "move_points.py")
 _cut = _load("_edit_mesh_loop_cut", "loop_cut.py")
 
 LIST = "steps"
-OPS = ["Move", "Extrude", "Delete", "Loop Cut", "Rip", "Circle"]
+OPS = ["Move", "Extrude", "Delete", "Loop Cut", "Rip", "Circle", "Crease"]
 #: The edge group a Loop Cut step leaves: its new edges.
 LOOP_GROUP = "loop_cut"
 #: What a step picks, as Blender's select modes. Auto: faces for FACE_OPS, points for the rest.
@@ -140,6 +146,7 @@ class State:
     points: np.ndarray
     groups: dict = field(default_factory=dict)
     times: list = field(default_factory=list)
+    creases: np.ndarray | None = None   # each edge's crease sharpness, None when there are none
 
     @property
     def rest(self):
@@ -159,15 +166,19 @@ class State:
 
 
 def _state(mesh):
-    return State(mesh.topo, np.asarray(mesh.points, dtype=np.float64), dict(mesh.groups))
+    return State(mesh.topo, np.asarray(mesh.points, dtype=np.float64), dict(mesh.groups),
+                 creases=mesh.creases)
 
 
 def _after(state, edit):
-    """The State an Edit leaves, with every group carried across and the edit's own added."""
+    """The State an Edit leaves, with every group and crease carried across and the edit's own added."""
     topo = edit.topo
     groups = mesh_edit.carry_groups(state, edit, topo)
     groups.update(edit.groups)
-    return State(topo, np.asarray(edit.points, dtype=np.float64), groups)
+    creases = edit.creases
+    if creases is None and state.creases is not None:
+        creases = mesh_edit.carry_creases(state.topo, state.creases, edit.point_map, topo)
+    return State(topo, np.asarray(edit.points, dtype=np.float64), groups, creases=creases)
 
 
 def _then(first, second):
@@ -189,6 +200,7 @@ def _then(first, second):
         place=lambda pts: place_b(place_a(pts)),
         keeps_normals=first.keeps_normals and second.keeps_normals,
         born=born,
+        creases=second.creases,
     )
 
 
@@ -233,7 +245,7 @@ def _cell(node, name, i):
 def _row(node, i):
     """One step's values, as a dict."""
     names = ("op", "mode", "pick", "at", *_TRANSLATE, *_ROTATE, *_SCALE, "soft", "direction", "distance", "inset",
-             "end_scale", "cuts", "position")
+             "end_scale", "cuts", "position", "sharpness")
     return {n: _cell(node, n, i).value for n in names}
 
 
@@ -252,7 +264,7 @@ def _element(row):
     element = _MODE_ELEMENT.get(row.get("mode") or "Auto")
     if element is not None:
         return element
-    if row["op"] == "Loop Cut":
+    if row["op"] in ("Loop Cut", "Crease"):
         return mesh_edit.EDGE
     return mesh_edit.FACE if row["op"] in FACE_OPS else mesh_edit.POINT
 
@@ -432,6 +444,19 @@ def _step(state, row, notes):
         notes.append(f"ripped {mesh_edit.describe(edges, mesh_edit.EDGE)}, "
                      f"{len(edit.points) - state.topo.n_points} points added")
         return edit
+    if op == "Crease":
+        edges = _rip_edges(state.topo, mask, element)
+        if not edges.any():
+            notes.append("no edge to crease: pick edges, neighbouring points, or faces (their border)")
+            return None
+        sharpness = max(float(row["sharpness"]), 0.0)
+        creases = np.zeros(len(state.topo.edges)) if state.creases is None else state.creases.copy()
+        creases[edges] = sharpness
+        edit = mesh_edit.identity_edit(state)
+        edit.creases = creases
+        notes.append(f"{'creased' if sharpness else 'uncreased'} {mesh_edit.describe(edges, mesh_edit.EDGE)}"
+                     + (f" at {sharpness:g}" if sharpness else ""))
+        return edit
     if op == "Loop Cut":
         edges = np.flatnonzero(mask)
         if not len(edges):
@@ -572,6 +597,10 @@ def replay(node, mesh=None):
     return result
 
 
+def _scheme(mesh):
+    return UsdGeom.Mesh(mesh.prim).GetSubdivisionSchemeAttr().Get() or "catmullClark"
+
+
 def _row_label(row, i) -> str:
     """A step in one line, for its folded row: '3 Extrude extruded 0.55', '0 Pick faces 4'."""
     pick = (row["pick"] or "").strip() or "nothing picked"
@@ -621,11 +650,16 @@ def execute(node: chunk.Chunk) -> None:
         readout.value = "pick a mesh"
         return
     result = replay(node, mesh)
+    after = ""
     if result.edit is not None:
         edit = result.edit
         edit.groups = dict(result.states[-1].groups)
+        edit.creases = result.states[-1].creases
         mesh_edit.author_edit(node.get_stage(), mesh, edit)
-    readout.value = _readout(result.notes)
+        if edit.creases is not None and (edit.creases > 0).any() and _scheme(mesh) == "none":
+            after = ("; creases show once the mesh is subdivided: Subdivide (Smooth) after this, "
+                     "or a subdivisionScheme of catmullClark for the renderer")
+    readout.value = _readout(result.notes) + after
 
 
 # -- the viewport -----------------------------------------------------------------------
@@ -1344,6 +1378,10 @@ def main():
                      tooltip="Loop Cut: how many loops."),
         chunk.Slider("position", "Position", default_value=0.5, min_value=0.0, max_value=1.0,
                      tooltip="Loop Cut: where one loop goes along the edge."),
+        chunk.Slider("sharpness", "Sharpness", default_value=10.0, min_value=0.0, max_value=10.0,
+                     tooltip="Crease: how sharp the picked edges stay when the mesh is subdivided,\n"
+                             "as Blender's Shift+E: 0 smooth (takes a crease off), 1 to 10 sharper and sharper\n"
+                             "(each level of subdivision uses up 1; 10 is a hard edge)."),
     ]
     steps.add_params(columns)
     steps.size = 0

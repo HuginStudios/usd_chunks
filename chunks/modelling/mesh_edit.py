@@ -36,14 +36,13 @@ logger = logging.getLogger(__name__)
 FACE, POINT, EDGE = "face", "point", "edge"
 ELEMENTS = (FACE, POINT, EDGE)
 
-# Attributes indexed by edge or corner that an edit can't carry; blocked when topology changes.
+# Attributes indexed by point that an edit doesn't carry yet; blocked when topology changes.
+# Creases (creaseIndices, creaseLengths, creaseSharpnesses) are carried: see carry_creases.
 _STALE_TOPOLOGY_ATTRS = (
     "cornerIndices",
     "cornerSharpnesses",
-    "creaseIndices",
-    "creaseLengths",
-    "creaseSharpnesses",
 )
+_CREASE_ATTRS = ("creaseIndices", "creaseLengths", "creaseSharpnesses")
 
 
 def sum_by(index, values, n):
@@ -328,6 +327,11 @@ class MeshIn:
     @cached_property
     def groups(self):
         return read_groups(self.prim)
+
+    @cached_property
+    def creases(self):
+        """Each edge's crease sharpness (0: none), or None when the mesh has no creases."""
+        return read_creases(self.prim, self.topo)
 
     def holes(self):
         value = UsdGeom.Mesh(self.prim).GetHoleIndicesAttr().Get()
@@ -640,6 +644,9 @@ class Edit:
     # New faces the edit made (walls, cut pieces' new sides): they take their source face's
     # look (uniform primvars, material groups) but don't join a plain group the user picked.
     born: np.ndarray | None = None
+    # Each new edge's crease sharpness, when the edit sets them (Edit Mesh's Crease, Subdivide);
+    # None carries the old mesh's creases along the edges they lie on.
+    creases: np.ndarray | None = None
 
     @property
     def topo(self):
@@ -757,6 +764,12 @@ def author_edit(stage, mesh, edit, path=None):
         attr = src.GetAttribute(name)
         if attr and attr.HasAuthoredValue():
             prim.CreateAttribute(name, attr.GetTypeName()).Block()
+    old_creases = getattr(mesh, "creases", None)
+    creases = edit.creases
+    if creases is None and old_creases is not None:
+        creases = carry_creases(mesh.topo, old_creases, edit.point_map, topo_new)
+    if creases is not None or old_creases is not None:
+        author_creases(prim, topo_new, creases)
 
     carried = carry_groups(mesh, edit, topo_new)
     carried.update(edit.groups)
@@ -885,6 +898,65 @@ def _carry_edges(topo_old, old_mask, point_map, topo_new):
     candidate = (distinct == 2) & (lo >= 0)
     keys = topo_old.edge_keys(np.stack([lo, hi], axis=1))
     return candidate & (keys >= 0) & old_mask[np.maximum(keys, 0)]
+
+
+def read_creases(prim, topo):
+    """Each edge's crease sharpness from the mesh's crease attributes, or None when it has none.
+
+    A crease is a run of points (creaseLengths of them, from creaseIndices) with one sharpness,
+    or one per edge along it (creaseSharpnesses then has an entry per edge). Pairs that are no
+    edge of the mesh are left out; where creases overlap, the sharper one wins.
+    """
+    mesh = UsdGeom.Mesh(prim)
+    indices = mesh.GetCreaseIndicesAttr().Get()
+    lengths = mesh.GetCreaseLengthsAttr().Get()
+    sharpness = mesh.GetCreaseSharpnessesAttr().Get()
+    if not indices or not lengths or not sharpness:
+        return None
+    indices = np.asarray(indices, dtype=np.int64)
+    lengths = np.asarray(lengths, dtype=np.int64)
+    sharpness = np.asarray(sharpness, dtype=np.float64)
+    per_edge = len(sharpness) == int(np.maximum(lengths - 1, 0).sum()) and len(sharpness) != len(lengths)
+    pairs, values, at, k = [], [], 0, 0
+    for i, n in enumerate(lengths):
+        run = indices[at:at + n]
+        at += n
+        for j in range(len(run) - 1):
+            pairs.append((run[j], run[j + 1]))
+            values.append(sharpness[k] if per_edge else sharpness[min(i, len(sharpness) - 1)])
+            k += 1
+    out = np.zeros(len(topo.edges), dtype=np.float64)
+    if pairs:
+        keys = topo.edge_keys(np.asarray(pairs))
+        ok = keys >= 0
+        np.maximum.at(out, keys[ok], np.asarray(values)[ok])
+    return out
+
+
+def carry_creases(topo_old, creases, point_map, topo_new):
+    """The creases renumbered onto an edited mesh: a new edge lying along a creased old edge
+    (both ends made from its points: a cut's halves, an extrude's copy) takes its sharpness."""
+    out = np.zeros(len(topo_new.edges), dtype=np.float64)
+    if creases is None:
+        return out
+    if (topo_old.n_points == topo_new.n_points and np.array_equal(topo_old.counts, topo_new.counts)
+            and np.array_equal(topo_old.indices, topo_new.indices)):
+        return np.asarray(creases, dtype=np.float64).copy()   # same mesh, points moved: same edges
+    for value in np.unique(creases[creases > 0]):
+        out[_carry_edges(topo_old, creases == value, point_map, topo_new)] = value
+    return out
+
+
+def author_creases(prim, topo, creases):
+    """Write per-edge sharpness as the mesh's creases: one two-point crease per creased edge.
+    No creased edge left: the attributes are written empty, so none come through from below."""
+    creased = np.flatnonzero(creases > 0) if creases is not None else np.zeros(0, dtype=np.int64)
+    pairs = topo.edges[creased].reshape(-1) if len(creased) else np.zeros(0, dtype=np.int64)
+    mesh = UsdGeom.Mesh(prim)
+    mesh.CreateCreaseIndicesAttr().Set(Vt.IntArray.FromNumpy(np.ascontiguousarray(pairs, dtype=np.int32)))
+    mesh.CreateCreaseLengthsAttr().Set(Vt.IntArray.FromNumpy(np.full(len(creased), 2, dtype=np.int32)))
+    mesh.CreateCreaseSharpnessesAttr().Set(
+        Vt.FloatArray.FromNumpy(np.ascontiguousarray(creases[creased] if len(creased) else [], dtype=np.float32)))
 
 
 def write_groups(stage, mesh_path, groups, topo):
@@ -1537,6 +1609,7 @@ def chain(first, second):
         place=lambda pts: place2(place1(pts)),
         keeps_normals=first.keeps_normals and second.keeps_normals,
         born=born2 | born1[second.face_src],
+        creases=second.creases,  # on the final mesh, as the groups
     )
 
 

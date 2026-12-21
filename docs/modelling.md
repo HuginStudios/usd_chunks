@@ -85,7 +85,7 @@ needs in its `requirements`, and usdview asks before installing it (see
 | Deform | Bends, twists or tapers along an axis, within a range, from either end or from the middle; a taper can narrow one way only (a V) | |
 | Displace | Pushes points by noise or a wave, along their normals or an axis: a boulder's lumps, bark, fabric creases (the mesh needs points across its faces) | |
 | UV Project | Box, planar, cylinder or sphere UVs on a group, projected at rest (so a bend below keeps them straight) or on the current shape | `st` |
-| Subdivide | Splits faces into quads at their centres and edge middles; keeps the shape, or Smooth rounds it | |
+| Subdivide | Splits faces into quads at their centres and edge middles; keeps the shape, or Smooth rounds it, keeping creased edges sharp | |
 | Mirror | Cuts the mesh at a plane, keeps one side and mirrors it across, welded down the middle | `mirrored` |
 | Bridge | Joins two patches of faces with a tube of quads, straight or curved: a handle, a strut, a tunnel; ends with different numbers of edges are lofted (a square to a circle) | `bridge` |
 | Solidify | Gives a surface thickness: a sheet becomes a closed plate, a closed mesh a hollow shell | `solidify_back`, `solidify_rim` |
@@ -108,6 +108,12 @@ point is on an edge, so an Edge Field marks everything. Smooth rounds the mesh o
 (Catmull-Clark) as real points, so a scatter or a field below sees the smooth surface;
 setting the mesh's `subdivisionScheme` to `catmullClark` only smooths it when USD draws
 it, and the chunks below still see the coarse mesh.
+
+**Creases** make a hard edge without support loops. Edit Mesh's Crease step writes them as the
+mesh's `creaseIndices`, `creaseLengths` and `creaseSharpnesses`; the mesh chunks carry them
+through their edits (a loop cut across a creased edge leaves both halves creased), and Smooth
+Subdivide keeps them sharp by OpenSubdiv's semi-sharp rules, writing out what is left of each
+sharpness. The renderer reads the same attributes on a `catmullClark` mesh.
 
 ## Edit Mesh
 
@@ -148,12 +154,13 @@ not a smoothed one further down, unless the viewport is in wireframe.
 
 | Column | For |
 | --- | --- |
-| `op` | `Move`, `Extrude`, `Delete`, `Loop Cut`, `Rip`, `Circle` (the picked points round onto a circle in their plane, as LoopTools' Circle: a 3 x 3 patch becomes round) |
+| `op` | `Move`, `Extrude`, `Delete`, `Loop Cut`, `Rip`, `Circle` (the picked points round onto a circle in their plane, as LoopTools' Circle: a 3 x 3 patch becomes round), `Crease` (Blender's Shift+E: the picked edges, or picked faces' border, stay sharp when subdivided) |
 | `pick` | What it works on: a group name (`top`, `extruded`), `faces 0-3 8`, `points 3 7`, `edges 3/7`; `*` is all, `^name` takes away. Bare numbers are faces |
 | `mode` | `Auto` (faces for Extrude and Delete, points for the rest), `Points`, `Edges`, `Faces` |
 | `tx` `ty` `tz`, `rx` `ry` `rz`, `sx` `sy` `sz`, `soft` | Move: by how much, about the pick's middle; Soft Radius pulls the points round it along |
 | `direction`, `distance`, `inset`, `end_scale` | Extrude: `Normal`, `X`, `Y`, `Z` or `Free` (placed by tx..sz), how far, the top's inset, the top's scale |
 | `cuts`, `position` | Loop Cut: how many loops across the picked edge, where one goes |
+| `sharpness` | Crease: 0 (takes a crease off) to 10 (a hard edge); each level of subdivision uses up 1 |
 
 A Rip on a closed loop parts the mesh in two pieces whose borders lie on each other: a parting
 line for a two-shell product. Name the loop's points on the cage with Select (Points, a thin
