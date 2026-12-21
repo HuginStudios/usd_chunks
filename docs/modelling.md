@@ -259,6 +259,11 @@ tools in usdview:
 - **Which end Loop Cut measures from** is the picked edge's lower-numbered point, which a
   click doesn't show; Flip turns it round. (Offset places loops by distance, and Mirrored
   puts the same loops in from the far end, so a support loop near both ends is one chunk.)
+- **A second Loop Cut along the same axis cuts every stretch.** On a box with two loops across
+  Y, Offset 0.05 put a loop in each of the three stretches, not one; the box bot's body grew to
+  40,000 faces that way. At puts a loop at each coordinate given ('0.292 0.305', in the mesh's own
+  units) whatever loops are there. The readout gives the faces before and after; Edit Mesh calls
+  out a step that made four times the faces, and names a picked group that is empty.
 - **Picking four corner faces by params** took two Box selects and two Group Edits. In the
   viewport it is four clicks.
 - **Several brush chunks on one mesh:** B uses the one nearest the view unless you select the

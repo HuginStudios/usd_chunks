@@ -911,3 +911,20 @@ def test_a_circle_is_round_on_a_turned_patch(scene):
     top = [p for p in points if p[1] > 0.999]
     radii = sorted(((p[0]) ** 2 + (p[2]) ** 2) ** 0.5 for p in top)
     assert abs(radii[4] - 0.5) < 1e-6 and abs(radii[-1] - 0.5) < 1e-6
+
+
+def test_a_step_on_an_empty_group_names_it_and_a_step_that_multiplies_faces_is_called_out(scene):
+    """The box bot's seam: a Select whose Box missed left its group empty, and the steps on it did
+    nothing with only 'nothing picked' to say so. The readout names the empty group now. A step that
+    makes the mesh four times as big or more says so too, whichever step it is."""
+    cube = scene.add("mesh", mesh_type="cube", prim_path="/cube")
+    seam = scene.add("select_elements", cube, prim_path="/cube", group="seam", method="Box",
+                     px=9.0, nx=-7.0, py=9.0, ny=9.0, pz=9.0, nz=9.0)
+    node = scene.add("edit_mesh", seam, prim_path="/cube", steps=[
+        {"op": "Extrude", "pick": "seam", "distance": 0.1},
+        {"op": "Loop Cut", "pick": "edges 0/1", "cuts": 60},
+        {"op": "Move", "pick": "points 0", "ty": 0.1},
+    ])
+    readout = node.get_param("readout").value
+    assert "0 Extrude: nothing picked: 'seam' is empty" in readout, readout
+    assert "6 -> 246 faces (grew x41)" in readout, readout

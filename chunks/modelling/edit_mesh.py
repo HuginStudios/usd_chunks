@@ -422,7 +422,8 @@ def _step(state, row, notes):
         mask = mesh_edit.convert(state.topo, mask, element, mesh_edit.EDGE) if element != mesh_edit.EDGE else mask
         element = mesh_edit.EDGE
     if not mask.any():
-        notes.append("nothing picked")
+        notes.append(_nothing_picked(text, state))
+        mesh_edit.logger.warning("Edit Mesh %s step: %s", op, notes[-1])
         return None
     if op == "Move":
         mask = mesh_edit.convert(state.topo, mask, element, mesh_edit.POINT)
@@ -494,6 +495,19 @@ def _step(state, row, notes):
                        LOOP_GROUP: mesh_edit.Group(mesh_edit.EDGE, np.asarray(pairs, dtype=np.int64).reshape(-1, 2))}
         return edit
     return None
+
+
+def _nothing_picked(text, state):
+    """'nothing picked', and why: the group names in the pick that hold nothing.
+
+    A Select above whose Box or Facing missed leaves its group empty, and a step picking it does
+    nothing; the readout says which group, so the miss is found at the step, not in a render.
+    """
+    empty = [word.lstrip("^") for word in (text or "").replace(",", " ").split()
+             if word.lstrip("^") in state.groups and not len(state.groups[word.lstrip("^")].indices)]
+    if empty:
+        return f"nothing picked: {', '.join(repr(w) for w in empty)} {'is' if len(empty) == 1 else 'are'} empty"
+    return "nothing picked" if text.strip() else "nothing picked: the pick is blank"
 
 
 def circle_points(points, mask, along=None):
@@ -607,8 +621,15 @@ def replay(node, mesh=None):
             edit = None
             said.append(f"skipped: {exc}")
         if edit is not None:
+            before = state.topo.n_faces
             state = _after(state, edit)
             total = edit if total is None else _then(total, edit)
+            if state.topo.n_faces != before:
+                # The faces it made, so a step that made far more than meant (loops in every
+                # stretch, an extrude of every face) is found at its row.
+                said.append(f"{before} -> {state.topo.n_faces} faces"
+                            + (" (grew x%d)" % (state.topo.n_faces // max(before, 1))
+                               if state.topo.n_faces >= GREW * max(before, 1) and state.topo.n_faces > 200 else ""))
         states.append(state)
         totals.append(total)
         notes.append(f"{i} {row['op']}: " + ", ".join(said))
@@ -646,7 +667,9 @@ def _label_rows(node) -> None:
 
 #: What in a step's note is worth showing for every step, not only the last: it went wrong, or
 #: its pick was found again by position.
-_NOTABLE = ("skipped", "nothing picked", "re-found")
+_NOTABLE = ("skipped", "nothing picked", "re-found", "grew x")
+#: A step whose mesh has this many times the faces it had is called out in the readout.
+GREW = 4
 
 
 def _readout(notes) -> str:
@@ -677,8 +700,8 @@ def execute(node: chunk.Chunk) -> None:
         edit.creases = result.states[-1].creases
         mesh_edit.author_edit(node.get_stage(), mesh, edit)
         if edit.creases is not None and (edit.creases > 0).any() and _scheme(mesh) == "none":
-            after = ("; creases show once the mesh is subdivided: Subdivide (Smooth) after this, "
-                     "or a subdivisionScheme of catmullClark for the renderer")
+            after = ("; the creases sharpen under a Smooth Subdivide below this (or a catmullClark "
+                     "subdivisionScheme); drawn as it is, the mesh shows them not at all")
     readout.value = _readout(result.notes) + after
 
 

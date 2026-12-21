@@ -20,6 +20,11 @@ spread over the mesh's extent on that axis, by Cuts (evenly), Position (one), or
 Mirrored, measured from its low end (Flip: from its high end). Along with no ring of quads
 across it slices too, and says so.
 
+At places slices at exact coordinates on the Along axis instead, in the mesh's own units
+('0.292 0.305'): one slice through every face at each, however many loops the mesh already
+has. A second Loop Cut by Position or Offset cuts every stretch between the loops already
+there (two loops become six); At puts each loop where it is asked for.
+
 Writes the new edges as an edge group ('loop_edges') for the chunks below. UVs and
 primvars carry across; an animated mesh is cut the same on every frame.
 """
@@ -195,7 +200,7 @@ def loop_cut(mesh, edges, cuts, position, offset=0.0, mirrored=False, flip=False
     return edit, pairs
 
 
-def slice_cut(mesh, axis, cuts, position, offset=0.0, mirrored=False, flip=False):
+def slice_cut(mesh, axis, cuts, position, offset=0.0, mirrored=False, flip=False, at=None):
     """The Edit that slices the whole mesh across `axis` (0, 1 or 2), or None. Returns (edit, new edge pairs).
 
     Flat slices at right angles to the axis, placed over the mesh's extent on it (at rest) as
@@ -204,6 +209,7 @@ def slice_cut(mesh, axis, cuts, position, offset=0.0, mirrored=False, flip=False
     edge a slice crosses gets a point there, and each face whose outline a slice crosses
     twice is split in two along it: triangles, quads and convex n-gons alike. A face the
     slice crosses more often (a concave one) only gets the points, so nothing cracks.
+    `at`, coordinates on the axis, places the slices there instead of by `cuts`.
     """
     topo = mesh.topo
     coord = np.asarray(mesh.rest, dtype=np.float64)[:, axis]
@@ -212,8 +218,11 @@ def slice_cut(mesh, axis, cuts, position, offset=0.0, mirrored=False, flip=False
     if span <= 0:
         return None
     eps = 1e-7 * span
-    shares = _positions(cuts, position, offset, mirrored, span)
-    planes = sorted({round((hi - t * span) if flip else (lo + t * span), 12) for t in shares})
+    if at is not None:
+        planes = sorted({round(float(c), 12) for c in at})
+    else:
+        shares = _positions(cuts, position, offset, mirrored, span)
+        planes = sorted({round((hi - t * span) if flip else (lo + t * span), 12) for t in shares})
     planes = [c for c in planes if lo + eps < c < hi - eps]
     if not planes:
         return None
@@ -256,6 +265,17 @@ def slice_cut(mesh, axis, cuts, position, offset=0.0, mirrored=False, flip=False
     return edit, pairs
 
 
+def parse_at(text):
+    """At's coordinates, as floats: '0.292 0.305', '0.1, -0.1'. Raises ValueError on a word."""
+    return [float(word) for word in (text or "").replace(",", " ").split()]
+
+
+def _faces(before, edit):
+    """' (26 -> 58 faces)': how the cut grew the mesh, so a cut that made far more loops shows."""
+    after = len(edit.counts) if getattr(edit, "counts", None) is not None else None
+    return f", {before} -> {after} faces" if after is not None else ""
+
+
 def execute(node: chunk.Chunk) -> None:
     _upstream, meshes = mesh_edit.upstream_meshes(node)
     readout = node.get_param("readout")
@@ -271,8 +291,18 @@ def execute(node: chunk.Chunk) -> None:
     flip = bool(node.get_param("flip").value)
     along = node.get_param("along").value
     slicing = bool(node.get_param("slice").value) if node.get_param("slice") is not None else False
+    at_param = node.get_param("at")
+    try:
+        at = parse_at(at_param.value) if at_param is not None else []
+    except ValueError:
+        readout.value = mesh_edit.warn(node, meshes[0], f"At takes numbers, coordinates on the Along axis: "
+                                                        f"'{at_param.value}'")
+        return
     notes = []
     for mesh in meshes:
+        if at:
+            notes.append(_cut_at(node, stage, mesh, along, at, name))
+            continue
         text = node.get_param("edge").value
         try:
             # Along on its own picks every edge that way; with an Edge too, only those of it.
@@ -315,8 +345,32 @@ def execute(node: chunk.Chunk) -> None:
         edit, pairs = result
         edit.groups = {name: mesh_edit.Group(mesh_edit.EDGE, np.asarray(pairs, dtype=np.int64).reshape(-1, 2))}
         mesh_edit.author_edit(stage, mesh, edit)
-        notes.append(f"{len(pairs)} new edges{sliced}")
+        notes.append(f"{len(pairs)} new edges{_faces(mesh.topo.n_faces, edit)}{sliced}")
     readout.value = "; ".join(notes)
+
+
+def _cut_at(node, stage, mesh, along, at, name):
+    """Slices at the coordinates in At, on the Along axis; the readout's note for `mesh`."""
+    if along not in ("X", "Y", "Z"):
+        return mesh_edit.warn(node, mesh, "At needs an axis: set Along to X, Y or Z")
+    axis = "XYZ".index(along)
+    coord = np.asarray(mesh.rest, dtype=np.float64)[:, axis]
+    lo, hi = float(coord.min()), float(coord.max())
+    eps = 1e-7 * max(hi - lo, 1e-12)
+    outside = [c for c in at if not lo + eps < c < hi - eps]
+    inside = [c for c in at if lo + eps < c < hi - eps]
+    missed = (f"; {' '.join(f'{c:g}' for c in outside)} not inside the mesh ({lo:.4g} to {hi:.4g} on {along})"
+              if outside else "")
+    result = slice_cut(mesh, axis, 1, 0.5, at=inside) if inside else None
+    if result is None:
+        return mesh_edit.warn(node, mesh, f"nothing to cut at {along} {' '.join(f'{c:g}' for c in at)}{missed}")
+    if outside:
+        mesh_edit.warn(node, mesh, missed.lstrip("; "))
+    edit, pairs = result
+    edit.groups = {name: mesh_edit.Group(mesh_edit.EDGE, np.asarray(pairs, dtype=np.int64).reshape(-1, 2))}
+    mesh_edit.author_edit(stage, mesh, edit)
+    return (f"{len(pairs)} new edges at {along} {' '.join(f'{c:g}' for c in inside)}"
+            f"{_faces(mesh.topo.n_faces, edit)}{missed}")
 
 
 # -- picking the edge in the viewport ----------------------------------------------------
@@ -385,6 +439,11 @@ def main():
                        tooltip="With Along: cut the whole mesh with flat slices across that axis, through\n"
                                "triangles and n-gons too (a Profile Solid's caps), spread over its extent.\n"
                                "For Bend and Twist. Along with no ring of quads across it slices anyway."),
+        chunk.LineEdit("at", "At", default_value="", flags=_LABELED,
+                       tooltip="Slices at these coordinates on the Along axis, in the mesh's own units:\n"
+                               "'0.292 0.305'. One loop at each, through every face, however many loops\n"
+                               "the mesh has already (a second cut by Position or Offset cuts every\n"
+                               "stretch between them). Overrides Cuts, Position and Offset."),
         chunk.LineEdit("edge_group", "Edge Group", default_value="loop_edges", flags=_LABELED,
                        tooltip="The group the new edges are written to."),
         chunk.Label("readout", "", default_value=""),
@@ -416,6 +475,10 @@ def config():
         through triangles and n-gons too, spread over its extent: slice a Profile Solid
         (its caps are triangles) for a Bend or Twist. Along with no ring of quads across
         it slices anyway, and the readout says so.
+
+        At (with Along) puts a loop at each coordinate given ('0.292 0.305'), in the mesh's
+        own units: the way to add loops to a mesh that has some already, since a second
+        cut by Position or Offset cuts every stretch between them.
 
         Writes the new edges to Edge Group ('loop_edges'). UVs and primvars carry across,
         and an animated mesh is cut the same on every frame.
