@@ -855,6 +855,7 @@ def carry_groups(mesh, edit, topo_new):
     """The mesh's existing groups, renumbered onto the edited mesh."""
     out = {}
     face_src = np.asarray(edit.face_src)
+    edges_from = None   # worked out once for every edge group: a Subdivide carries several
     for name, group in mesh.groups.items():
         if name in edit.groups:
             continue
@@ -866,18 +867,19 @@ def carry_groups(mesh, edit, topo_new):
         elif group.element == POINT:
             new_mask = edit.point_map.members(old_mask)
         else:
-            new_mask = _carry_edges(mesh.topo, old_mask, edit.point_map, topo_new)
+            if edges_from is None:
+                edges_from = _edge_sources(mesh.topo, edit.point_map, topo_new)
+            new_mask = _carry_edges(mesh.topo, old_mask, edit.point_map, topo_new, edges_from)
         out[name] = Group(group.element, mask_to_indices(topo_new, new_mask, group.element), group.family)
     return out
 
 
-def _carry_edges(topo_old, old_mask, point_map, topo_new):
-    """New edges that lie along a picked old edge: both ends made from that edge's points."""
+def _edge_sources(topo_old, point_map, topo_new):
+    """For each new edge, the old edge its two ends were made from, or -1: both ends made
+    from that edge's two points (a copy or a cut into it). The same for every edge group of
+    an edit, so carry_groups works it out once."""
     if not len(topo_new.edges):
-        return np.zeros(0, dtype=bool)
-    picked = topo_old.edges[old_mask]
-    if not len(picked):
-        return np.zeros(len(topo_new.edges), dtype=bool)
+        return np.zeros(0, dtype=np.int64)
     # Each new point's sources (up to two kept, which covers copies and cuts into an edge).
     srcs = np.full((point_map.n, 2), -1, dtype=np.int64)
     order = np.lexsort((-point_map.weights, point_map.rows))
@@ -894,10 +896,26 @@ def _carry_edges(topo_old, old_mask, point_map, topo_new):
     both = np.concatenate([a, b], axis=1)
     lo = np.where(both >= 0, both, np.iinfo(np.int64).max).min(axis=1)
     hi = both.max(axis=1)
-    distinct = np.array([len(set(r[r >= 0].tolist())) for r in both])
+    # How many different old points the ends come from, per row, in numpy: a Python set
+    # per edge was a quarter of a second a call on a 4,000-edge body.
+    ranked = np.sort(both, axis=1)
+    valid = ranked >= 0
+    distinct = valid[:, 0].astype(np.int64) + (valid[:, 1:] & (ranked[:, 1:] != ranked[:, :-1])).sum(axis=1)
     candidate = (distinct == 2) & (lo >= 0)
-    keys = topo_old.edge_keys(np.stack([lo, hi], axis=1))
-    return candidate & (keys >= 0) & old_mask[np.maximum(keys, 0)]
+    keys = np.full(len(topo_new.edges), -1, dtype=np.int64)
+    if candidate.any():
+        keys[candidate] = topo_old.edge_keys(np.stack([lo[candidate], hi[candidate]], axis=1))
+    return keys
+
+
+def _carry_edges(topo_old, old_mask, point_map, topo_new, sources=None):
+    """New edges that lie along a picked old edge: both ends made from that edge's points."""
+    if not len(topo_new.edges):
+        return np.zeros(0, dtype=bool)
+    if not old_mask.any():
+        return np.zeros(len(topo_new.edges), dtype=bool)
+    keys = _edge_sources(topo_old, point_map, topo_new) if sources is None else sources
+    return (keys >= 0) & old_mask[np.maximum(keys, 0)]
 
 
 def read_creases(prim, topo):
@@ -942,8 +960,11 @@ def carry_creases(topo_old, creases, point_map, topo_new):
     if (topo_old.n_points == topo_new.n_points and np.array_equal(topo_old.counts, topo_new.counts)
             and np.array_equal(topo_old.indices, topo_new.indices)):
         return np.asarray(creases, dtype=np.float64).copy()   # same mesh, points moved: same edges
-    for value in np.unique(creases[creases > 0]):
-        out[_carry_edges(topo_old, creases == value, point_map, topo_new)] = value
+    if not (np.asarray(creases) > 0).any():
+        return out
+    keys = _edge_sources(topo_old, point_map, topo_new)   # once, not once per sharpness
+    found = keys >= 0
+    out[found] = np.asarray(creases, dtype=np.float64)[keys[found]]
     return out
 
 

@@ -397,6 +397,7 @@ def main():
 
 def config():
     return chunk.DefaultConfig(
+        waits_for_wiring=True,
         category=chunk.StandardCategory.MODELLING,
         icon="box_select",
         requirements=["numpy>=2,<3"],

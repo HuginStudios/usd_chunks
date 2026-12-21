@@ -1219,7 +1219,8 @@ class SceneSender(chunk_notice.ChunkNoticePropagator):
             # block's end; the ones its cook queued (a Transform setting its sliders' ranges)
             # run after, before it is wired, or they reach the chunk above it through the wire.
             chunk_cook.solve_batched()
-            new._cook()
+            if not (inputs and _waits_for_wiring(new)):
+                new._cook()
             chunk_cook.solve_batched()
         self._assign(new, late)
         if chunk_stage.is_merge_chunk(new):
@@ -1957,6 +1958,15 @@ def _vector_parts(param) -> list:
     own value is None, so a tuple given for it has to go to them."""
     getter = getattr(param, "get_my_params", None)
     return list(getter()) if getter is not None and getattr(param, "value", None) is None else []
+
+
+def _waits_for_wiring(new: ChunkBase) -> bool:
+    """Whether the chunk's module asks to skip its cook before wiring (ChunkConfig.waits_for_wiring)."""
+    try:
+        config = new.get_config()
+    except Exception:
+        return False
+    return bool(getattr(config, "waits_for_wiring", False))
 
 
 def _warn_hidden(target: ChunkBase, names: Iterable[str]) -> None:

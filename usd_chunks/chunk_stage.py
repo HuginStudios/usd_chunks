@@ -7346,17 +7346,79 @@ def recook_focus(
     recook_for_view(stage, scene, context, view_chunk)
 
 
-def _exec_consumers(stage: Usd.Stage) -> dict[str, set[str]]:
+class _ConsumerCache:
+    """_exec_consumers' map for one stage, dropped when a change could alter the wiring.
+
+    Every Edit Mesh, Subdivide or Scatter reads its upstream stage on each cook, and each
+    read worked the map out again by reading every attribute of every chunk prim: 746 times
+    in one 177-chunk build, half a minute, while cooking never changes the wiring. A USD
+    change notice drops the map when an exec input changes (a connection, or the attribute
+    made or removed) or any prim is added, removed or resynced.
+    """
+
+    def __init__(self, stage: Usd.Stage) -> None:
+        self.consumers: dict[str, set[str]] | None = None
+        self.listener = Tf.Notice.Register(Usd.Notice.ObjectsChanged, self._changed, stage)
+
+    def _changed(self, notice, sender) -> None:
+        if self.consumers is None:
+            return
+        for path in notice.GetResyncedPaths():
+            if path.IsPropertyPath():
+                if is_exec_input_name(path.name):
+                    self.consumers = None
+                    return
+            elif path.HasPrefix(_CHUNKS_ROOT_PATH) or _CHUNKS_ROOT_PATH.HasPrefix(path):
+                # Chunk prims live under /chunks: a cook making the meshes it writes (a
+                # resync of /hh/body) changes no wiring, and dropping the map for it
+                # dropped it on every cook.
+                self.consumers = None
+                return
+        for path in notice.GetChangedInfoOnlyPaths():
+            if path.IsPropertyPath() and is_exec_input_name(path.name):
+                self.consumers = None
+                return
+
+
+_CHUNKS_ROOT_PATH = Sdf.Path(_CHUNKS_ROOT)
+
+
+def _consumer_cache(stage: Usd.Stage, scene) -> _ConsumerCache:
+    """The scene's cache for `stage`. Kept on the scene, which holds its stage anyway: a cache
+    of its own holding stages would keep every stage it ever saw alive."""
+    key = (stage.GetRootLayer().identifier, stage.GetSessionLayer().identifier)
+    cache = getattr(scene, "_exec_consumer_cache", None)
+    if cache is None or cache.key != key or cache.stage != stage:
+        cache = _ConsumerCache(stage)
+        cache.key, cache.stage = key, stage
+        try:
+            scene._exec_consumer_cache = cache
+        except AttributeError:   # a scene that takes no attributes: no cache, as before
+            pass
+    return cache
+
+
+def _exec_consumers(stage: Usd.Stage, scene=None) -> dict[str, set[str]]:
     """Source prim path -> the prim paths whose exec inputs take it, over the whole stage.
 
     Every slot: a chunk feeding a merge's slot 2 is as consumed as one feeding slot 0, and
     calling it a tail would wire a view to the middle of a live branch. One traversal,
-    shared by exec_downstream and exec_tails.
+    shared by exec_downstream and exec_tails, kept until the wiring changes
+    (_ConsumerCache): callers read it, never change it.
 
     Only Chunk prims carry exec inputs, so everything else is skipped on its type name:
     reading the attributes of every scene prim (a landscape's thousands) on each call was
     seconds of a scatter-heavy cook, as every Scatter asks for its upstream stage.
     """
+    if scene is None:
+        return _read_exec_consumers(stage)
+    cache = _consumer_cache(stage, scene)
+    if cache.consumers is None:
+        cache.consumers = _read_exec_consumers(stage)
+    return cache.consumers
+
+
+def _read_exec_consumers(stage: Usd.Stage) -> dict[str, set[str]]:
     consumers: dict[str, set[str]] = {}
     for prim in stage.Traverse():
         if prim.GetTypeName() != _CHUNK_PRIM_TYPENAME:
@@ -7385,7 +7447,7 @@ def exec_tails(
     Returns:
         The tail chunks.
     """
-    consumed = _exec_consumers(stage)
+    consumed = _exec_consumers(stage, scene)
 
     def taken_here(c) -> bool:
         # Only a taker in this graph (a sibling prim) makes c a middle link. One outside it, a
@@ -7686,7 +7748,7 @@ def exec_downstream(
     Returns:
         The downstream chunks. start itself is excluded, even when a cycle leads back to it.
     """
-    consumers = _exec_consumers(stage)
+    consumers = _exec_consumers(stage, scene)
     prim_to_chunk = {get_chunk_prim_path(c): c for c in scene.get_chunks()}
     start_path = get_chunk_prim_path(start)
     seen = {start_path}
