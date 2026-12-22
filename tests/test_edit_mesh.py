@@ -1067,3 +1067,49 @@ def test_f_fills_the_pick(scene):
     assert _ops(node) == ["Delete", "Fill"]
     _p, counts, indices = _mesh(scene.get_stage())
     assert counts == [4] * 6 and _closed_and_wound(counts, indices)
+
+
+def test_fill_joins_a_torn_off_patch_to_its_hole_with_a_ring(scene):
+    # The middle 3 x 3 squares torn off, shrunk, then both borders picked: one ring of 12 quads.
+    cube = scene.add("mesh", mesh_type="cube", prim_path="/cube")
+    node = scene.add("loop_cut", cube, prim_path="/cube", along="X", cuts=4)
+    node = scene.add("loop_cut", node, prim_path="/cube", along="Z", cuts=4)
+    sel = scene.add("select_elements", node, prim_path="/cube", group="btn", method="Box", element="Faces",
+                    px=0.25, nx=0.25, py=2.0, ny=-0.9, pz=0.25, nz=0.25, show=False)
+    faces = len(_mesh(scene.get_stage())[1])
+    edit = scene.add("edit_mesh", sel, prim_path="/cube")
+    rows = [{"op": "Rip", "mode": "Faces", "pick": "btn"}, {"op": "Move", "mode": "Faces", "pick": "btn", "sx": 0.7, "sz": 0.7}]
+    _set_steps(edit, rows)
+    points, counts, indices = _mesh(scene.get_stage())
+    assert _pieces(counts, indices) == 2
+    seen, at = set(), 0
+    for n in counts:
+        ids = indices[at:at + n]
+        seen |= set(zip(ids, ids[1:] + ids[:1]))
+        at += n
+    rim = sorted({p for a, b in seen if (b, a) not in seen for p in (a, b)})
+    assert len(rim) == 24
+    _set_steps(edit, [*rows, {"op": "Fill", "mode": "Points", "pick": "points " + " ".join(map(str, rim))}])
+    _p, counts, indices = _mesh(scene.get_stage())
+    assert len(counts) == faces + 12 and set(counts) == {4}
+    assert _closed_and_wound(counts, indices) and _pieces(counts, indices) == 1
+
+
+def test_fill_still_caps_two_holes_of_one_piece(scene):
+    # A box open at both ends is one piece: F closes each end, it does not join them.
+    node = _edit(scene, [{"op": "Delete", "pick": "faces 0"}])
+    before = _mesh(scene.get_stage())
+    opposite = next(f for f in range(5) if not set(before[2][4 * f:4 * f + 4]) & _rim(before[1], before[2]))
+    _set_steps(node, [{"op": "Delete", "pick": "faces 0"}, {"op": "Delete", "pick": f"faces {opposite}"},
+                      {"op": "Fill", "mode": "Points", "pick": "*"}])
+    _p, counts, indices = _mesh(scene.get_stage())
+    assert counts == [4] * 6 and _closed_and_wound(counts, indices)
+
+
+def _rim(counts, indices):
+    seen, at = set(), 0
+    for n in counts:
+        ids = indices[at:at + n]
+        seen |= set(zip(ids, ids[1:] + ids[:1]))
+        at += n
+    return {p for a, b in seen if (b, a) not in seen for p in (a, b)}

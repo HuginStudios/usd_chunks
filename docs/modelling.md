@@ -139,7 +139,7 @@ by hand. Then, over the mesh:
 | R | Rotate the pick |
 | X | Delete the pick: faces, or the faces a picked edge or point is on |
 | V | Rip the pick: tear the mesh open along picked edges (or the edges between picked points); picked faces tear off along their border |
-| F | Fill the pick: picked open edges, or the open edges between picked points, get faces (two edges a quad, a hole quads across it) |
+| F | Fill the pick: picked open edges, or the open edges between picked points, get faces (two edges a quad, a hole quads across it, the borders of two separate pieces a ring joining them) |
 | 1, 2, 3 | Pick points, edges or faces from now on |
 | L | Loop Cut: hover an edge to see the loop, click to cut, move the mouse to slide it along the edges, click to settle (Esc: back to the middle); its new edges stay picked, so S scales them |
 | X, Y, Z | Lock a running E, S, G or R to an axis |

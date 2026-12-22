@@ -36,6 +36,7 @@ Mode column.
     new faces 'rip_fill'. Quads stay quads, at the ends of the line too.
   - Fill: Blender's F. The picked open edges (or the open edges between picked points) get faces:
     two edges a quad, a corner's two edges a triangle, a whole hole a ladder of quads across it.
+    The borders of two separate pieces (a button, and the hole it goes in) are joined by a ring.
     The new faces are the group 'filled'.
   - Circle: LoopTools' Circle. The picked points (or the points of picked faces) go round onto a
     circle in their own plane, about their middle: the outer ring on the circle, inner rings on

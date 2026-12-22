@@ -1217,10 +1217,35 @@ def _ladder(ring, points, taken):
     return faces
 
 
+def _piece_of_point(topo):
+    """A number per point, the same for points joined through faces."""
+    label = np.arange(topo.n_points)
+    a, b = topo.indices, topo.indices[topo.next_corner]
+    while True:
+        new = label.copy()
+        low = np.minimum(label[a], label[b])
+        np.minimum.at(new, a, low)
+        np.minimum.at(new, b, low)
+        new = new[new]
+        if np.array_equal(new, label):
+            return label
+        label = new
+
+
+def _between(one, other, points):
+    """Quads joining two rings of as many points, matched where they lie nearest."""
+    n = len(one)
+    a, b = points[one], points[other]
+    costs = [float(np.linalg.norm(a - b[(k - np.arange(n)) % n], axis=1).sum()) for k in range(n)]
+    k = int(np.argmin(costs))
+    return [[one[i], one[(i + 1) % n], other[(k - i - 1) % n], other[(k - i) % n]] for i in range(n)]
+
+
 def fill_open(mesh, edges):
     """An Edit with faces over the picked open edges (bool per edge): Blender's F.
 
-    A closed hole is closed; runs of open edges are joined end to end, so two edges make a
+    A closed hole is closed. Two rings on separate pieces, a button and the hole it sits in, are
+    joined by a ring of quads instead, and become one piece. Runs of open edges are joined end to end, so two edges make a
     quad and two edges in a corner a triangle. More than four points are filled with quads
     across, not one many-sided face. The new faces are the group 'filled'.
 
@@ -1243,11 +1268,22 @@ def fill_open(mesh, edges):
     ends = topo.indices[topo.next_corner]
     taken = {(int(a), int(b)) for a, b in zip(topo.indices, ends)}
     faces = []
+    joins = None
+    if len(rings) == 2 and not any(not closed for _run, closed in runs):
+        piece = _piece_of_point(topo)
+        if piece[rings[0][0]] != piece[rings[1][0]]:
+            if len(rings[0]) != len(rings[1]):
+                raise SelectionError(f"the two borders have {len(rings[0])} and {len(rings[1])} points: "
+                                     "loop cut the one with fewer until they match")
+            joins = _between(rings[0], rings[1], points)
     for ring in rings:
         if len(ring) < 3:
             raise SelectionError("one edge is not enough to fill: pick two, or three points or more")
         if len(set(ring)) != len(ring):
             raise SelectionError("the pick touches itself: fill it in parts")
+        if joins is not None:
+            faces = joins
+            break
         made = _ladder(ring, points, taken)
         if made is None:
             raise SelectionError("no way across without doubling an edge: fill it in parts")
