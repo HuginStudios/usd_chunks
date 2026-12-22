@@ -1273,8 +1273,11 @@ class SceneSender(chunk_notice.ChunkNoticePropagator):
         Several params cook once, together, not once each: `set(birches, max_count=90,
         scale_max=1.6)` cooked a scatter twice, the first time with only half of the edit.
         """
-        # A batch only when it saves something; one param solves as it always did.
-        batch = chunk_cook.batched_solve() if len(params) > 1 else contextlib.nullcontext()
+        # A batch only when it saves something; one param solves as it always did. A list's rows
+        # are many: set one value at a time, each cooked the half-written list (90 Edit Mesh steps
+        # took minutes).
+        many = len(params) > 1 or any(isinstance(v, (list, tuple)) for v in params.values())
+        batch = chunk_cook.batched_solve() if many else contextlib.nullcontext()
         with batch:
             self._assign(target, params)
         _warn_hidden(target, params)

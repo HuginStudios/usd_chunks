@@ -174,7 +174,13 @@ smooth = scene.create.subdivide(stool, prim_path="/World/stool", levels=2, smoot
   `position`), `Knife` (`line`: `x y z; x y z`). `pick` takes a group name, `faces 0-3`,
   `points 3 7`, `edges 3/7`, `*`, or `^name` to take away.
 - **Through MCP:** `set_params(chunk="EditMesh", params={"steps": [...]})` replaces every
-  row, so send them all; `{"steps.2.distance": 0.8}` changes one.
+  row; `{"steps.2.distance": 0.8}` changes one.
+- **A long model is one node, not a chain of them:** when a batch looks right,
+  `press_button("EditMesh", "apply")` puts it into the mesh the node holds; then `set_params` the
+  next batch on the same node. Numbers read from the mesh now (`points 3 7`) are then safe: nothing
+  above them runs again. The mesh above is frozen from the first Apply, so size it first.
+- **A short recipe whose size may change** (the stool) keeps its steps: don't press Apply, and
+  pick by group name.
 - **Check each few steps:** the chunk's `readout` names any step skipped (a group that isn't
   there) or that picked nothing; then look at the shape (`get_viewport_image`, `inspect_prims`).
 - `sdf_sculpt` is the other way in: soft forms fused from spheres, capsules and boxes.

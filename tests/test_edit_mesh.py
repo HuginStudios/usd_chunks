@@ -485,6 +485,7 @@ def test_esc_puts_the_pick_back(scene):
 @needs_keys
 def test_e_again_extrudes_the_top_it_made(scene):
     node = _picked_top(scene)
+    node.get_param("keep_steps").value = True
     top = _top_y(scene)
     _drag(node, "E", 0.5)
     _drag(node, "E", 0.25)
@@ -511,6 +512,7 @@ def test_e_then_s_scales_the_top_it_made(scene):
 @needs_keys
 def test_g_after_an_extrude_moves_what_it_made(scene):
     node = _picked_top(scene)
+    node.get_param("keep_steps").value = True
     _drag(node, "E", 0.5)
     top = _top_y(scene)
     spec = _drag(node, "G", (0.0, 0.0, 0.3))
@@ -548,6 +550,7 @@ def test_x_deletes_the_picked_face(scene):
 @needs_keys
 def test_x_after_an_extrude_deletes_its_top(scene):
     node = _picked_top(scene)
+    node.get_param("keep_steps").value = True
     _drag(node, "E", 0.5)
     faces = len(_mesh(scene.get_stage())[1])
     chunk_gizmo.press_key(node, "pick_0", "X")
@@ -575,6 +578,7 @@ def test_2_switches_to_edges_and_brings_the_pick_along(scene):
 def test_3_after_a_loop_cut_picks_in_a_new_step(scene):
     hooks = _edit_mesh_module()
     node = _edit(scene, [{"op": "Loop Cut"}])
+    node.get_param("keep_steps").value = True
     assert hooks.gizmo_changed(node, "pick_0", "points 0")
     chunk_gizmo.press_key(node, "pick_0", "3")
     rows = node.get_param("steps")
@@ -591,6 +595,7 @@ needs_rotate = pytest.mark.skipif("rotate" not in getattr(chunk_gizmo, "KEY_DRAG
 @needs_rotate
 def test_e_then_r_turns_the_top_it_made_about_its_middle(scene):
     node = _picked_top(scene)
+    node.get_param("keep_steps").value = True
     _drag(node, "E", 0.5)
     top = _top_y(scene)
     spec = _drag(node, "R", (0.0, 0.0, 30.0))
@@ -653,6 +658,7 @@ def test_a_click_on_the_result_starts_a_new_pick_after_it(scene):
     if not hasattr(chunk_gizmo, "parse_points"):
         pytest.skip("this usd_chunks has no points handles")
     node = _edit(scene, [{"op": "Move", "mode": "Faces", "pick": "faces 0"}])
+    node.get_param("keep_steps").value = True
     _set_steps(node, [{"op": "Extrude", "mode": "Faces", "pick": f"faces {_top_face(scene)}", "distance": 0.5}])
     pick = node.get_param("steps").get_indexed_param("pick", 0).value
     assert hooks.gizmo_changed(node, "pick_0", "points 9")
@@ -678,6 +684,7 @@ def test_picking_never_changes_the_mesh_a_click_after_a_move_starts_a_new_pick(s
     if not hasattr(chunk_gizmo, "parse_points"):
         pytest.skip("this usd_chunks has no points handles")
     node = _edit(scene, [{"op": "Move", "mode": "Faces", "pick": "faces 0"}])
+    node.get_param("keep_steps").value = True
     _set_steps(node, [{"op": "Move", "mode": "Faces", "pick": f"faces {_top_face(scene)}", "ty": 0.3}])
     before = _mesh(scene.get_stage())[0]
     assert hooks.gizmo_changed(node, "pick_0", "points 1")
@@ -698,6 +705,7 @@ def test_the_extrude_button_turns_the_pick_into_an_extrude(scene):
 def test_the_extrude_button_after_an_extrude_extrudes_its_top(scene):
     hooks = _edit_mesh_module()
     node = _edit(scene, [{"op": "Move", "mode": "Faces", "pick": "faces 0"}])
+    node.get_param("keep_steps").value = True
     _set_steps(node, [{"op": "Extrude", "mode": "Faces", "pick": f"faces {_top_face(scene)}", "distance": 0.5}])
     hooks._ADD["Extrude"](node, None, None)
     rows = node.get_param("steps")
@@ -760,6 +768,7 @@ def test_l_starts_a_loop_cut_whose_new_edges_stay_picked_for_s(scene):
     loop is what is picked after it, so S scales the loop."""
     hooks = _edit_mesh_module()
     node = _picked_top(scene)
+    node.get_param("keep_steps").value = True
     node.start_gizmo()
     assert chunk_gizmo.press_key(node, "pick_0", "L") is None       # no drag: the click is the cut
     node.stop_gizmo()
@@ -814,6 +823,7 @@ def test_a_click_on_nothing_lets_go_of_what_a_step_left_picked(scene):
     """After a scale of the loop, a click elsewhere: nothing picked, the scale stays."""
     hooks = _edit_mesh_module()
     node = _picked_top(scene)
+    node.get_param("keep_steps").value = True
     hooks.gizmo_changed(node, "pick_0", "")
     assert not node.get_param("steps").get_indexed_param("pick", 0).value.strip()
     _set_steps(node, [{"op": "Move", "mode": "Faces", "pick": f"faces {_top_face(scene)}", "sx": 2.0}])

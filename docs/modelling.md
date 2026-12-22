@@ -74,7 +74,7 @@ needs in its `requirements`, and usdview asks before installing it (see
 | Delete | Removes a group of faces, keeps only it, or hides it as holes | |
 | Move Points | Moves, rotates, scales or pushes a group along its normals, about a pivot you pick, with a soft falloff measured to its points, its surface or along one axis; one handle | |
 | Nudge | Sculpt brush: push, pull, smooth; strokes kept by position | |
-| Edit Mesh | Box modelling as in Blender's edit mode, kept as a stack of steps (move, extrude, delete, loop cut), with Blender's E, S, G, R, X keys in the viewport, 1, 2, 3 for points, edges, faces, and L for a loop cut. Each step picks points, edges or faces; Extrude goes along the normals or X, Y, Z with a scale (E, E Z, then S), or freely with a transform handle, and edges extrude as a strip of quads. Scripts and agents write the steps as rows: see [Edit Mesh](#edit-mesh) | `extruded`, `extrude_sides`, `loop_cut` |
+| Edit Mesh | Box modelling as in Blender's edit mode (move, extrude, delete, loop cut) on the latest mesh, which the node keeps, with Blender's E, S, G, R, X keys in the viewport, 1, 2, 3 for points, edges, faces, and L for a loop cut. Each step picks points, edges or faces; Extrude goes along the normals or X, Y, Z with a scale (E, E Z, then S), or freely with a transform handle, and edges extrude as a strip of quads. Scripts and agents write the steps as rows: see [Edit Mesh](#edit-mesh) | `extruded`, `extrude_sides`, `loop_cut` |
 | SDF Sculpt | Fuses meshes (cubes, spheres, any closed mesh, placed with Transform) into one: each a signed distance field, joined in a list that fills itself from the meshes under Shapes, each row Add, Subtract or Intersect with a Blend that rounds the join; meshed once, at a preview resolution or finer with Detail on Final. Remove Shapes (on) deactivates the meshes fused | the fused mesh |
 | Extrude | Pushes faces out along their normals, with inset, end scale (an even taper) and divisions, spaced evenly or at the rows of the mesh round them (a lining inside planking) | `extruded`, `extrude_sides` |
 | Inset | Shrinks faces inward with a border ring | `inset`, `inset_border` |
@@ -119,8 +119,24 @@ sharpness. The renderer reads the same attributes on a `catmullClark` mesh.
 
 Edit Mesh is box modelling: start from a Cube (or any mesh), pick faces, extrude them, scale
 them, move them, cut loops across them. It is the chunk for a shape no other chunk makes and
-no file has: a stool, a bottle, a banana. Each edit is a row of **Steps**, replayed in order on
-every cook, so the model saves with the scene, can be changed at any step, and reads as text.
+no file has: a stool, a bottle, a banana.
+
+**The node holds the latest mesh.** **Steps** has the edit in work, whose values you can still
+change. The next edit puts it into the mesh, which saves with the scene, and Ctrl+Z takes edits
+back one at a time. For a way back further than undo, save versions of the scene. So one Edit Mesh
+holds a whole model: a hand made of 130 edits opens in 0.3 s, where a node or a row for each took
+10 s.
+
+- **Apply** puts the steps into the mesh now. **Remove Last** drops the last step.
+- **Start Over** drops every edit and begins again from the mesh above. A change to that mesh
+  after the first edit does not come through; the readout says when there is one. What does not
+  hang off the points and faces (the transform, the material) still comes from above.
+- **Keep Steps** (off) keeps every edit as a row, done again in order on each cook. Use it when the
+  first mesh or an early step will change, and pick by group name: points, edges and faces picked
+  by number are other ones once a step above changes the mesh.
+- A scene saved before this opens as it was, with all its steps. The next edit puts them into the
+  mesh.
+- An animated mesh keeps its steps.
 
 **In usdview**, select the chunk and its mesh shows by the step's Mode: a dot on each point,
 or the edges or faces themselves, lit under the mouse and white when picked. Click one to pick
@@ -191,8 +207,11 @@ with Scene.new() as scene:
     scene.set_output(smooth)
 ```
 
-Through MCP the same rows go to `set_params(chunk="EditMesh", params={"steps": [...]})`;
-the whole list is replaced, so send every row. Then read the chunk's `readout`: it counts the
+Through MCP the same rows go to `set_params(chunk="EditMesh", params={"steps": [...]})`. The
+list replaces the rows there, so a batch that came out wrong is sent again, corrected. When it is
+right, `press_button("EditMesh", "apply")` puts it into the mesh, and the next batch goes to the
+same node. In Python: `node.get_param("apply").click()`, then `scene.set(node, steps=[...])`, outside a
+`change_block`. A model whose steps you want to change later keeps them: don't press Apply. Then read the chunk's `readout`: it counts the
 steps and names any that were skipped (`2 Move: skipped: there is no group called 'tpo'`) or
 picked nothing, and `inspect_prims` or a viewport image shows the shape. Build in a few steps
 at a time and look, as you would by hand.

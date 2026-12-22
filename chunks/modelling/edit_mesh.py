@@ -1,11 +1,19 @@
-"""Edit Mesh chunk: hand edits on one mesh, as a stack of steps -- move, extrude, delete, loop cut, rip, circle.
+"""Edit Mesh chunk: hand edits on one mesh -- move, extrude, delete, loop cut, rip, circle.
 
-Box modelling as in Blender's edit mode, kept as a list you can go back into. Start from a
-Cube (or any mesh) and model a shape no chunk makes: a stool, a banana, a bottle.
+Box modelling as in Blender's edit mode. Start from a Cube (or any mesh) and model a shape no
+chunk makes: a stool, a banana, a bottle.
 
-What an edit mode does, kept as a list: each row of Steps is one edit, replayed in order on
-every cook, on the mesh as the steps before it left it. So an extrude's new faces are there for
-the next step to pick, and the whole stack saves with the scene, undoes, and reads as text.
+**It holds the latest mesh.** Steps has the edit in work, whose values can still be changed; the
+next edit puts it into the mesh the node keeps (latest_mesh, a hidden param that saves with the
+scene), and undo takes edits back. So one node holds a whole model and stays quick, and the mesh
+above is only what the first edit started on: a later change to it is told in the readout, and
+Start Over takes it up.
+
+**Keep Steps** keeps every edit as a row instead, replayed in order on every cook on the mesh as
+the steps before it left it, so a change above comes through. That holds for steps that pick by
+group name. Ones that pick by number land on other points when a step above changes the mesh.
+A list of steps a script writes, or an older scene has, is replayed the same way until the next
+edit in the viewport, or Apply, puts it into the mesh.
 
 Each step picks in a Mode, as Blender's select modes: Points, Edges or Faces (Auto: faces for
 Extrude and Delete, points for the others, as before there was a Mode). Switch it with 1, 2, 3
@@ -67,8 +75,7 @@ picking points, edges or faces (the pick comes along), L starts a Loop Cut (hove
 its new edges stay picked, the group 'loop_cut', so S then scales them). A click on nothing
 lets go of the pick. While E, S, G or R runs, the mouse
 sets the amount, X, Y or Z locks it to an axis, a click or Enter keeps it and Esc drops it.
-Each key adds its own step (or fills in the pick it started from), so the stack reads like the
-edits you made. After the last step, its dots show its result: after an Extrude its new top,
+Each key adds its own step (or fills in the pick it started from). After the last step, its dots show its result: after an Extrude its new top,
 still picked, so E then S then E again works as in Blender. Picking never changes the mesh;
 only a key or a + button does.
 
@@ -76,7 +83,8 @@ only a key or a + button does.
 mode, pick, tx..sz, soft, direction, distance, inset, end_scale, cuts, position, sharpness). Name
 faces first with Select (Facing +Y for a top) and pick them by group name, then chain
 'extruded'. The readout says how many steps ran and which were skipped (a pick that names no
-group). See docs/modelling.md, Edit Mesh.
+group). Writing the list again replaces it; click Apply (the button `apply`) to put it into the mesh
+and write the next edits. See docs/modelling.md, Edit Mesh.
 
 **Picks survive edits above them.** A pick is kept as numbers ('points 3 7', 'faces 12-15'),
 and with it the mesh's size and where the picked elements were. When a step above changes the
@@ -87,15 +95,18 @@ as they are.
 
 from __future__ import annotations
 
+import base64
 import importlib.util
+import os
 import sys
+import tempfile
 import weakref
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
-from pxr import Gf, UsdGeom
+from pxr import Gf, Sdf, Usd, UsdGeom
 from scipy.spatial import cKDTree
 
 from usd_chunks import chunk, chunk_cook
@@ -116,6 +127,10 @@ _move = _load("_edit_mesh_move_points", "move_points.py")
 _cut = _load("_edit_mesh_loop_cut", "loop_cut.py")
 
 LIST = "steps"
+#: The mesh with every edit before the steps in it, as text (_pack). Empty until the first is applied.
+LATEST = "latest_mesh"
+#: Off: a new step puts the ones before it into the mesh. On: they all stay, replayed on each cook.
+KEEP = "keep_steps"
 OPS = ["Move", "Extrude", "Delete", "Loop Cut", "Rip", "Rip Fill", "Fill", "Merge", "Circle", "Crease"]
 #: The edge group a Loop Cut step leaves: its new edges.
 LOOP_GROUP = "loop_cut"
@@ -644,9 +659,199 @@ class Replay:
     notes: list             # per step, what it did or why it did not
 
 
+# -- the latest mesh -------------------------------------------------------------------
+
+
+@dataclass
+class Latest(mesh_edit.MeshIn):
+    """The mesh the node holds: what every edit applied so far has made."""
+
+    above: object = None     # the mesh above the node, which the first edit was made on
+    source: str = ""         # that mesh's tag then
+    tag: str = ""            # this mesh's own, to tell one applied edit from the next
+
+    @property
+    def outdated(self):
+        return self.source != _tag(self.above)
+
+
+# The mesh last unpacked, {id(chunk): (text, path, prim's stage, topology, points)}.
+_UNPACKED: dict = {}
+
+
+def _tag(mesh):
+    """A mesh's shape as a short tag."""
+    tag = 0
+    for values, kind in ((mesh.topo.counts, np.int32), (mesh.topo.indices, np.int32), (mesh.points, np.float32)):
+        tag = zlib.crc32(np.ascontiguousarray(values, dtype=kind).tobytes(), tag)
+    return f"{tag:08x}"
+
+
+def _pack(mesh, result):
+    """The mesh after the steps as text: its path, the tag of the mesh it began as, and a crate file.
+
+    All that hangs off its points and faces is in it: primvars, groups, holes, creases, normals.
+    What does not (its transform, its material) keeps coming from above.
+    """
+    edit = _whole_edit(mesh, result)
+    stage = Usd.Stage.CreateInMemory()
+    prim = UsdGeom.Mesh.Define(stage, mesh.path).GetPrim()
+    mesh_edit.author_edit(stage, mesh, edit)
+    source = UsdGeom.Mesh(mesh.prim)
+    UsdGeom.Mesh(prim).SetNormalsInterpolation(source.GetNormalsInterpolation())
+    api = UsdGeom.PrimvarsAPI(mesh.prim)
+    for attr in prim.GetAuthoredAttributes():
+        value = attr.Get(Usd.TimeCode.EarliestTime())
+        if value is None:      # blocked over the mesh above: here there is nothing to block
+            prim.RemoveProperty(attr.GetName())
+            continue
+        if attr.GetTimeSamples():      # one sample, which is no animation
+            attr.Clear()
+            attr.Set(value)
+        was = api.GetPrimvar(attr.GetName()[len("primvars:"):]) if attr.GetName().startswith("primvars:") else None
+        if was and was.GetElementSize() > 1 and not attr.HasAuthoredMetadata("elementSize") \
+                and len(_values_of(was)) != _count(mesh, was.GetInterpolation()):
+            attr.SetMetadata("elementSize", was.GetElementSize())
+    fd, file = tempfile.mkstemp(suffix=".usdc")
+    os.close(fd)
+    try:
+        stage.GetRootLayer().Export(file)
+        with open(file, "rb") as f:
+            data = f.read()
+    finally:
+        os.remove(file)
+    source = mesh.source if isinstance(mesh, Latest) else _tag(mesh)
+    return f"{mesh.path} {source} {base64.b64encode(zlib.compress(data, 6)).decode('ascii')}"
+
+
+def _values_of(primvar):
+    value = mesh_edit._primvar_value(primvar)
+    return value if value is not None else ()
+
+
+def _count(mesh, interpolation):
+    topo = mesh.topo
+    return {UsdGeom.Tokens.uniform: topo.n_faces, UsdGeom.Tokens.faceVarying: topo.n_corners}.get(
+        interpolation, topo.n_points)
+
+
+def _whole_edit(mesh, result):
+    """The steps as one Edit, with the groups and creases they leave: one that changes nothing when none did."""
+    edit = result.edit if result.edit is not None else mesh_edit.identity_edit(mesh)
+    edit.groups = dict(result.states[-1].groups)
+    edit.creases = result.states[-1].creases
+    return edit
+
+
+def _unpack(node, text, above):
+    """The held mesh, as if it stood where the mesh above stands."""
+    held = _UNPACKED.get(id(node))
+    if held is None or held[0] != text or held[1] != above.path:
+        path, source, data = text.split(" ", 2)
+        fd, file = tempfile.mkstemp(suffix=".usdc")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(zlib.decompress(base64.b64decode(data)))
+            stored = Sdf.Layer.OpenAsAnonymous(file)
+        finally:
+            os.remove(file)
+        stage = Usd.Stage.CreateInMemory()
+        root = stage.GetRootLayer()
+        if above.path.GetParentPath() != Sdf.Path.absoluteRootPath:
+            Sdf.CreatePrimInLayer(root, above.path.GetParentPath())
+        Sdf.CopySpec(stored, path, root, above.path)
+        if len(_UNPACKED) > 64:
+            _UNPACKED.clear()
+        held = _UNPACKED[id(node)] = (text, above.path, stage, source, f"{zlib.crc32(text.encode()):08x}")
+    _text, path, stage, source, tag = held
+    mesh = mesh_edit.read_mesh(stage.GetPrimAtPath(path))
+    return Latest(mesh.prim, mesh.topo, mesh.points, [], stage, above=above, source=source, tag=tag)
+
+
+def _source_mesh(node):
+    """(the mesh the steps work on, why there is none): the one the node holds, or the one above."""
+    upstream, meshes = mesh_edit.upstream_meshes(node)
+    if not meshes:
+        return None, "pick a mesh"
+    above, text = meshes[0], node.get_param(LATEST).value or ""
+    if not text:
+        return above, ""
+    path = text.split(" ", 1)[0]
+    if path != str(above.path) and upstream.GetPrimAtPath(path):
+        # Another mesh picked, not the same one renamed: this shape is not written over it.
+        return None, (f"this holds the edited {path}: pick it again, use a new Edit Mesh for {above.path}, "
+                      "or press Start Over")
+    try:
+        return _unpack(node, text, above), ""
+    except Exception as exc:  # noqa: BLE001 - a file cut off or written by hand: say so, never guess
+        return None, f"the mesh this holds can't be read ({exc}): undo, or press Start Over"
+
+
 def _first_mesh(node):
-    _upstream, meshes = mesh_edit.upstream_meshes(node)
-    return meshes[0] if meshes else None
+    return _source_mesh(node)[0]
+
+
+def _apply_steps(node):
+    """Put the steps into the mesh the node holds, and leave none. False when they can't be: an
+    animated mesh, which has a shape at each time, keeps its steps."""
+    rows = _rows(node)
+    if not rows.size:
+        return True
+    mesh = _first_mesh(node)
+    if mesh is None or mesh.times:
+        return False
+    result = replay(node, mesh)
+    key = _KEY.get(id(node))
+    if key is not None and "applied" not in key:      # a key drag that is dropped puts them back
+        key["applied"] = (node.get_param(LATEST).value, [_row(node, i) for i in range(rows.size)])
+    if any(not _is_selection(_row(node, i)) for i in range(rows.size)):
+        node.get_param(LATEST).value = _pack(mesh, result)
+    rows.size = 0
+    return True
+
+
+def _add_step(node):
+    """A new last step, all at its defaults: its number. Unless Keep Steps is on, the steps before it
+    are put into the mesh first, so the node holds the latest mesh and the one edit in work."""
+    rows = _rows(node)
+    if not node.get_param(KEEP).value:
+        _apply_steps(node)
+    rows.size = rows.size + 1
+    j = rows.size - 1
+    for param in rows.proxy_params[j].get_my_params():
+        if param.value != param.default_value:
+            param.value = param.default_value
+    return j
+
+
+def _cover(stage, mesh):
+    """Keep what hangs off the elements of the mesh above from showing through the held one's.
+
+    The node writes over that mesh. A primvar, group or crease the edits took away, or one added
+    above since, has values for other points and faces: blocked, or emptied.
+    """
+    above, layer = mesh.above.prim, stage.GetEditTarget().GetLayer()
+    prim = stage.OverridePrim(mesh.path)
+    colour = mesh_edit.colour_before_highlight(above)
+    if colour is not None and len(colour[0]) and colour[1] == UsdGeom.Tokens.constant \
+            and not layer.GetAttributeAtPath(mesh.path.AppendProperty("primvars:displayColor")):
+        mesh_edit._restore_colour(above, prim)
+    api = UsdGeom.PrimvarsAPI(above)
+    for attr in above.GetAuthoredAttributes():
+        name = attr.GetName()
+        if name.startswith("primvars:"):
+            primvar = api.GetPrimvar(name[len("primvars:"):].removesuffix(":indices"))
+            per_element = bool(primvar) and primvar.GetInterpolation() != UsdGeom.Tokens.constant
+        else:
+            per_element = (name in ("normals", "holeIndices", *mesh_edit._STALE_TOPOLOGY_ATTRS, *mesh_edit._CREASE_ATTRS)
+                           or name.startswith(mesh_edit.EDGE_GROUP_PREFIX))
+        if per_element and attr.HasAuthoredValue() and not layer.GetAttributeAtPath(mesh.path.AppendProperty(name)):
+            prim.CreateAttribute(name, attr.GetTypeName()).Block()
+    gone = {name: mesh_edit.Group(group.element, group.indices[:0], group.family)
+            for name, group in mesh.above.groups.items()
+            if name not in mesh.groups and group.element != mesh_edit.EDGE
+            and not layer.GetPrimAtPath(mesh.path.AppendChild(name))}
+    mesh_edit.write_groups(stage, mesh.path, gone, mesh.topo)
 
 
 def replay(node, mesh=None):
@@ -662,7 +867,7 @@ def replay(node, mesh=None):
     groups = tuple(sorted((name, group.element, zlib.crc32(np.ascontiguousarray(group.indices).tobytes()))
                           for name, group in mesh.groups.items()))
     base = (str(mesh.path), zlib.crc32(np.ascontiguousarray(mesh.points).tobytes()),
-            mesh.topo.n_points, mesh.topo.n_faces, groups)
+            mesh.topo.n_points, mesh.topo.n_faces, groups, getattr(mesh, "tag", ""))
     cached = _REPLAYS.get(id(node))
     same = 0
     if cached is not None and cached[0] == base:
@@ -693,7 +898,7 @@ def replay(node, mesh=None):
                 # The faces it made, so a step that made far more than meant (loops in every
                 # stretch, an extrude of every face) is found at its row.
                 said.append(f"{before} -> {state.topo.n_faces} faces"
-                            + (" (grew x%d)" % (state.topo.n_faces // max(before, 1))
+                            + (f" (grew x{state.topo.n_faces // max(before, 1)})"
                                if state.topo.n_faces >= GREW * max(before, 1) and state.topo.n_faces > 200 else ""))
         states.append(state)
         totals.append(total)
@@ -749,8 +954,10 @@ _NOTABLE = ("skipped", "nothing picked", "re-found", "grew x")
 GREW = 4
 
 
-def _readout(notes) -> str:
+def _readout(notes, held=None) -> str:
     """The readout, short: how many steps, the ones that went wrong, and the last one."""
+    if not notes and held is not None:
+        return f"the latest mesh, {held.topo.n_faces} faces; no edit in work"
     if not notes:
         return "no steps: add one"
     shown = [n for n in notes[:-1] if any(word in n for word in _NOTABLE)] + [notes[-1]]
@@ -776,22 +983,27 @@ def _relabel(owner, notice, sender):
 def execute(node: chunk.Chunk) -> None:
     _label_rows(node)
     readout = node.get_param("readout")
-    mesh = _first_mesh(node)
+    mesh, missing = _source_mesh(node)
     if mesh is None:
         _REPLAYS.pop(id(node), None)
-        readout.value = "pick a mesh"
+        readout.value = missing
         return
+    held = mesh if isinstance(mesh, Latest) else None
     result = replay(node, mesh)
     after = ""
-    if result.edit is not None:
-        edit = result.edit
-        edit.groups = dict(result.states[-1].groups)
-        edit.creases = result.states[-1].creases
+    if result.edit is not None or held is not None:
+        edit = _whole_edit(mesh, result)
         mesh_edit.author_edit(node.get_stage(), mesh, edit)
+        if held is not None:
+            _cover(node.get_stage(), held)
         if edit.creases is not None and (edit.creases > 0).any() and _scheme(mesh) == "none":
             after = ("; the creases sharpen under a Smooth Subdivide below this (or a catmullClark "
                      "subdivisionScheme); drawn as it is, the mesh shows them not at all")
-    readout.value = _readout(result.notes) + after
+    if held is not None and held.outdated:
+        after += "; the mesh above has changed since the first edit, and that isn't in here: Start Over begins from it"
+    if mesh.times and result.notes and not node.get_param(KEEP).value:
+        after += "; the mesh is animated, so the steps are kept"
+    readout.value = _readout(result.notes, held) + after
 
 
 # -- the viewport -----------------------------------------------------------------------
@@ -1023,13 +1235,12 @@ def _pick_after(node, i, shown, text):
     # A click on nothing lets go of what the step left picked: a pick of nothing after it.
     picked = _pick_words(after, element, ids) if ids else ""
     with chunk.change_block():
-        rows = _rows(node)
-        j = rows.size
-        rows.size = j + 1
+        at = _at_text(after, element, ids, picked) if ids else ""
+        j = _add_step(node)
         _cell(node, "op", j).value = "Move"
         _cell(node, "mode", j).value = _MODE_OF[element]
         _cell(node, "pick", j).value = picked
-        _cell(node, "at", j).value = _at_text(after, element, ids, picked) if ids else ""
+        _cell(node, "at", j).value = at
         node.get_param("active").value = -1
     return True
 
@@ -1189,9 +1400,8 @@ def _new_step(node, op, carried):
     rows = _rows(node)
     j = rows.size
     if j and _is_empty_pick(_row(node, j - 1)):
-        j -= 1
-        rows.size = j
-    rows.size = j + 1
+        rows.size = j - 1
+    j = _add_step(node)
     _KEY[id(node)]["added"] = True
     cells = {"op": op}
     if carried is not None:
@@ -1254,9 +1464,9 @@ def _delete_pick(node, i, op="Delete"):
         if carried is None:
             return
         text, at, element = carried[:3]
-        rows.size = last + 2
+        j = _add_step(node)
         for name, value in (("op", op), ("mode", _MODE_OF[element]), ("pick", text), ("at", at)):
-            _cell(node, name, last + 1).value = value
+            _cell(node, name, j).value = value
     node.get_param("active").value = -1
 
 
@@ -1280,8 +1490,7 @@ def _switch_mode(node, i, element):
     if not _is_selection(row):
         if row["op"] == "Loop Cut" and not (row["pick"] or "").strip():
             return      # waiting for its edge: always an edge
-        rows.size = last + 2
-        last += 1
+        last = _add_step(node)
         _cell(node, "op", last).value = "Move"
     for name, value in (("mode", _MODE_OF[element]), ("pick", picked), ("at", at)):
         _cell(node, name, last).value = value
@@ -1428,6 +1637,12 @@ def gizmo_key_done(node, gizmo, key, accepted):
             rows = _rows(node)
             if rows.size == state["row"] + 1:
                 rows.size = state["row"]
+            if "applied" in state:      # the steps it put into the mesh are steps again
+                node.get_param(LATEST).value, was = state["applied"]
+                rows.size = len(was)
+                for i, row in enumerate(was):
+                    for name, value in row.items():
+                        _cell(node, name, i).value = value
         else:
             for name, value in state["saved"].items():
                 _cell(node, name, state["row"]).value = value
@@ -1455,9 +1670,9 @@ def _adder(op):
                 carried = _carried(owner, last)
                 if carried is not None:
                     text, at, element = carried[:3]
-                    rows.size = last + 2
+                    j = _add_step(owner)
                     for name, value in (("op", op), ("mode", _MODE_OF[element]), ("pick", text), ("at", at)):
-                        _cell(owner, name, last + 1).value = value
+                        _cell(owner, name, j).value = value
                     owner.get_param("active").value = -1
                     return
             # Nothing picked to act on: a pick step (for these, press the button again once
@@ -1465,8 +1680,8 @@ def _adder(op):
             # what they do. A last step that picks nothing is taken over.
             if last >= 0 and _is_empty_pick(_row(owner, last)):
                 rows.size = last
-            rows.size = rows.size + 1
-            _cell(owner, "op", rows.size - 1).value = "Move" if op in _ON_PICK else op
+            j = _add_step(owner)
+            _cell(owner, "op", j).value = "Move" if op in _ON_PICK else op
             owner.get_param("active").value = -1
     add.__name__ = f"_add_{op.lower().replace(' ', '_')}"
     return add
@@ -1481,6 +1696,30 @@ def _remove_last(owner, notice, sender):
         rows.size = rows.size - 1
 
 
+def _apply(owner, notice, sender):
+    """Apply: the steps go into the mesh, and what the last one left picked stays picked."""
+    rows = _rows(owner)
+    if not rows.size:
+        return
+    chunk_cook.pull(owner)      # a script's rows, not cooked yet
+    carried = _carried(owner, rows.size - 1)
+    with chunk.change_block():
+        if not _apply_steps(owner):
+            return
+        j = _add_step(owner)
+        if carried is not None:
+            text, at, element = carried[:3]
+            for name, value in (("mode", _MODE_OF[element]), ("pick", text), ("at", at)):
+                _cell(owner, name, j).value = value
+        owner.get_param("active").value = -1
+
+
+def _start_over(owner, notice, sender):
+    with chunk.change_block():
+        _rows(owner).size = 0
+        owner.get_param(LATEST).value = ""
+
+
 _LABELED = chunk.ChunkFlags.ParamFlags.LABELED
 
 
@@ -1488,9 +1727,15 @@ def main():
     chunk_api = chunk.Chunk("Edit Mesh")
     buttons = {op: chunk.Button(f"add_{op.lower().replace(' ', '_')}", f"+ {op}") for op in OPS}
     remove = chunk.Button("remove_last", "Remove Last")
+    apply = chunk.Button("apply", "Apply", tooltip="Put the steps into the mesh now. The next edit does it by itself,\n"
+                                                   "unless Keep Steps is on.")
+    start_over = chunk.Button("start_over", "Start Over", tooltip="Drop every edit and begin again from the mesh above.")
+    latest = chunk.LineEdit(LATEST, "Latest Mesh", tooltip="The mesh with every edit applied so far.")
+    latest.set_state(chunk.ChunkFlags.State.HIDDEN)
     # Each step folds to one line (FOLD_ROWS, where this usd_chunks has it): a model is dozens of steps.
     fold = getattr(chunk.ChunkFlags.GroupFlags, "FOLD_ROWS", chunk.ChunkFlags.GroupFlags.NONE)
-    steps = chunk.ListGroup(LIST, "Steps", tooltip="One edit per row, done in order on what the rows above left.",
+    steps = chunk.ListGroup(LIST, "Steps", tooltip="The edit in work. The next one puts it into the mesh, unless Keep Steps\n"
+                                    "is on: then every edit stays a row, done in order on each cook.",
                             flags=chunk.ChunkFlags.GroupFlags.LABELED | chunk.ChunkFlags.GroupFlags.FRAMED
                             | chunk.ChunkFlags.GroupFlags.LIST | chunk.ChunkFlags.GroupFlags.COLLAPSABLE
                             | fold)
@@ -1545,12 +1790,20 @@ def main():
                      flags=_LABELED, tooltip="The step the viewport shows and edits. -1: the last one."),
         # "_": help for a person at the node, not a readout: agents reading the status skip _-names.
         chunk.Label("_shortcuts", "", default_value=SHORTCUTS),
-        *buttons.values(), remove, steps,
+        *buttons.values(), remove, apply, start_over,
+        chunk.Checkbox(KEEP, "Keep Steps", default_value=False,
+                       tooltip="Off: the node holds the latest mesh and only the edit in work. Undo takes edits back.\n"
+                               "On: every edit stays a step, done again on each cook, so a change above comes\n"
+                               "through. Pick by group name then: numbers land on other points once a step\n"
+                               "above them changes the mesh."),
+        steps, latest,
         chunk.Label("readout", "", default_value=""),
     ])
     for op, button in buttons.items():
         chunk_api.add_callback(_ADD[op], sender=button)
     chunk_api.add_callback(_remove_last, sender=remove)
+    chunk_api.add_callback(_apply, sender=apply)
+    chunk_api.add_callback(_start_over, sender=start_over)
     # The rows' headers follow their steps as they load and change, not only when it cooks.
     chunk_api.add_callback(_relabel, sender=steps, notice_alias=chunk.ChunkNoticeAlias.GROUP_CHANGED)
     chunk_api.add_callback(_drag_started, notice_alias=chunk.ChunkNoticeAlias.GIZMO_START)
@@ -1565,17 +1818,22 @@ def config():
         icon="move",
         requirements=["numpy>=2,<3", "scipy>=1.11,<2"],
         description="""
-        Box modelling as in Blender's edit mode, as a stack of steps: move, extrude, delete,
-        loop cut. Model any shape no chunk makes from a Cube: a stool, a bottle, a
-        banana. Over the dots, E extrudes, S scales, G moves, R rotates, X deletes, 1/2/3 pick points/edges/faces, L loop-cuts
-        (slide, click); X/Y/Z lock a running drag to an axis.
+        Box modelling as in Blender's edit mode, on the latest mesh: move, extrude, loop cut.
+
+        Model any shape no chunk makes from a Cube: a stool, a bottle, a banana. The node holds
+        the mesh as it is now; Steps is the edit in work. Over the dots, E extrudes, S scales,
+        G moves, R rotates, X deletes, 1/2/3 pick points/edges/faces, L loop-cuts (slide,
+        click); X/Y/Z lock a running drag to an axis.
 
         Agents and scripts write the steps as rows: steps=[{"op": "Extrude", "pick": "top",
         "distance": 0.3, "end_scale": 0.6}, {"op": "Extrude", "pick": "extruded", ...}].
         Name faces first with Select (Facing) and pick them by group name.
 
         Each row of Steps is one edit, done in order on what the rows above left, so an
-        extrude's new faces ('extruded', 'extrude_sides') are there for the next step. Add
+        extrude's new faces ('extruded', 'extrude_sides') are there for the next step. In the
+        viewport a new edit puts the ones before it into the mesh; undo takes them back. From a
+        script press Apply for that, then write the next steps: one node for a whole model. Keep
+        Steps keeps every edit as a row, for a model whose first mesh will still change. Add
         steps with the + buttons. Each step picks Points, Edges or Faces (its Mode; Auto:
         faces for Extrude and Delete). In the viewport the step being edited (Edit Step, -1
         the last) shows its mesh as dots on points, edge middles or face middles: click to
