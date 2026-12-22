@@ -457,7 +457,7 @@ def _top_y(scene):
 @needs_keys
 def test_the_dots_answer_e_s_g_r_x_v_l_and_1_2_3(scene):
     node = _picked_top(scene)
-    assert chunk_gizmo.handle_keys(node, "pick_0") == ["E", "S", "G", "R", "X", "V", "L", "1", "2", "3"]
+    assert chunk_gizmo.handle_keys(node, "pick_0") == ["E", "S", "G", "R", "X", "V", "F", "L", "1", "2", "3"]
 
 
 @needs_keys
@@ -928,3 +928,142 @@ def test_a_step_on_an_empty_group_names_it_and_a_step_that_multiplies_faces_is_c
     readout = node.get_param("readout").value
     assert "0 Extrude: nothing picked: 'seam' is empty" in readout, readout
     assert "6 -> 246 faces (grew x41)" in readout, readout
+
+
+def _grid_edit(scene, steps, cuts=4):
+    """A flat top of a cube cut into a grid (cuts + 1 squares each way), and an Edit Mesh on it."""
+    cube = scene.add("mesh", mesh_type="cube", prim_path="/cube")
+    node = scene.add("loop_cut", cube, prim_path="/cube", along="X", cuts=cuts)
+    node = scene.add("loop_cut", node, prim_path="/cube", along="Z", cuts=cuts)
+    before = _mesh(scene.get_stage())
+    edit = scene.add("edit_mesh", node, prim_path="/cube")
+    _set_steps(edit, steps(before[0]))
+    return before, edit
+
+
+def _closed_and_wound(counts, indices):
+    """Every edge once each way: closed, two faces an edge, all facing the same way."""
+    seen, at = [], 0
+    for n in counts:
+        ids = indices[at:at + n]
+        seen += [(a, b) for a, b in zip(ids, ids[1:] + ids[:1])]
+        at += n
+    return len(seen) == len(set(seen)) and all((b, a) in set(seen) for a, b in seen)
+
+
+def _row_of(points, z, x0, x1):
+    return "points " + " ".join(str(k) for k, p in enumerate(points)
+                                if p[1] > 0.99 and abs(p[2] - z) < 1e-6 and x0 - 1e-6 <= p[0] <= x1 + 1e-6)
+
+
+def test_rip_fill_puts_a_line_in_the_middle_of_a_face_grid_and_keeps_it_all_quads(scene):
+    # Three edges in a row on the top, ending inside it: two inner points open, the ends stay.
+    (points, counts, _i), node = _grid_edit(scene, lambda p: [
+        {"op": "Rip Fill", "mode": "Points", "pick": _row_of(p, 0.1, -0.3, 0.3), "distance": 0.04}])
+    after, counts2, indices2 = _mesh(scene.get_stage())
+    assert set(counts2) == {4} and _closed_and_wound(counts2, indices2) and _pieces(counts2, indices2) == 1
+    assert len(counts2) == len(counts) + 4                 # two for the middle edge, one closing each end
+    assert len(after) == len(points) + 4                   # each inner point: two sides and the line, for one
+    top = [p for p in after if p[1] > 0.99 and abs(abs(p[0]) - 0.1) < 1e-6]
+    zs = sorted({round(p[2], 4) for p in top})
+    assert 0.08 in zs and 0.1 in zs and 0.12 in zs         # 0.04 wide, the new line where the edges were
+    assert "opened 3 edges" in node.get_param("readout").value
+
+
+def test_the_new_line_is_a_group_the_next_step_moves(scene):
+    _before, _node = _grid_edit(scene, lambda p: [
+        {"op": "Rip Fill", "mode": "Points", "pick": _row_of(p, 0.1, -0.3, 0.3), "distance": 0.04},
+        {"op": "Move", "mode": "Points", "pick": "rip_line", "ty": -0.05}])
+    after, _c, _i = _mesh(scene.get_stage())
+    low = [p for p in after if 0.9 < p[1] < 0.99]
+    assert len(low) == 2 and all(abs(p[2] - 0.1) < 1e-6 for p in low)
+
+
+def test_rip_fill_round_faces_is_a_closed_ring(scene):
+    def steps(p):
+        return [{"op": "Rip Fill", "mode": "Points", "distance": 0.02,
+                 "pick": "points " + " ".join(str(k) for k, q in enumerate(p) if q[1] > 0.99
+                                              and max(abs(q[0]), abs(q[2])) < 0.11)}]
+    (_p, counts, _i), _node = _grid_edit(scene, steps)
+    _after, counts2, indices2 = _mesh(scene.get_stage())
+    assert set(counts2) == {4} and _closed_and_wound(counts2, indices2)
+    assert len(counts2) == len(counts) + 8                 # four edges round one square, two rows each
+
+
+def test_rip_fill_never_opens_past_the_faces_beside_it(scene):
+    _before, _node = _grid_edit(scene, lambda p: [
+        {"op": "Rip Fill", "mode": "Points", "pick": _row_of(p, 0.1, -0.3, 0.3), "distance": 5.0}])
+    after, counts, indices = _mesh(scene.get_stage())
+    zs = [p[2] for p in after if p[1] > 0.99 and abs(p[0] - 0.1) < 1e-6]
+    assert len(set(round(z, 5) for z in zs)) == len(zs)    # no two points of the column fall together
+    assert _closed_and_wound(counts, indices)
+
+
+def test_rip_fill_carries_the_uvs(scene):
+    _before, _node = _grid_edit(scene, lambda p: [
+        {"op": "Rip Fill", "mode": "Points", "pick": _row_of(p, 0.1, -0.3, 0.3), "distance": 0.04}])
+    mesh = UsdGeom.Mesh(scene.get_stage().GetPrimAtPath("/cube"))
+    st = UsdGeom.PrimvarsAPI(mesh).GetPrimvar("st")
+    if st and st.HasValue():
+        assert len(st.ComputeFlattened()) == sum(mesh.GetFaceVertexCountsAttr().Get())
+
+
+def test_rip_fill_of_one_edge_inside_the_mesh_says_nothing_opened(scene):
+    (_p, counts, _i), node = _grid_edit(scene, lambda p: [
+        {"op": "Rip Fill", "mode": "Points", "pick": _row_of(p, 0.1, -0.1, 0.1), "distance": 0.04}])
+    assert "nothing opened" in node.get_param("readout").value
+    assert len(_mesh(scene.get_stage())[1]) == len(counts)
+
+
+def test_fill_closes_the_hole_a_deleted_face_left(scene):
+    _node = _edit(scene, [{"op": "Delete", "pick": "faces 0"}])
+    points, counts, indices = _mesh(scene.get_stage())
+    seen = [(a, b) for k in range(5) for a, b in zip(indices[4 * k:4 * k + 4], indices[4 * k + 1:4 * k + 4] + [indices[4 * k]])]
+    rim = " ".join(str(k) for k in sorted({p for a, b in seen if (b, a) not in seen for p in (a, b)}))
+    _set_steps(_node, [{"op": "Delete", "pick": "faces 0"}, {"op": "Fill", "mode": "Points", "pick": f"points {rim}"}])
+    _after, counts2, indices2 = _mesh(scene.get_stage())
+    assert counts2 == [4] * 6 and _closed_and_wound(counts2, indices2)
+    assert "with 1 face" in _node.get_param("readout").value
+
+
+def test_fill_closes_a_big_hole_with_quads(scene):
+    # Nine squares taken out of the top: a hole of twelve points, closed with five quads.
+    def steps(p):
+        middle = "points " + " ".join(str(k) for k, q in enumerate(p) if q[1] > 0.99 and max(abs(q[0]), abs(q[2])) < 0.11)
+        rim = "points " + " ".join(str(k) for k, q in enumerate(p) if q[1] > 0.99 and abs(max(abs(q[0]), abs(q[2])) - 0.3) < 1e-6)
+        return [{"op": "Delete", "mode": "Points", "pick": middle}, {"op": "Fill", "mode": "Points", "pick": rim}]
+    (points, counts, _i), node = _grid_edit(scene, steps)
+    # The delete renumbers the points: pick the rim again on what it left.
+    _set_steps(node, steps(points)[:1])
+    left = _mesh(scene.get_stage())[0]
+    _set_steps(node, [steps(points)[0], steps(left)[1]])
+    _after, counts2, indices2 = _mesh(scene.get_stage())
+    assert set(counts2) == {4} and len(counts2) == len(counts) - 9 + 5 and _closed_and_wound(counts2, indices2)
+
+
+def test_fill_of_two_open_edges_makes_a_quad_between_them(scene):
+    plane = scene.add("mesh", mesh_type="cube", prim_path="/cube")
+    node = scene.add("edit_mesh", plane, prim_path="/cube")
+    face = _top_face(scene)
+    points, counts, indices = _mesh(scene.get_stage())
+    a, b, c, d = indices[4 * face:4 * face + 4]
+    _set_steps(node, [{"op": "Delete", "pick": f"faces {face}"}])
+    # Two opposite sides of the hole, picked as edges.
+    _set_steps(node, [{"op": "Delete", "pick": f"faces {face}"},
+                      {"op": "Fill", "mode": "Edges", "pick": f"edges {min(a, b)}/{max(a, b)} {min(c, d)}/{max(c, d)}"}])
+    _p, counts2, indices2 = _mesh(scene.get_stage())
+    assert counts2 == [4] * 6 and _closed_and_wound(counts2, indices2)
+
+
+def test_fill_says_when_nothing_is_open(scene):
+    node = _edit(scene, [{"op": "Fill", "mode": "Points", "pick": "points 0 1 2 3"}])
+    assert "nothing open to fill" in node.get_param("readout").value
+    assert len(_mesh(scene.get_stage())[1]) == 6
+
+
+def test_f_fills_the_pick(scene):
+    node = _edit(scene, [{"op": "Delete", "pick": "faces 0"}, {"op": "Move", "mode": "Points", "pick": "*"}])
+    _edit_mesh_module().gizmo_key(node, "pick_1", "F")
+    assert _ops(node) == ["Delete", "Fill"]
+    _p, counts, indices = _mesh(scene.get_stage())
+    assert counts == [4] * 6 and _closed_and_wound(counts, indices)

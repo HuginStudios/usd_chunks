@@ -1078,6 +1078,201 @@ def rip_edges(mesh, edges):
     )
 
 
+def rip_fill(mesh, edges, width):
+    """An Edit with the mesh opened along the picked edges and the gap filled: Blender's Rip Fill.
+
+    Each side of a picked edge slides `width` / 2 back along the edges running away from it (at
+    most 45% of them), and the gap is filled with two rows of quads that meet on a new line
+    where the edge was. So a line gets edges of its own right there, with no loop cut through
+    the rest of the mesh. Where a run of edges ends inside the mesh one quad closes both
+    sides, so an all-quad mesh stays one. The points of the new line are the group 'rip_line',
+    the filled faces 'rip_fill'. None when nothing opens (a single edge inside the mesh).
+    """
+    topo = mesh.topo
+    edges = np.asarray(edges, dtype=bool) & (topo.edge_face_count == 2)
+    torn = rip_edges(mesh, edges)
+    old_points, old_of = np.asarray(mesh.points, dtype=np.float64), torn.point_map.cols
+    split = np.bincount(old_of, minlength=topo.n_points) > 1
+    if not split.any():
+        return None
+    own = np.asarray(torn.indices)
+    corners_at = {}
+    for c in np.flatnonzero(split[topo.indices]):
+        corners_at.setdefault(int(own[c]), []).append(int(c))
+    point_src, point_w = [[int(k)] for k in old_of], [[1.0] for _ in old_of]
+    corner_src, corner_w = [[c] for c in range(topo.n_corners)], [[1.0] for _ in range(topo.n_corners)]
+    corners_of_face = {}
+    for new, corners in corners_at.items():
+        at = int(old_of[new])
+        # The way back from the line: along the edges that leave it on this side, or, where the
+        # side is one face's corner, towards that face's middle.
+        away = {}
+        for c in corners:
+            nxt, prv = int(topo.next_corner[c]), int(topo.prev_corner[c])
+            away[c] = [k for k, e in ((nxt, topo.corner_edge[c]), (prv, topo.corner_edge[prv])) if not edges[e]]
+        for c in corners:
+            if not any(away.values()):
+                f = int(topo.corner_face[c])
+                corners_of_face.setdefault(f, [int(k) for k in np.flatnonzero(topo.corner_face == f)])
+                away[c] = corners_of_face[f]
+        to = sorted({int(topo.indices[k]) for ks in away.values() for k in ks})
+        reach = float(np.linalg.norm(old_points[to].mean(axis=0) - old_points[at]))
+        t = min(0.5 * max(float(width), 0.0) / reach, 0.45) if reach > 1e-12 else 0.0
+        point_src[new], point_w[new] = [at, *to], [1.0 - t, *([t / len(to)] * len(to))]
+        for c in corners:
+            if away[c]:
+                corner_src[c], corner_w[c] = [c, *away[c]], [1.0 - t, *([t / len(away[c])] * len(away[c]))]
+    middle = np.full(topo.n_points, -1, dtype=np.int64)
+    line = np.flatnonzero(split)
+    middle[line] = len(old_of) + np.arange(len(line))
+    point_src += [[int(k)] for k in line]
+    point_w += [[1.0] for _ in line]
+    faces, face_src = [], []
+
+    def add(face, like):
+        """A filled face: (point, the corner its primvars come from, moved with it or as it was)."""
+        faces.append([p for p, _c, _moved in face])
+        face_src.append(int(topo.corner_face[like]))
+        for _p, c, moved in face:
+            corner_src.append(list(corner_src[c]) if moved else [c])
+            corner_w.append(list(corner_w[c]) if moved else [1.0])
+
+    for c in np.flatnonzero(edges[topo.corner_edge]):
+        c, twin = int(c), int(topo.twin[c])
+        if twin < c:
+            continue
+        c2, twin2 = int(topo.next_corner[c]), int(topo.next_corner[twin])
+        a, b = int(topo.indices[c]), int(topo.indices[c2])
+        near_a, near_b, far_b, far_a = ((int(own[k]), k, True) for k in (c, c2, twin, twin2))
+        if split[a] and split[b]:
+            add([near_b, near_a, (middle[a], c, False), (middle[b], c2, False)], c)
+            add([far_a, far_b, (middle[b], twin, False), (middle[a], twin2, False)], twin)
+        elif split[b]:
+            add([near_b, near_a, far_b, (middle[b], c2, False)], c)
+        elif split[a]:
+            add([far_a, far_b, near_a, (middle[a], c, False)], c)
+    points = Map.blend(point_src, point_w)
+    n_old = topo.n_faces
+    return Edit(
+        counts=np.concatenate([topo.counts, np.full(len(faces), 4, dtype=np.int64)]),
+        indices=np.concatenate([own, np.asarray(faces, dtype=np.int64).reshape(-1)]),
+        points=points.apply(old_points),
+        point_map=points,
+        corner_map=Map.blend(corner_src, corner_w),
+        face_src=np.concatenate([np.arange(n_old), np.asarray(face_src, dtype=np.int64)]),
+        born=np.concatenate([np.zeros(n_old, dtype=bool), np.ones(len(faces), dtype=bool)]),
+        groups={"rip_line": Group(POINT, middle[line]),
+                "rip_fill": Group(FACE, n_old + np.arange(len(faces)))},
+    )
+
+
+def _open_runs(topo, picked):
+    """The picked open edges as runs of points, each [points], closed or not, going the way a face
+    filling them goes: against the faces already there. Also the corner each point is taken from."""
+    corners = np.flatnonzero((topo.twin < 0) & picked[topo.corner_edge] & (topo.edge_face_count[topo.corner_edge] == 1))
+    ahead, like = {}, {}
+    for c in corners:
+        a, b = int(topo.indices[c]), int(topo.indices[topo.next_corner[c]])
+        ahead.setdefault(b, []).append(a)
+        like.setdefault(a, int(c))
+        like.setdefault(b, int(topo.next_corner[c]))
+    arrives = {b for ends in ahead.values() for b in ends}
+    runs = []
+    for start in [p for p in ahead if p not in arrives] + list(ahead):
+        if not ahead.get(start):
+            continue
+        run = [start]
+        while ahead.get(run[-1]):
+            run.append(ahead[run[-1]].pop())
+            if run[-1] == start:
+                break
+        closed = len(run) > 1 and run[-1] == start
+        runs.append((run[:-1] if closed else run, closed))
+    return runs, like
+
+
+def _ladder(ring, points, taken):
+    """A ring of points as quads across it (one triangle when their number is odd), over its
+    shortest rungs, none along an edge the mesh has already; None when there is no such way."""
+    n = len(ring)
+    if n < 5:
+        return [list(ring)]
+    best, best_cost = None, np.inf
+    for start in range(n):
+        r = ring[start:] + ring[:start]
+        rungs = [(r[k], r[n - 1 - k]) for k in range(1, (n - 1) // 2)]
+        if any(a == b or (a, b) in taken or (b, a) in taken for a, b in rungs):
+            continue
+        cost = sum(float(np.linalg.norm(points[a] - points[b])) for a, b in rungs)
+        if cost < best_cost - 1e-12:
+            best, best_cost = r, cost
+    if best is None:
+        return None
+    faces, lo, hi = [], 0, n - 1
+    while hi - lo >= 3:
+        faces.append([best[lo], best[lo + 1], best[hi - 1], best[hi]])
+        lo, hi = lo + 1, hi - 1
+    if hi - lo == 2:
+        faces.append([best[lo], best[lo + 1], best[hi]])
+    return faces
+
+
+def fill_open(mesh, edges):
+    """An Edit with faces over the picked open edges (bool per edge): Blender's F.
+
+    A closed hole is closed; runs of open edges are joined end to end, so two edges make a
+    quad and two edges in a corner a triangle. More than four points are filled with quads
+    across, not one many-sided face. The new faces are the group 'filled'.
+
+    Raises:
+        SelectionError: Nothing picked is open, or a face there would share a side wrongly.
+    """
+    topo = mesh.topo
+    runs, like = _open_runs(topo, np.asarray(edges, dtype=bool))
+    if not runs:
+        raise SelectionError("nothing open to fill: pick edges or points on an open border")
+    points = np.asarray(mesh.points, dtype=np.float64)
+    rings = [run for run, closed in runs if closed]
+    loose = [run for run, closed in runs if not closed]
+    if loose:
+        ring = loose.pop(0)
+        while loose:   # on to the run that starts nearest
+            k = min(range(len(loose)), key=lambda i: float(np.linalg.norm(points[loose[i][0]] - points[ring[-1]])))
+            ring = ring + loose.pop(k)
+        rings.append(ring)
+    ends = topo.indices[topo.next_corner]
+    taken = {(int(a), int(b)) for a, b in zip(topo.indices, ends)}
+    faces = []
+    for ring in rings:
+        if len(ring) < 3:
+            raise SelectionError("one edge is not enough to fill: pick two, or three points or more")
+        if len(set(ring)) != len(ring):
+            raise SelectionError("the pick touches itself: fill it in parts")
+        made = _ladder(ring, points, taken)
+        if made is None:
+            raise SelectionError("no way across without doubling an edge: fill it in parts")
+        for face in made:
+            for side in zip(face, face[1:] + face[:1]):
+                if side in taken:
+                    raise SelectionError("a face there would lie on one that is there already")
+                taken.add(side)
+        faces += made
+    source = np.array([like[p] for f in faces for p in f], dtype=np.int64)
+    counts = np.array([len(f) for f in faces], dtype=np.int64)
+    first = np.concatenate([[0], np.cumsum(counts)[:-1]])
+    n_old = topo.n_faces
+    return Edit(
+        counts=np.concatenate([topo.counts, counts]),
+        indices=np.concatenate([topo.indices, np.array([p for f in faces for p in f], dtype=np.int64)]),
+        points=points,
+        point_map=Map.take(np.arange(topo.n_points)),
+        corner_map=Map.take(np.concatenate([np.arange(topo.n_corners), source])),
+        face_src=np.concatenate([np.arange(n_old), topo.corner_face[source[first]]]),
+        born=np.concatenate([np.zeros(n_old, dtype=bool), np.ones(len(faces), dtype=bool)]),
+        groups={"filled": Group(FACE, n_old + np.arange(len(faces)))},
+    )
+
+
 def drop_unused_points(edit):
     """The edit without points no face uses, renumbered in order."""
     used = np.zeros(len(edit.points), dtype=bool)

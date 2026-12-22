@@ -29,6 +29,14 @@ Mode column.
     points): the faces on either side get their own copies of the points. Faces picked tear off
     along their border, as Blender's Y. A closed loop parts the mesh in two, so a parting line
     on a loop makes a top and bottom shell (Separate, Each Piece, then makes them prims).
+  - Rip Fill: Blender's Alt+V. The picked edges open by Distance, each side sliding back along the
+    mesh, and the gap is filled round a new line where they were. It makes edges right there,
+    with no loop cut through the rest: a fold in a palm, a lip, a wrinkle, a panel line. The
+    new line's points are the group 'rip_line' (then Move them in or out, or Crease them), the
+    new faces 'rip_fill'. Quads stay quads, at the ends of the line too.
+  - Fill: Blender's F. The picked open edges (or the open edges between picked points) get faces:
+    two edges a quad, a corner's two edges a triangle, a whole hole a ladder of quads across it.
+    The new faces are the group 'filled'.
   - Circle: LoopTools' Circle. The picked points (or the points of picked faces) go round onto a
     circle in their own plane, about their middle: the outer ring on the circle, inner rings on
     smaller ones in step. A 3 x 3 patch of quads becomes a round 12-sided patch, so a hole or a
@@ -49,7 +57,7 @@ mouse before the click. The dots and edges hide behind the step's own mesh (not 
 one further down) unless the viewport is in wireframe.
 
 **Keys, as Blender's**, over the dots: E extrudes the pick, S scales it, G moves it, R turns
-it, X deletes it (faces, or the faces a picked edge or point is on), V rips it, 1, 2, 3 switch to
+it, X deletes it (faces, or the faces a picked edge or point is on), V rips it, F fills it, 1, 2, 3 switch to
 picking points, edges or faces (the pick comes along), L starts a Loop Cut (hover an edge to see the loop, click to cut, slide it, click to settle;
 its new edges stay picked, the group 'loop_cut', so S then scales them). A click on nothing
 lets go of the pick. While E, S, G or R runs, the mouse
@@ -103,9 +111,11 @@ _move = _load("_edit_mesh_move_points", "move_points.py")
 _cut = _load("_edit_mesh_loop_cut", "loop_cut.py")
 
 LIST = "steps"
-OPS = ["Move", "Extrude", "Delete", "Loop Cut", "Rip", "Circle", "Crease"]
+OPS = ["Move", "Extrude", "Delete", "Loop Cut", "Rip", "Rip Fill", "Fill", "Circle", "Crease"]
 #: The edge group a Loop Cut step leaves: its new edges.
 LOOP_GROUP = "loop_cut"
+#: The new line a Rip Fill leaves, as points.
+LINE_GROUP = "rip_line"
 #: What a step picks, as Blender's select modes. Auto: faces for FACE_OPS, points for the rest.
 MODES = ["Auto", "Points", "Edges", "Faces"]
 _MODE_ELEMENT = {"Points": mesh_edit.POINT, "Edges": mesh_edit.EDGE, "Faces": mesh_edit.FACE}
@@ -464,6 +474,21 @@ def _step(state, row, notes):
         edit = mesh_edit.rip_edges(state, edges)
         notes.append(f"ripped {mesh_edit.describe(edges, mesh_edit.EDGE)}, "
                      f"{len(edit.points) - state.topo.n_points} points added")
+        return edit
+    if op == "Fill":
+        edges = _rip_edges(state.topo, mask, element)
+        edit = mesh_edit.fill_open(state, edges)
+        made = len(edit.groups["filled"].indices)
+        notes.append(f"filled {mesh_edit.describe(edges, mesh_edit.EDGE)} with {made} face{'' if made == 1 else 's'}")
+        return edit
+    if op == "Rip Fill":
+        edges = _rip_edges(state.topo, mask, element)
+        edit = mesh_edit.rip_fill(state, edges, abs(float(row["distance"]))) if edges.any() else None
+        if edit is None:
+            notes.append("nothing opened: pick a run of two or more edges (or neighbouring points), or faces' border")
+            return None
+        notes.append(f"opened {mesh_edit.describe(edges, mesh_edit.EDGE)} and filled them with "
+                     f"{len(edit.groups['rip_fill'].indices)} faces round a new line ('{LINE_GROUP}')")
         return edit
     if op == "Crease":
         edges = _rip_edges(state.topo, mask, element)
@@ -1004,12 +1029,14 @@ def gizmo_changed(node, gizmo, value):
 #: What the node says about the keys, under Edit Step (a _-named Label: shown, but not a readout).
 SHORTCUTS = ("Over the dots: click pick, Shift add, Ctrl toggle, C brush\n"
              "1 points  2 edges  3 faces\n"
-             "E extrude  S scale  G move  R rotate  X delete  L loop cut\n"
+             "E extrude  S scale  G move  R rotate  X delete  F fill  L loop cut\n"
              "X Y Z lock an axis  click/Enter keep  Esc cancel\n"
              "Wireframe view: dots behind show too")
 
 #: The keys the dots answer. X deletes the pick; X, Y and Z lock a running E, S, G or R to an axis.
-KEYS = ["E", "S", "G", "R", "X", "V", "L", "1", "2", "3"]
+KEYS = ["E", "S", "G", "R", "X", "V", "F", "L", "1", "2", "3"]
+#: The keys that turn the pick into a step at once, with no drag.
+_PICK_KEYS = {"X": "Delete", "V": "Rip", "F": "Fill"}
 #: 1, 2, 3 pick points, edges or faces from now on, as Blender's select modes.
 _MODE_KEYS = {"1": mesh_edit.POINT, "2": mesh_edit.EDGE, "3": mesh_edit.FACE}
 #: Not a key on the keyboard: the loop slide a Loop Cut's click starts (gizmo_key_after_pick).
@@ -1054,7 +1081,7 @@ def _carried(node, i):
         mask = _picked_mask(node, i, before)
         text, at = row["pick"], row["at"]
     else:
-        name = {"Extrude": "extruded", "Loop Cut": LOOP_GROUP}.get(row["op"])
+        name = {"Extrude": "extruded", "Loop Cut": LOOP_GROUP, "Rip Fill": LINE_GROUP, "Fill": "filled"}.get(row["op"])
         group = after.groups.get(name) if name else None
         if group is None:
             return None
@@ -1150,7 +1177,7 @@ def _axis_drag(node, j, key, middle):
 
 
 def _delete_pick(node, i, op="Delete"):
-    """X (or V for a Rip): delete what the last step leaves picked. A pick that moves nothing becomes the step."""
+    """X (or V for a Rip, F for a Fill): delete what the last step leaves picked. A pick that moves nothing becomes the step."""
     rows = _rows(node)
     last = rows.size - 1
     if i != last:
@@ -1246,7 +1273,7 @@ def gizmo_key(node, gizmo, key):
 
     E extrudes what the step leaves picked (a pick, an extrude's top), out along its normal;
     S scales it (an extrude's top by Extrude Scale); G moves it; R turns it round the line of
-    sight; X deletes it; V rips it; L starts a Loop Cut (hover an edge to see the loop, click to cut, then
+    sight; X deletes it; V rips it; F fills it; L starts a Loop Cut (hover an edge to see the loop, click to cut, then
     the loop slides with the mouse until a click; its new edges stay picked). X, Y, Z lock a
     running E, S, G or R to the mesh's axis. A Move that moves nothing is only a pick, so E, S, G and R take it
     over rather than add a step after it.
@@ -1261,10 +1288,10 @@ def gizmo_key(node, gizmo, key):
         return _saving(node, _axis_drag(node, running["row"], key, running["middle"]))
     if key not in (*KEYS, SLIDE) or i >= _rows(node).size:
         return None
-    if key in ("X", "V") or key in _MODE_KEYS:
+    if key in _PICK_KEYS or key in _MODE_KEYS:
         with chunk.change_block():
-            if key in ("X", "V"):
-                _delete_pick(node, i, "Delete" if key == "X" else "Rip")
+            if key in _PICK_KEYS:
+                _delete_pick(node, i, _PICK_KEYS[key])
             else:
                 _switch_mode(node, i, _MODE_KEYS[key])
         return None
@@ -1347,7 +1374,7 @@ def gizmo_key_done(node, gizmo, key, accepted):
 
 
 #: The buttons that act on what is picked, as their keys do: the rest start a step to pick on.
-_ON_PICK = ("Extrude", "Delete", "Rip")
+_ON_PICK = ("Extrude", "Delete", "Rip", "Rip Fill", "Fill")
 
 
 def _adder(op):
@@ -1424,7 +1451,8 @@ def main():
                            "X, Y, Z: along the mesh's own axis, by Distance (Blender's E then Z).\n"
                            "Free: placed by Translate, Rotate and Scale, with a transform handle."),
         chunk.Slider("distance", "Distance", default_value=0.1, min_value=-10.0, max_value=10.0,
-                     tooltip="Extrude: how far out (negative goes in, or back along the axis)."),
+                     tooltip="Extrude: how far out (negative goes in, or back along the axis).\n"
+                             "Rip Fill: how wide the picked edges open."),
         chunk.Slider("inset", "Inset", default_value=0.0, min_value=0.0, max_value=10.0,
                      tooltip="Extrude: how far the top's border shrinks in (faces)."),
         chunk.Slider("end_scale", "Extrude Scale", default_value=1.0, min_value=0.0, max_value=10.0,
