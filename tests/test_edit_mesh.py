@@ -1113,3 +1113,31 @@ def _rim(counts, indices):
         seen |= set(zip(ids, ids[1:] + ids[:1]))
         at += n
     return {p for a, b in seen if (b, a) not in seen for p in (a, b)}
+
+
+def test_a_long_stack_labels_its_rows_without_nesting(scene, caplog):
+    # Each header set called the labelling again from inside: 300 steps ran out of stack.
+    cube = scene.add("mesh", mesh_type="cube", prim_path="/cube")
+    steps = [{"op": "Move", "mode": "Points", "pick": f"points {k % 8}", "ty": 0.001} for k in range(300)]
+    node = scene.create.edit_mesh(cube, prim_path="/cube", steps=steps)
+    assert "300 steps" in node.get_param("readout").value
+    labels = [g.label for g in node.get_param("steps").proxy_params]
+    assert labels[0] == "0  Move  points 0" and labels[299] == "299  Move  points 3"
+    assert "RecursionError" not in caplog.text and "failed to run method" not in caplog.text
+
+
+def test_setting_many_steps_does_not_label_every_row_for_every_value(scene, monkeypatch):
+    # Filling 60 steps relabelled all of them at each value: the cost went with the square.
+    cube = scene.add("mesh", mesh_type="cube", prim_path="/cube")
+    scene.create.edit_mesh(cube, prim_path="/cube")
+    edit_mesh = _edit_mesh_module()
+    calls = []
+    label = edit_mesh._label_rows
+    monkeypatch.setattr(edit_mesh, "_label_rows", lambda node: (calls.append(1), label(node))[1])
+    steps = [{"op": "Move", "mode": "Points", "pick": f"points {k % 8}", "ty": 0.001} for k in range(60)]
+    node = scene.create.edit_mesh(cube, prim_path="/cube", steps=steps)
+    assert len(calls) < 30
+    assert node.get_param("steps").proxy_params[59].label == "59  Move  points 3"
+    # A person changing one row still sees its header follow.
+    node.get_param("steps").get_indexed_param("pick", 5).value = "points 7"
+    assert node.get_param("steps").proxy_params[5].label == "5  Move  points 7"

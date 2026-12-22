@@ -682,13 +682,25 @@ def _row_label(row, i) -> str:
     return f"{i}  {op}  {pick}"
 
 
+#: The chunks whose rows are being labelled now, by id (_label_rows).
+_LABELLING: set = set()
+
+
 def _label_rows(node) -> None:
     """Each row's header (a folded row shows only it): the step in one line."""
-    rows = _rows(node)
-    for i, group in enumerate(getattr(rows, "proxy_params", ())[: rows.size]):
-        label = _row_label(_row(node, i), i)
-        if group.label != label:
-            group.label = label
+    # Setting a header is a change of the list too, which calls this again: each row it set
+    # relabelled every row, one inside the other, and 300 steps ran out of stack.
+    if id(node) in _LABELLING:
+        return
+    _LABELLING.add(id(node))
+    try:
+        rows = _rows(node)
+        for i, group in enumerate(getattr(rows, "proxy_params", ())[: rows.size]):
+            label = _row_label(_row(node, i), i)
+            if group.label != label:
+                group.label = label
+    finally:
+        _LABELLING.discard(id(node))
 
 
 #: What in a step's note is worth showing for every step, not only the last: it went wrong, or
@@ -708,7 +720,18 @@ def _readout(notes) -> str:
 
 
 def _relabel(owner, notice, sender):
-    _label_rows(owner)
+    # A script filling in the steps, or a cook, which labels them itself: not once per value,
+    # each reading every row (200 steps took 40 s to set). In a change block, once at its end.
+    if getattr(owner, "_executing", False):
+        return
+    ref = weakref.ref(owner)
+
+    def label():
+        if (node := ref()) is not None:
+            _label_rows(node)
+
+    if not chunk_cook.defer_to_batch_end(("edit_mesh labels", id(owner)), label):
+        label()
 
 
 def execute(node: chunk.Chunk) -> None:
