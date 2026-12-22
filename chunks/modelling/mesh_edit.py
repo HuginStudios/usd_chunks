@@ -1166,6 +1166,155 @@ def rip_fill(mesh, edges, width):
     )
 
 
+def join_near(points, mask, distance):
+    """A number per point, the same for picked points within `distance` of each other, chained."""
+    points = np.asarray(points, dtype=np.float64)
+    label = np.arange(len(points))
+    ids = np.flatnonzero(mask)
+    if len(ids) < 2 or distance <= 0:
+        return label
+    # Only points in neighbouring cells of a grid that size can be that near.
+    cells = {}
+    for i, cell in zip(ids, map(tuple, np.floor(points[ids] / distance).astype(np.int64))):
+        cells.setdefault(cell, []).append(int(i))
+
+    def root(i):
+        while label[i] != i:
+            label[i] = label[label[i]]
+            i = label[i]
+        return i
+
+    steps = [(x, y, z) for x in (-1, 0, 1) for y in (-1, 0, 1) for z in (-1, 0, 1)]
+    for cell, here in cells.items():
+        near = [j for d in steps for j in cells.get((cell[0] + d[0], cell[1] + d[1], cell[2] + d[2]), ())]
+        for i in here:
+            for j in near:
+                if j > i and np.linalg.norm(points[i] - points[j]) <= distance:
+                    a, b = root(i), root(j)
+                    label[max(a, b)] = min(a, b)
+    return np.array([root(int(i)) for i in range(len(points))])
+
+
+def join_edges(topo, edges):
+    """A number per point, the same for points joined by the edges in `edges` (bool per edge)."""
+    label = np.arange(topo.n_points)
+    pairs = topo.edges[np.asarray(edges, dtype=bool)]
+    while len(pairs):
+        low = np.minimum(label[pairs[:, 0]], label[pairs[:, 1]])
+        new = label.copy()
+        np.minimum.at(new, pairs[:, 0], low)
+        np.minimum.at(new, pairs[:, 1], low)
+        new = new[new]
+        if np.array_equal(new, label):
+            break
+        label = new
+    return label
+
+
+def _loops_left(corners, points):
+    """A face's corners once some of its points are one: runs of the same point count once, and a
+    face pinched at a point falls into the loops either side of it. Each loop: [corners of a run]."""
+    runs = []
+    for c, p in zip(corners, points):
+        if runs and runs[-1][0] == p:
+            runs[-1][1].append(c)
+        else:
+            runs.append((p, [c]))
+    if len(runs) > 1 and runs[0][0] == runs[-1][0]:
+        runs[0] = (runs[0][0], runs.pop()[1] + runs[0][1])
+    seen = {}
+    for k, (p, _cs) in enumerate(runs):
+        if p in seen:
+            i = seen[p]
+            return (_loops_left(*_flat(runs[i:k])) + _loops_left(*_flat(runs[:i] + runs[k:])))
+        seen[p] = k
+    return [runs] if len(runs) >= 3 else []
+
+
+def _flat(runs):
+    return [c for _p, cs in runs for c in cs], [p for p, cs in runs for _c in cs]
+
+
+def merge_points(mesh, label):
+    """An Edit with the points that share a number in `label` made one, in their middle: Blender's M.
+
+    A face that loses a corner keeps the rest, one left with fewer than three goes, and two
+    faces left back to back on the same points go together. UVs at a merged corner are the
+    average of the corners it takes in; edge groups and creases move with their edges. The
+    merged points are the group 'merged'. None when no two points share a number.
+
+    Raises:
+        SelectionError: Every face would go.
+    """
+    topo = mesh.topo
+    label = np.asarray(label, dtype=np.int64)
+    _roots, new_of, size = np.unique(label, return_inverse=True, return_counts=True)
+    if len(size) == topo.n_points:
+        return None
+    starts = np.concatenate([[0], np.cumsum(topo.counts)])
+    faces, corner_src, face_src = [], [], []
+    joined = new_of[topo.indices]
+    hit = np.bincount(topo.corner_face, weights=(size[joined] > 1).astype(float), minlength=topo.n_faces) > 0
+    for f in range(topo.n_faces):
+        corners = range(int(starts[f]), int(starts[f + 1]))
+        if hit[f]:
+            loops = _loops_left(list(corners), [int(joined[c]) for c in corners])
+        else:
+            loops = [[(int(joined[c]), [c]) for c in corners]]
+        for loop in loops:
+            faces.append([p for p, _cs in loop])
+            corner_src.append([cs for _p, cs in loop])
+            face_src.append(f)
+    # Two faces on the same points, facing opposite ways: a flap with nothing in it.
+    by_points = {}
+    for i, face in enumerate(faces):
+        by_points.setdefault(frozenset(face), []).append(i)
+    gone = set()
+    for same in by_points.values():
+        while len(same) > 1:
+            a = same.pop()
+            turned = {(q, p) for p, q in zip(faces[a], faces[a][1:] + faces[a][:1])}
+            back = next((b for b in same if set(zip(faces[b], faces[b][1:] + faces[b][:1])) == turned), None)
+            if back is not None:
+                same.remove(back)
+                gone |= {a, back}
+    kept = [i for i in range(len(faces)) if i not in gone]
+    if not kept:
+        raise SelectionError("the merge would leave no face")
+    sources = [cs for i in kept for cs in corner_src[i]]
+    order = np.argsort(new_of, kind="stable")
+    members = np.split(order, np.cumsum(size)[:-1])
+    point_map = Map.blend([m.tolist() for m in members], [[1.0 / len(m)] * len(m) for m in members])
+    edit = drop_unused_points(Edit(
+        counts=np.array([len(faces[i]) for i in kept], dtype=np.int64),
+        indices=np.array([p for i in kept for p in faces[i]], dtype=np.int64),
+        points=point_map.apply(np.asarray(mesh.points, dtype=np.float64)),
+        point_map=point_map,
+        corner_map=Map.blend(sources, [[1.0 / len(cs)] * len(cs) for cs in sources]),
+        face_src=np.array([face_src[i] for i in kept], dtype=np.int64),
+        groups={"merged": Group(POINT, np.flatnonzero(size > 1))},
+    ))
+    # Which new point each old one is, after the unused went: by the sources each one has.
+    where = np.full(topo.n_points, -1, dtype=np.int64)
+    where[edit.point_map.cols] = edit.point_map.rows
+    after = edit.topo
+    ends = where[topo.edges]
+    lies = (ends >= 0).all(axis=1) & (ends[:, 0] != ends[:, 1])
+    keys = np.full(len(topo.edges), -1, dtype=np.int64)
+    if lies.any():
+        keys[lies] = after.edge_keys(ends[lies])
+    for name, group in mesh.groups.items():
+        if group.element == EDGE:
+            on = group_mask(topo, group) & (keys >= 0)
+            edit.groups[name] = Group(EDGE, after.edges[np.unique(keys[on])], group.family)
+    creases = getattr(mesh, "creases", None)
+    if creases is not None:
+        edit.creases = np.zeros(len(after.edges))
+        on = keys >= 0
+        np.maximum.at(edit.creases, keys[on], np.asarray(creases)[on])
+    return edit
+
+
 def _open_runs(topo, picked):
     """The picked open edges as runs of points, each [points], closed or not, going the way a face
     filling them goes: against the faces already there. Also the corner each point is taken from."""

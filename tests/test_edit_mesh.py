@@ -457,7 +457,7 @@ def _top_y(scene):
 @needs_keys
 def test_the_dots_answer_e_s_g_r_x_v_l_and_1_2_3(scene):
     node = _picked_top(scene)
-    assert chunk_gizmo.handle_keys(node, "pick_0") == ["E", "S", "G", "R", "X", "V", "F", "L", "1", "2", "3"]
+    assert chunk_gizmo.handle_keys(node, "pick_0") == ["E", "S", "G", "R", "X", "V", "F", "M", "L", "1", "2", "3"]
 
 
 @needs_keys
@@ -1141,3 +1141,73 @@ def test_setting_many_steps_does_not_label_every_row_for_every_value(scene, monk
     # A person changing one row still sees its header follow.
     node.get_param("steps").get_indexed_param("pick", 5).value = "points 7"
     assert node.get_param("steps").proxy_params[5].label == "5  Move  points 7"
+
+
+def test_merge_at_center_makes_the_picked_points_one(scene):
+    node = _edit(scene, [])
+    points, _c, indices = _mesh(scene.get_stage())
+    a, b = indices[0], indices[1]
+    _set_steps(node, [{"op": "Merge", "mode": "Points", "pick": f"points {a} {b}"}])
+    after, counts, indices2 = _mesh(scene.get_stage())
+    assert len(after) == 7 and sorted(counts) == [3, 3, 4, 4, 4, 4]      # the two faces on that edge lose a corner
+    assert _closed_and_wound(counts, indices2)
+    middle = (points[a] + points[b]) * 0.5
+    assert any((p - middle).GetLength() < 1e-6 for p in after)
+    assert "merged 2 points into 1, 2 new triangles" in node.get_param("readout").value
+
+
+def test_merging_a_face_away_closes_the_mesh_over_it(scene):
+    node = _edit(scene, [{"op": "Merge", "mode": "Faces", "pick": "faces 0"}])
+    points, counts, indices = _mesh(scene.get_stage())
+    assert len(points) == 5 and sorted(counts) == [3, 3, 3, 3, 4]        # a pyramid
+    assert _closed_and_wound(counts, indices) and "1 face gone" in node.get_param("readout").value
+
+
+def test_collapse_takes_each_run_of_edges_to_its_own_point(scene):
+    # A loop's worth of edges across a grid row, collapsed: the row of squares is gone, all quads left.
+    def steps(p):
+        pairs = []
+        for x in sorted({round(q[0], 4) for q in p if q[1] > 0.99}):
+            col = [k for k, q in enumerate(p) if q[1] > 0.99 and abs(q[0] - x) < 1e-4 and abs(abs(q[2]) - 0.1) < 1e-4]
+            pairs.append("{}/{}".format(*sorted(col)))
+        return [{"op": "Merge", "mode": "Edges", "merge": "Collapse", "pick": "edges " + " ".join(pairs)}]
+    (points, counts, _i), node = _grid_edit(scene, steps)
+    after, counts2, indices2 = _mesh(scene.get_stage())
+    assert len(after) == len(points) - 6 and len(counts2) == len(counts) - 5
+    assert _closed_and_wound(counts2, indices2)
+    assert "merged 12 points into 6" in node.get_param("readout").value
+
+
+def test_merge_by_distance_welds_a_rip_shut(scene):
+    node = _edit(scene, [{"op": "Rip", "mode": "Faces", "pick": "faces 0"},
+                         {"op": "Merge", "mode": "Points", "pick": "*", "merge": "By Distance", "distance": 0.001}])
+    points, counts, indices = _mesh(scene.get_stage())
+    assert len(points) == 8 and counts == [4] * 6
+    assert _closed_and_wound(counts, indices) and _pieces(counts, indices) == 1
+    _set_steps(node, [{"op": "Merge", "mode": "Points", "pick": "*", "merge": "By Distance", "distance": 0.001}])
+    assert "no two picked points within 0.001" in node.get_param("readout").value
+
+
+def test_merge_keeps_creases_and_warns_of_a_bad_edge(scene):
+    node = _edit(scene, [])
+    _p, _c, indices = _mesh(scene.get_stage())
+    a, b, c, d = indices[:4]
+    _set_steps(node, [{"op": "Crease", "mode": "Points", "pick": f"points {b} {c}", "sharpness": 4.0},
+                      {"op": "Merge", "mode": "Points", "pick": f"points {a} {b}"}])
+    mesh = UsdGeom.Mesh(scene.get_stage().GetPrimAtPath("/cube"))
+    assert list(mesh.GetCreaseSharpnessesAttr().Get()) == [4.0]          # still on the edge from the merged point
+    # Opposite corners of a face: it goes, and the two halves of the cube meet in a point there.
+    _set_steps(node, [{"op": "Merge", "mode": "Points", "pick": f"points {a} {c}"}])
+    _p, counts, _i = _mesh(scene.get_stage())
+    assert len(counts) == 5
+
+
+@needs_keys
+def test_m_merges_the_pick(scene):
+    node = _picked_top(scene)
+    node.start_gizmo()
+    assert chunk_gizmo.press_key(node, "pick_0", "M") is None
+    node.stop_gizmo()
+    assert _ops(node) == ["Merge"]
+    _p, counts, indices = _mesh(scene.get_stage())
+    assert sorted(counts) == [3, 3, 3, 3, 4] and _closed_and_wound(counts, indices)

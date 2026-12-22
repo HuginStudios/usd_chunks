@@ -38,6 +38,10 @@ Mode column.
     two edges a quad, a corner's two edges a triangle, a whole hole a ladder of quads across it.
     The borders of two separate pieces (a button, and the hole it goes in) are joined by a ring.
     The new faces are the group 'filled'.
+  - Merge: Blender's M. The picked points become one (At Center), each connected run of picked
+    edges becomes a point of its own (Collapse), or picked points nearer than Distance become
+    one (By Distance: to weld two halves). A quad that loses a corner is a triangle; the readout
+    counts those, and warns when an edge ends up on three faces. The result is the group 'merged'.
   - Circle: LoopTools' Circle. The picked points (or the points of picked faces) go round onto a
     circle in their own plane, about their middle: the outer ring on the circle, inner rings on
     smaller ones in step. A 3 x 3 patch of quads becomes a round 12-sided patch, so a hole or a
@@ -58,7 +62,7 @@ mouse before the click. The dots and edges hide behind the step's own mesh (not 
 one further down) unless the viewport is in wireframe.
 
 **Keys, as Blender's**, over the dots: E extrudes the pick, S scales it, G moves it, R turns
-it, X deletes it (faces, or the faces a picked edge or point is on), V rips it, F fills it, 1, 2, 3 switch to
+it, X deletes it (faces, or the faces a picked edge or point is on), V rips it, F fills it, M merges it, 1, 2, 3 switch to
 picking points, edges or faces (the pick comes along), L starts a Loop Cut (hover an edge to see the loop, click to cut, slide it, click to settle;
 its new edges stay picked, the group 'loop_cut', so S then scales them). A click on nothing
 lets go of the pick. While E, S, G or R runs, the mouse
@@ -112,11 +116,13 @@ _move = _load("_edit_mesh_move_points", "move_points.py")
 _cut = _load("_edit_mesh_loop_cut", "loop_cut.py")
 
 LIST = "steps"
-OPS = ["Move", "Extrude", "Delete", "Loop Cut", "Rip", "Rip Fill", "Fill", "Circle", "Crease"]
+OPS = ["Move", "Extrude", "Delete", "Loop Cut", "Rip", "Rip Fill", "Fill", "Merge", "Circle", "Crease"]
 #: The edge group a Loop Cut step leaves: its new edges.
 LOOP_GROUP = "loop_cut"
 #: The new line a Rip Fill leaves, as points.
 LINE_GROUP = "rip_line"
+#: How a Merge puts points together.
+MERGES = ["At Center", "Collapse", "By Distance"]
 #: What a step picks, as Blender's select modes. Auto: faces for FACE_OPS, points for the rest.
 MODES = ["Auto", "Points", "Edges", "Faces"]
 _MODE_ELEMENT = {"Points": mesh_edit.POINT, "Edges": mesh_edit.EDGE, "Faces": mesh_edit.FACE}
@@ -256,7 +262,7 @@ def _cell(node, name, i):
 def _row(node, i):
     """One step's values, as a dict."""
     names = ("op", "mode", "pick", "at", *_TRANSLATE, *_ROTATE, *_SCALE, "soft", "direction", "distance", "inset",
-             "end_scale", "cuts", "position", "sharpness")
+             "end_scale", "cuts", "position", "sharpness", "merge")
     return {n: _cell(node, n, i).value for n in names}
 
 
@@ -476,6 +482,8 @@ def _step(state, row, notes):
         notes.append(f"ripped {mesh_edit.describe(edges, mesh_edit.EDGE)}, "
                      f"{len(edit.points) - state.topo.n_points} points added")
         return edit
+    if op == "Merge":
+        return _merge(state, row, mask, element, notes)
     if op == "Fill":
         edges = _rip_edges(state.topo, mask, element)
         edit = mesh_edit.fill_open(state, edges)
@@ -521,6 +529,37 @@ def _step(state, row, notes):
                        LOOP_GROUP: mesh_edit.Group(mesh_edit.EDGE, np.asarray(pairs, dtype=np.int64).reshape(-1, 2))}
         return edit
     return None
+
+
+def _merge(state, row, mask, element, notes):
+    """The Edit a Merge step makes, or None when no two of its points become one."""
+    how = row.get("merge") or MERGES[0]
+    points = mesh_edit.convert(state.topo, mask, element, mesh_edit.POINT)
+    if how == "Collapse":
+        label = mesh_edit.join_edges(state.topo, mesh_edit.convert(state.topo, mask, element, mesh_edit.EDGE))
+        none = "no edge to collapse: pick edges, neighbouring points, or faces"
+    elif how == "By Distance":
+        label = mesh_edit.join_near(state.points, points, abs(float(row["distance"])))
+        none = f"no two picked points within {abs(float(row['distance'])):g} of each other"
+    else:
+        label = np.arange(state.topo.n_points)
+        label[points] = np.flatnonzero(points)[0]
+        none = "pick two points or more to merge"
+    edit = mesh_edit.merge_points(state, label)
+    if edit is None:
+        notes.append(none)
+        return None
+    into = len(np.unique(label[points]))
+    said = f"merged {mesh_edit.describe(points, mesh_edit.POINT)} into {into}"
+    after = edit.topo
+    if lost := state.topo.n_faces - after.n_faces:
+        said += f", {lost} face{'' if lost == 1 else 's'} gone"
+    if (new := int((after.counts == 3).sum() - (state.topo.counts == 3).sum())) > 0:
+        said += f", {new} new triangle{'' if new == 1 else 's'}"
+    if (bad := int((after.edge_face_count > 2).sum() - (state.topo.edge_face_count > 2).sum())) > 0:
+        said += f"; careful: {bad} edge{'' if bad == 1 else 's'} now shared by three faces or more"
+    notes.append(said)
+    return edit
 
 
 def _nothing_picked(text, state):
@@ -1053,14 +1092,15 @@ def gizmo_changed(node, gizmo, value):
 #: What the node says about the keys, under Edit Step (a _-named Label: shown, but not a readout).
 SHORTCUTS = ("Over the dots: click pick, Shift add, Ctrl toggle, C brush\n"
              "1 points  2 edges  3 faces\n"
-             "E extrude  S scale  G move  R rotate  X delete  F fill  L loop cut\n"
+             "E extrude  S scale  G move  R rotate  X delete  F fill\n"
+             "M merge  V rip  L loop cut\n"
              "X Y Z lock an axis  click/Enter keep  Esc cancel\n"
              "Wireframe view: dots behind show too")
 
 #: The keys the dots answer. X deletes the pick; X, Y and Z lock a running E, S, G or R to an axis.
-KEYS = ["E", "S", "G", "R", "X", "V", "F", "L", "1", "2", "3"]
+KEYS = ["E", "S", "G", "R", "X", "V", "F", "M", "L", "1", "2", "3"]
 #: The keys that turn the pick into a step at once, with no drag.
-_PICK_KEYS = {"X": "Delete", "V": "Rip", "F": "Fill"}
+_PICK_KEYS = {"X": "Delete", "V": "Rip", "F": "Fill", "M": "Merge"}
 #: 1, 2, 3 pick points, edges or faces from now on, as Blender's select modes.
 _MODE_KEYS = {"1": mesh_edit.POINT, "2": mesh_edit.EDGE, "3": mesh_edit.FACE}
 #: Not a key on the keyboard: the loop slide a Loop Cut's click starts (gizmo_key_after_pick).
@@ -1105,7 +1145,7 @@ def _carried(node, i):
         mask = _picked_mask(node, i, before)
         text, at = row["pick"], row["at"]
     else:
-        name = {"Extrude": "extruded", "Loop Cut": LOOP_GROUP, "Rip Fill": LINE_GROUP, "Fill": "filled"}.get(row["op"])
+        name = {"Extrude": "extruded", "Loop Cut": LOOP_GROUP, "Rip Fill": LINE_GROUP, "Fill": "filled", "Merge": "merged"}.get(row["op"])
         group = after.groups.get(name) if name else None
         if group is None:
             return None
@@ -1201,7 +1241,7 @@ def _axis_drag(node, j, key, middle):
 
 
 def _delete_pick(node, i, op="Delete"):
-    """X (or V for a Rip, F for a Fill): delete what the last step leaves picked. A pick that moves nothing becomes the step."""
+    """X (or V for a Rip, F for a Fill, M for a Merge): delete what the last step leaves picked. A pick that moves nothing becomes the step."""
     rows = _rows(node)
     last = rows.size - 1
     if i != last:
@@ -1297,7 +1337,7 @@ def gizmo_key(node, gizmo, key):
 
     E extrudes what the step leaves picked (a pick, an extrude's top), out along its normal;
     S scales it (an extrude's top by Extrude Scale); G moves it; R turns it round the line of
-    sight; X deletes it; V rips it; F fills it; L starts a Loop Cut (hover an edge to see the loop, click to cut, then
+    sight; X deletes it; V rips it; F fills it; M merges it; L starts a Loop Cut (hover an edge to see the loop, click to cut, then
     the loop slides with the mouse until a click; its new edges stay picked). X, Y, Z lock a
     running E, S, G or R to the mesh's axis. A Move that moves nothing is only a pick, so E, S, G and R take it
     over rather than add a step after it.
@@ -1398,7 +1438,7 @@ def gizmo_key_done(node, gizmo, key, accepted):
 
 
 #: The buttons that act on what is picked, as their keys do: the rest start a step to pick on.
-_ON_PICK = ("Extrude", "Delete", "Rip", "Rip Fill", "Fill")
+_ON_PICK = ("Extrude", "Delete", "Rip", "Rip Fill", "Fill", "Merge")
 
 
 def _adder(op):
@@ -1476,7 +1516,8 @@ def main():
                            "Free: placed by Translate, Rotate and Scale, with a transform handle."),
         chunk.Slider("distance", "Distance", default_value=0.1, min_value=-10.0, max_value=10.0,
                      tooltip="Extrude: how far out (negative goes in, or back along the axis).\n"
-                             "Rip Fill: how wide the picked edges open."),
+                             "Rip Fill: how wide the picked edges open.\n"
+                             "Merge By Distance: how near two points must be to become one."),
         chunk.Slider("inset", "Inset", default_value=0.0, min_value=0.0, max_value=10.0,
                      tooltip="Extrude: how far the top's border shrinks in (faces)."),
         chunk.Slider("end_scale", "Extrude Scale", default_value=1.0, min_value=0.0, max_value=10.0,
@@ -1490,6 +1531,9 @@ def main():
                      tooltip="Crease: how sharp the picked edges stay when the mesh is subdivided,\n"
                              "as Blender's Shift+E: 0 smooth (takes a crease off), 1 to 10 sharper and sharper\n"
                              "(each level of subdivision uses up 1; 10 is a hard edge)."),
+        chunk.Menu("merge", "Merge", menu_items=MERGES, default_value=MERGES[0],
+                   tooltip="Merge: At Center, all the picked points into one. Collapse, each connected run of\n"
+                           "picked edges into a point of its own. By Distance, picked points nearer than Distance."),
     ]
     steps.add_params(columns)
     steps.size = 0
