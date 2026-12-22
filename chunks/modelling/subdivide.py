@@ -12,6 +12,20 @@ Boolean) see the smooth surface, not the coarse one.
 A Group subdivides only those faces; the faces next to it take the new edge middles into
 their outline, so no crack opens between them, and with Smooth the points they touch stay
 put. UVs, primvars and groups follow.
+
+Method picks who subdivides. Renderer (what a new Subdivide uses) leaves the cage as it is and
+marks it catmullClark (bilinear without Smooth): the renderer refines it with OpenSubdiv as it
+draws, creases included, at the viewer's complexity (usdview's Display > Complexity, usdrecord's
+--complexity: High is 2 levels, Very High 3), and Levels is only the level it is meant for.
+Nothing is cooked, so it costs nothing, but the chunks below see the cage: a Scatter, a field or a
+Boolean that must sit on the smooth surface wants Bake, which moves the points here. A Group
+always bakes: a renderer subdivides the whole mesh or none of it.
+
+Creased edges (the mesh's creaseIndices, as Edit Mesh's Crease writes them) stay sharp under
+Smooth, by OpenSubdiv's semi-sharp rules: an edge of sharpness 1 or more keeps its line, a point
+on two creased edges slides only along them and one on three or more stays put; a sharpness
+between 0 and 1 blends with the smooth places. Each level uses up 1 of the sharpness, so 2 stays
+crisp through 2 levels and rounds a little at the third, and the result carries what is left.
 """
 
 from __future__ import annotations
@@ -21,6 +35,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+from pxr import UsdGeom
 
 from usd_chunks import chunk
 
@@ -44,7 +59,47 @@ def _face_corners(topo, faces):
     return which, corners
 
 
-def _smooth_weights(topo, mask, mid_of, edge_ids):
+def _blend(rows, cols, weights, n_new, t, crease_rows, crease_cols, crease_weights):
+    """Smooth weights blended toward crease weights by t per new point (0: smooth, 1: crease)."""
+    rows, cols, weights = np.concatenate(rows), np.concatenate(cols), np.concatenate(weights)
+    weights = weights * (1.0 - t[rows])
+    keep = weights != 0.0
+    rows, cols, weights = [rows[keep]], [cols[keep]], [weights[keep]]
+    for r, c, w in zip(crease_rows, crease_cols, crease_weights):
+        rows.append(r), cols.append(c), weights.append(w * t[r])
+    return rows, cols, weights
+
+
+def _crease_weights(topo, inside, sharp, mid_of, smooth_edge, n_new):
+    """Where creases pull the new points: per new point a blend (0 smooth, 1 crease) and the
+    crease rule's rows. Points on a border keep their own rule and are left alone."""
+    edges, n_points = topo.edges, topo.n_points
+    t = np.zeros(n_new)
+    rows, cols, weights = [], [], []
+    creased = sharp > 0
+    # Edge middles of a creased edge: the plain middle, by its sharpness.
+    e = np.flatnonzero(creased & smooth_edge)
+    t[mid_of[e]] = np.minimum(sharp[e], 1.0)
+    rows += [mid_of[e], mid_of[e]]
+    cols += [edges[e, 0], edges[e, 1]]
+    weights += [np.full(len(e), 0.5), np.full(len(e), 0.5)]
+    # Points: on two creased edges the crease rule, on three or more a corner, by their average sharpness.
+    ends = edges[creased].reshape(-1)
+    count = np.bincount(ends, minlength=n_points)
+    total = np.bincount(ends, weights=np.repeat(sharp[creased], 2), minlength=n_points)
+    avg = np.where(count > 0, total / np.maximum(count, 1), 0.0)
+    crease_pt = inside & (count == 2)
+    corner = inside & (count >= 3)
+    v = np.flatnonzero(crease_pt | corner)
+    t[v] = np.minimum(avg[v], 1.0)
+    rows.append(v), cols.append(v), weights.append(np.where(corner[v], 1.0, 0.75))
+    for a, b in ((0, 1), (1, 0)):
+        at = creased & crease_pt[edges[:, a]]
+        rows.append(edges[at, a]), cols.append(edges[at, b]), weights.append(np.full(int(at.sum()), 0.125))
+    return t, rows, cols, weights
+
+
+def _smooth_weights(topo, mask, mid_of, edge_ids, sharp=None, n_new=0):
     """Catmull-Clark: where the old points and the edge middles go, as lists of (rows, cols, weights).
 
     Only where every face round is split. A point touching a face left whole, or a corner of
@@ -94,16 +149,20 @@ def _smooth_weights(topo, mask, mid_of, edge_ids):
     which, corners = _face_corners(topo, corner_face[halves])
     rows.append(mid_of[corner_edge[halves]][which]), cols.append(idx[corners])
     weights.append(0.25 / topo.counts[corner_face[halves]][which])
+    if sharp is not None and (sharp > 0).any():
+        t, c_rows, c_cols, c_weights = _crease_weights(topo, inside, sharp, mid_of, smooth_edge, n_new)
+        return _blend(rows, cols, weights, n_new, t, c_rows, c_cols, c_weights)
     return rows, cols, weights
 
 
-def subdivide_once(topo, points, mask, smooth=False):
+def subdivide_once(topo, points, mask, smooth=False, sharp=None):
     """An Edit splitting the faces in `mask` (bool per face) once.
 
     New points: the old ones, then one per edge of a split face, then one per split face's
     centre. A split face of n corners becomes n quads; a face beside it keeps its outline
     with the edge middles it shares put in. With `smooth`, the old points and the edge
-    middles move to where Catmull-Clark puts them.
+    middles move to where Catmull-Clark puts them, held along creased edges (`sharp`: each
+    edge's sharpness, or None); the edit's creases are the halves of each, 1 less sharp.
     """
     mask = np.asarray(mask, dtype=bool)
     n_points, idx = topo.n_points, topo.indices
@@ -120,8 +179,9 @@ def subdivide_once(topo, points, mask, smooth=False):
     centre_of[faces] = n_points + len(edge_ids) + np.arange(len(faces))
 
     # Points: the old ones (moved, when smooth), the edge middles, the face centres.
+    n_new = n_points + len(edge_ids) + len(faces)
     if smooth:
-        rows, cols, weights = _smooth_weights(topo, mask, mid_of, edge_ids)
+        rows, cols, weights = _smooth_weights(topo, mask, mid_of, edge_ids, sharp, n_new)
     else:
         ends, mids = topo.edges[edge_ids], mid_of[edge_ids]
         rows = [np.arange(n_points), mids, mids]
@@ -171,7 +231,7 @@ def subdivide_once(topo, points, mask, smooth=False):
     c_cols += [c, c[m], nxt[c[m]]]
     c_weights += [np.ones(len(c)), np.full(len(m), 0.5), np.full(len(m), 0.5)]
 
-    return mesh_edit.Edit(
+    edit = mesh_edit.Edit(
         counts=sizes[order],
         indices=indices,
         points=point_map.apply(points),
@@ -179,18 +239,42 @@ def subdivide_once(topo, points, mask, smooth=False):
         corner_map=Map(len(indices), np.concatenate(c_rows), np.concatenate(c_cols), np.concatenate(c_weights)),
         face_src=np.concatenate([corner_face[split_corners], whole])[order],
     )
+    if sharp is not None:
+        edit.creases = _child_creases(topo, sharp, mid_of, edit.topo, 1.0 if smooth else 0.0)
+    return edit
+
+
+def _child_creases(topo, sharp, mid_of, topo_new, used):
+    """Each new edge's sharpness: a creased edge's two halves (or the edge itself, when it was
+    not split) take its sharpness less `used`; every other edge is smooth."""
+    out = np.zeros(len(topo_new.edges))
+    e = np.flatnonzero(sharp > 0)
+    left = np.maximum(sharp[e] - used, 0.0)
+    split = mid_of[e] >= 0
+    ends = topo.edges[e]
+    for pairs, values in (
+        (np.stack([ends[split, 0], mid_of[e[split]]], axis=1), left[split]),
+        (np.stack([mid_of[e[split]], ends[split, 1]], axis=1), left[split]),
+        (ends[~split], left[~split]),
+    ):
+        keys = topo_new.edge_keys(pairs)
+        ok = keys >= 0
+        np.maximum.at(out, keys[ok], values[ok])
+    return out
 
 
 def subdivide(mesh, mask, levels, smooth=False):
     """The Edit for `levels` rounds on the faces in `mask`, or a problem string."""
     edit = None
     topo, points, current = mesh.topo, mesh.points, mask
+    sharp = getattr(mesh, "creases", None)
     for _ in range(levels):
         corners_split = int(topo.counts[current].sum())
         if topo.n_faces - int(current.sum()) + corners_split > MAX_FACES:
             return f"too many faces: {levels} levels would pass {MAX_FACES:,}"
-        step = subdivide_once(topo, points, current, smooth)
+        step = subdivide_once(topo, points, current, smooth, sharp)
         edit = step if edit is None else mesh_edit.chain(edit, step)
+        sharp = step.creases
         current = current[step.face_src]
         topo, points = step.topo, step.points
     return edit
@@ -205,10 +289,15 @@ def execute(node: chunk.Chunk) -> None:
     stage = node.get_stage()
     levels = max(0, int(node.get_param("levels").value))
     smooth = bool(node.get_param("smooth").value)
+    method = node.get_param("method").value if node.get_param("method") is not None else "Bake"
+    group = (node.get_param("group").value or "").strip()
     notes = []
     for mesh in meshes:
+        if method == "Renderer" and not group:
+            notes.append(_leave_to_renderer(stage, mesh, levels, smooth))
+            continue
         try:
-            mask = mesh_edit.resolve(node.get_param("group").value, mesh, mesh_edit.FACE, empty_is_all=True)
+            mask = mesh_edit.resolve(group, mesh, mesh_edit.FACE, empty_is_all=True)
         except mesh_edit.SelectionError as exc:
             notes.append(mesh_edit.warn(node, mesh, f"{mesh.prim.GetName()}: {exc}"))
             continue
@@ -220,11 +309,27 @@ def execute(node: chunk.Chunk) -> None:
             notes.append(edit)
             continue
         mesh_edit.author_edit(stage, mesh, edit)  # puts any colour under a pick highlight back, split too
-        notes.append(f"{mesh.topo.n_faces} -> {len(edit.counts)} faces")
+        notes.append(f"{mesh.topo.n_faces} -> {len(edit.counts)} faces"
+                     + (" (baked: a Group can't be left to the renderer)" if method == "Renderer" else ""))
     readout.value = "; ".join(notes)
 
 
+def _leave_to_renderer(stage, mesh, levels, smooth):
+    """Mark the mesh for the renderer to subdivide (OpenSubdiv, as it draws); the readout's note.
+
+    Only the scheme is written: the points, faces and creases are the cage's own, so nothing
+    is carried and the cook is instant."""
+    scheme = (UsdGeom.Tokens.catmullClark if smooth else UsdGeom.Tokens.bilinear) if levels else UsdGeom.Tokens.none
+    UsdGeom.Mesh.Define(stage, mesh.prim.GetPath()).CreateSubdivisionSchemeAttr().Set(scheme)
+    if not levels:
+        return "levels 0: drawn as the cage"
+    viewer = {1: "Medium", 2: "High"}.get(levels, "Very High")
+    return (f"{mesh.topo.n_faces} faces, {scheme}: the renderer subdivides it (OpenSubdiv) as it draws, "
+            f"{levels} level{'' if levels == 1 else 's'} at {viewer} complexity")
+
+
 _LABELED = chunk.ChunkFlags.ParamFlags.LABELED
+METHODS = ["Renderer", "Bake"]
 
 
 def main():
@@ -235,6 +340,10 @@ def main():
                        tooltip="The faces to split: a group or selection text. Empty: every face."),
         chunk.Slider("levels", "Levels", default_value=1, min_value=0, max_value=4, is_int=True, flags=_LABELED,
                      tooltip="How many times to split. Each level makes four quads of a quad."),
+        chunk.Menu("method", "Method", menu_items=METHODS, default_value="Bake", flags=_LABELED,
+                   tooltip="Renderer: mark the mesh catmullClark and let the renderer subdivide it with\n"
+                           "OpenSubdiv as it draws (instant; the chunks below see the cage).\n"
+                           "Bake: move the points here, for a Scatter, field or Boolean on the smooth surface."),
         chunk.Checkbox("smooth", "Smooth", default_value=False,
                        tooltip="Round the mesh off (Catmull-Clark) instead of keeping its shape.\n"
                                "Bevel the edges first to keep them crisper."),
@@ -245,6 +354,9 @@ def main():
 
 def config():
     return chunk.DefaultConfig(
+        waits_for_wiring=True,
+        # New ones leave it to the renderer; a saved one keeps baking, as it was made to.
+        new_values={"method": "Renderer"},
         category=chunk.StandardCategory.MODELLING,
         icon="grid",
         requirements=["numpy>=2,<3"],

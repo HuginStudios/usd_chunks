@@ -50,7 +50,7 @@ def _volume(points, counts, indices):
 def test_a_cube_splits_into_four_quads_per_quad_each_level_and_keeps_its_shape(scene, levels):
     cube = scene.add("mesh", mesh_type="cube", prim_path="/cube")
     before = _read(scene.get_stage(), "/cube")
-    node = scene.add("subdivide", cube, prim_path="/cube", levels=levels)
+    node = scene.add("subdivide", cube, prim_path="/cube", levels=levels, method="Bake")
     points, counts, indices = _read(scene.get_stage(), "/cube")
     assert len(counts) == 6 * 4**levels and set(counts) == {4}
     assert _closed_and_wound(counts, indices)
@@ -62,7 +62,7 @@ def test_a_cube_splits_into_four_quads_per_quad_each_level_and_keeps_its_shape(s
 def test_a_group_splits_only_its_faces_and_the_neighbours_take_the_new_points(scene):
     cube = scene.add("mesh", mesh_type="cube", prim_path="/cube")
     top = scene.add("select_elements", cube, prim_path="/cube", method="Facing", group="top", show=False)
-    scene.add("subdivide", top, prim_path="/cube", group="top", levels=1)
+    scene.add("subdivide", top, prim_path="/cube", group="top", levels=1, method="Bake")
     points, counts, indices = _read(scene.get_stage(), "/cube")
     # Top: four quads; the four sides each gain the edge middle they share with it.
     assert sorted(counts) == [4] * 4 + [4] + [5] * 4
@@ -76,7 +76,7 @@ def test_face_varying_uvs_follow_the_split(scene):
     uvs = scene.add("uv_project", cube, prim_path="/cube", method="Box", tile_size=1.0)
     stage = scene.get_stage()
     before = np.asarray(UsdGeom.PrimvarsAPI(stage.GetPrimAtPath("/cube")).GetPrimvar("st").ComputeFlattened())
-    scene.add("subdivide", uvs, prim_path="/cube", levels=1)
+    scene.add("subdivide", uvs, prim_path="/cube", levels=1, method="Bake")
     st = UsdGeom.PrimvarsAPI(stage.GetPrimAtPath("/cube")).GetPrimvar("st")
     counts = _read(stage, "/cube")[1]
     after = np.asarray(st.ComputeFlattened())
@@ -89,7 +89,7 @@ def test_an_edge_field_shows_a_band_after_subdividing(scene):
     """On a bare cube every point is on an edge, so the whole cube is 'edge'; split, the
     middle of each face is clear."""
     cube = scene.add("mesh", mesh_type="cube", prim_path="/cube")
-    split = scene.add("subdivide", cube, prim_path="/cube", levels=3)
+    split = scene.add("subdivide", cube, prim_path="/cube", levels=3, method="Bake")
     scene.add("edge_field", split, prim_path="/cube", primvar="edges", width=0.05)
     field = np.asarray(UsdGeom.PrimvarsAPI(scene.get_stage().GetPrimAtPath("/cube")).GetPrimvar("edges").Get())
     assert field.min() == pytest.approx(0.0) and field.max() == pytest.approx(1.0)
@@ -103,7 +103,7 @@ def _box(points):
 def test_smooth_puts_a_cubes_points_where_catmull_clark_does(scene):
     cube = scene.add("mesh", mesh_type="cube", prim_path="/cube")
     centre, half = _box(_read(scene.get_stage(), "/cube")[0])
-    scene.add("subdivide", cube, prim_path="/cube", levels=1, smooth=True)
+    scene.add("subdivide", cube, prim_path="/cube", levels=1, smooth=True, method="Bake")
     points, counts, indices = _read(scene.get_stage(), "/cube")
     assert len(counts) == 24 and _closed_and_wound(counts, indices)
     out = np.sort(np.abs((points - centre) / half), axis=1)
@@ -116,7 +116,7 @@ def test_smooth_puts_a_cubes_points_where_catmull_clark_does(scene):
 def test_smooth_levels_round_a_cube_towards_a_ball(scene):
     cube = scene.add("mesh", mesh_type="cube", prim_path="/cube")
     centre, half = _box(_read(scene.get_stage(), "/cube")[0])
-    scene.add("subdivide", cube, prim_path="/cube", levels=3, smooth=True)
+    scene.add("subdivide", cube, prim_path="/cube", levels=3, smooth=True, method="Bake")
     points, counts, indices = _read(scene.get_stage(), "/cube")
     radius = np.linalg.norm((points - centre) / half, axis=1)
     assert len(counts) == 6 * 4**3 and _closed_and_wound(counts, indices)
@@ -129,7 +129,7 @@ def test_smooth_on_a_group_leaves_the_faces_outside_it_in_place(scene):
     before = _read(scene.get_stage(), "/cube")[0]
     bottom = scene.add("select_elements", cube, prim_path="/cube", method="Facing", dx=0.0, dy=-1.0, dz=0.0,
                        group="bottom", show=False)
-    scene.add("subdivide", bottom, prim_path="/cube", group="* ^bottom", levels=2, smooth=True)
+    scene.add("subdivide", bottom, prim_path="/cube", group="* ^bottom", levels=2, smooth=True, method="Bake")
     points, counts, indices = _read(scene.get_stage(), "/cube")
     assert _closed_and_wound(counts, indices)
     # The bottom's corners stay, so it keeps its shape; the top's corners round off.
@@ -143,7 +143,7 @@ def test_smooth_on_a_group_leaves_the_faces_outside_it_in_place(scene):
 def test_smooth_keeps_an_open_grid_flat_and_its_corners_in_place(scene):
     grid = scene.add("mesh", mesh_type="grid", prim_path="/grid")
     before = _read(scene.get_stage(), "/grid")[0]
-    scene.add("subdivide", grid, prim_path="/grid", levels=2, smooth=True)
+    scene.add("subdivide", grid, prim_path="/grid", levels=2, smooth=True, method="Bake")
     points = _read(scene.get_stage(), "/grid")[0]
     assert np.allclose(points[:, 1], before[0, 1])
     assert np.allclose(points.min(axis=0), before.min(axis=0)) and np.allclose(points.max(axis=0), before.max(axis=0))
@@ -161,9 +161,32 @@ def test_a_colour_per_face_under_a_pick_highlight_follows_the_split(scene):
                                                      UsdGeom.Tokens.uniform)
     colour.Set([(0.1 * i, 0.5, 0.2) for i in range(6)])
     pick = scene.add("select_elements", prim_path="/box", method="Pick", picked="faces 0", group="one", show=True)
-    scene.add("subdivide", pick, prim_path="/box", levels=1)
+    scene.add("subdivide", pick, prim_path="/box", levels=1, method="Bake")
     after = UsdGeom.PrimvarsAPI(stage.GetPrimAtPath("/box")).GetPrimvar("displayColor")
     values = np.asarray(after.Get())
     assert after.GetInterpolation() == UsdGeom.Tokens.uniform
     assert len(values) == 24
     assert np.allclose(sorted(set(np.round(values[:, 0], 3))), [0.1 * i for i in range(6)])
+
+
+def test_a_new_subdivide_leaves_the_cage_for_the_renderer_to_subdivide(scene):
+    cube = scene.add("mesh", mesh_type="cube", prim_path="/cube")
+    before, _, _ = _read(scene.get_stage(), "/cube")
+    node = scene.add("subdivide", cube, prim_path="/cube", levels=2, smooth=True)
+    assert node.get_param("method").value == "Renderer"
+    points, counts, _ = _read(scene.get_stage(), "/cube")
+    assert len(counts) == 6 and np.allclose(points, before)
+    assert UsdGeom.Mesh(scene.get_stage().GetPrimAtPath("/cube")).GetSubdivisionSchemeAttr().Get() == "catmullClark"
+    assert "the renderer subdivides it" in node.get_param("readout").value
+    node.get_param("smooth").value = False
+    assert UsdGeom.Mesh(scene.get_stage().GetPrimAtPath("/cube")).GetSubdivisionSchemeAttr().Get() == "bilinear"
+    node.get_param("levels").value = 0
+    assert UsdGeom.Mesh(scene.get_stage().GetPrimAtPath("/cube")).GetSubdivisionSchemeAttr().Get() == "none"
+
+
+def test_a_group_is_baked_even_with_the_renderer_method(scene):
+    cube = scene.add("mesh", mesh_type="cube", prim_path="/cube")
+    top = scene.add("select_elements", cube, prim_path="/cube", method="Facing", group="top", show=False)
+    node = scene.add("subdivide", top, prim_path="/cube", group="top", levels=1, method="Renderer")
+    assert len(_read(scene.get_stage(), "/cube")[1]) == 9
+    assert node.get_param("readout").value.endswith("(baked: a Group can't be left to the renderer)")

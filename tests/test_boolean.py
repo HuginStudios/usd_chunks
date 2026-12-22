@@ -209,7 +209,7 @@ def test_loop_cut_finds_a_ring_after_a_boolean(scene):
     assert edge is not None
     loop = scene.add("loop_cut", cut, prim_path="/cube", edge=f"edges {edge[0]}/{edge[1]}", cuts=1)
     readout = loop.get_param("readout").value
-    assert readout.endswith("new edges") and int(readout.split()[0]) >= 4
+    assert readout.endswith(" faces") and int(readout.split()[0]) >= 4
     points, counts, indices = _read(scene.get_stage(), "/cube")
     assert _closed(counts, indices)
 

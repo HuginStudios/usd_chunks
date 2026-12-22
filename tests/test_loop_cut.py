@@ -51,7 +51,7 @@ def test_along_with_no_ring_of_quads_slices_the_profile_solid_instead(scene):
     leaf = scene.add("profile_solid", prim_path="/leaf", outline=LEAF, plane="XY", depth=0.02)
     cut = scene.add("loop_cut", leaf, prim_path="/leaf", along="X", cuts=11)
     assert cut.get_param("readout").value.endswith(
-        "new edges (sliced across X: no ring of quads runs round the mesh across it)")
+        "faces (sliced across X: no ring of quads runs round the mesh across it)")
     points, counts, indices = _read(scene.get_stage(), "/leaf")
     assert _closed(counts, indices)
     for k in range(1, 12):  # every slice cuts right through: no face straddles it
@@ -72,7 +72,7 @@ def test_slice_cuts_through_where_rings_would_stop(scene):
     rings = scene.add("loop_cut", leaf, prim_path="/leaf", along="X", cuts=3)
     assert "turn on Slice" in rings.get_param("readout").value
     rings.get_param("slice").value = True
-    assert rings.get_param("readout").value.endswith("new edges (sliced across X)")
+    assert rings.get_param("readout").value.endswith("faces (sliced across X)")
     points, counts, indices = _read(scene.get_stage(), "/leaf")
     assert _closed(counts, indices)
     assert all(_crossing(points, counts, indices, 0, 1.2 * k / 4) == 0 for k in (1, 2, 3))
@@ -95,3 +95,31 @@ def test_slice_needs_an_axis(scene):
     cube = scene.add("mesh", mesh_type="cube", prim_path="/cube")
     cut = scene.add("loop_cut", cube, prim_path="/cube", slice=True)
     assert cut.get_param("readout").value == "Slice needs an axis: set Along to X, Y or Z"
+
+
+def test_at_places_loops_at_exact_coordinates_on_a_mesh_that_has_loops_already(scene):
+    """A second cut by Offset on a mesh with loops cuts every stretch between them (the box bot's body went
+    to 40k faces that way). At puts one loop at each coordinate asked for, and the readout gives the faces."""
+    cube = scene.add("mesh", mesh_type="cube", prim_path="/cube")
+    first = scene.add("loop_cut", cube, prim_path="/cube", along="Y", cuts=2)
+    multiplied = scene.add("loop_cut", first, prim_path="/cube", along="Y", offset=0.05)
+    points = _read(scene.get_stage(), "/cube")[0]
+    assert len(np.unique(np.round(points[:, 1], 6))) > 5  # a loop in every stretch, not one
+    multiplied.get_param("offset").value = 0.0
+    multiplied.get_param("at").value = "0.2, 0.9"
+    points, counts, indices = _read(scene.get_stage(), "/cube")
+    assert np.unique(np.round(points[:, 1], 6)) == pytest.approx([0.0, 0.2, 1 / 3, 2 / 3, 0.9, 1.0])
+    assert counts == [4] * 22 and _closed(counts, indices)
+    assert multiplied.get_param("readout").value == "8 new edges at Y 0.2 0.9, 14 -> 22 faces"
+
+
+def test_at_says_what_it_could_not_cut(scene):
+    cube = scene.add("mesh", mesh_type="cube", prim_path="/cube")
+    cut = scene.add("loop_cut", cube, prim_path="/cube", along="X", at="0.25 1.4")
+    assert cut.get_param("readout").value.endswith("; 1.4 not inside the mesh (-0.5 to 0.5 on X)")
+    cut.get_param("at").value = "2"
+    assert cut.get_param("readout").value.startswith("nothing to cut at X 2")
+    cut.get_param("along").value = "Any"
+    assert cut.get_param("readout").value == "At needs an axis: set Along to X, Y or Z"
+    cut.get_param("at").value = "top"
+    assert cut.get_param("readout").value.startswith("At takes numbers")

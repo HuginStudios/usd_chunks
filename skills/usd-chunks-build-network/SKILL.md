@@ -108,8 +108,12 @@ with Scene.new() as scene:
   set to shot.usda, and runs as written: copy it. **Groups:** chunks made inside `with group:` (a
   `scene.create.chunkgroup(name=...)`) go into it. Set a group's `doc` param to say what it
   does; agents and people read it.
-- **Leave the graph ready for the artist.** Put new nodes next to the ones they wire to,
-  and don't move the rest. Frame a new branch with `scene.add_backdrop([...], title=...)`;
+- **Leave the graph ready for the artist.** Lay new nodes out the way **L** (Layout) does in
+  the graph, not by hand: columns by depth left to right, each node level with the average
+  of what it wires to, separate chains stacked below. `scene.save()` does this for the nodes
+  the script made (`scene.lay_out_scripted()`); call that yourself before a backdrop or
+  anything else that reads positions. In usdview through MCP, run `layout_graph` on the new
+  chunks. Don't move the rest. Frame a new branch with `scene.add_backdrop([...], title=...)`;
   add a note (`scene.add_note(...)`) only where a control needs explaining. Tell the user
   which node to change next.
 
@@ -144,6 +148,44 @@ with Scene.new() as scene:
 | Aim a camera or light at something another branch makes | Wire that branch *above* it: `cam = camera(assets, primpath_location="/World/cam", aim_at="/World/hero")`, then `merge(lights, cam)`. A chunk only reads what is wired above it; being in the same Merge isn't enough |
 
 `usdchunks show <name>` has every param; the table is only where to start.
+
+### Box model a shape
+
+You can model. When no chunk, file or store chunk makes the object (a stool, a bottle, a
+banana), box-model it with `edit_mesh`: a cube, then steps as in Blender's edit mode, one
+row each. Name faces with `select_elements` first and pick them by name; every Extrude
+names its new top `extruded`, so the next step picks that and keeps going.
+
+```python
+box = scene.create.cube(prim_path="/World/stool")
+top = scene.create.select_elements(box, prim_path="/World/stool", group="top",
+                                   method="Facing", dx=0.0, dy=1.0, dz=0.0)
+stool = scene.create.edit_mesh(top, prim_path="/World/stool", steps=[
+    {"op": "Extrude", "pick": "top", "distance": 0.3, "end_scale": 0.6},       # E, then S
+    {"op": "Extrude", "pick": "extruded", "distance": 0.5, "end_scale": 1.6},
+    {"op": "Move", "pick": "extruded", "ty": 0.1, "sx": 1.2},                 # G / S / R
+    {"op": "Loop Cut", "pick": "edges 0/1", "cuts": 2},
+])
+smooth = scene.create.subdivide(stool, prim_path="/World/stool", levels=2, smooth=True)
+```
+
+- **Ops:** `Move` (`tx`..`tz`, `rx`..`rz`, `sx`..`sz`, `soft`), `Extrude` (`direction`
+  Normal/X/Y/Z/Free, `distance`, `inset`, `end_scale`), `Delete`, `Loop Cut` (`cuts`,
+  `position`), `Knife` (`line`: `x y z; x y z`). `pick` takes a group name, `faces 0-3`,
+  `points 3 7`, `edges 3/7`, `*`, or `^name` to take away.
+- **Through MCP:** `set_params(chunk="EditMesh", params={"steps": [...]})` replaces every
+  row; `{"steps.2.distance": 0.8}` changes one.
+- **A long model is one node, not a chain of them:** when a batch looks right,
+  `press_button("EditMesh", "apply")` puts it into the mesh the node holds; then `set_params` the
+  next batch on the same node. Numbers read from the mesh now (`points 3 7`) are then safe: nothing
+  above them runs again. The mesh above is frozen from the first Apply, so size it first.
+- **A short recipe whose size may change** (the stool) keeps its steps: don't press Apply, and
+  pick by group name.
+- **Check each few steps:** the chunk's `readout` names any step skipped (a group that isn't
+  there) or that picked nothing; then look at the shape (`get_viewport_image`, `inspect_prims`).
+- `sdf_sculpt` is the other way in: soft forms fused from spheres, capsules and boxes.
+  `docs/modelling.md` has both in full, and the other modelling chunks (`loft`, `sweep`,
+  `revolve`, `profile_solid`).
 
 ## 3. Edit an existing network
 

@@ -9,6 +9,14 @@ This file starts with the first release; development before that is in the commi
 
 ## [Unreleased]
 
+### Changed
+
+- Edit Mesh holds the latest mesh instead of every edit as a step. A new edit in the viewport puts
+  the one before it into the mesh, and Ctrl+Z takes edits back; Apply does it from a script. A
+  hand made of 130 edits is one node that opens in 0.3 s (10 s before) and saves in 26 kB (446).
+  Keep Steps keeps the rows as before, for a model whose first mesh will still change. Saved
+  scenes open with their steps, which the next edit applies. See `docs/modelling.md`.
+
 ### Added
 
 - Write To Disk on the RBD Solver and the Particle Solver: the bake is written to a file
@@ -21,6 +29,8 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- `scene.set(node, steps=[...])` (and MCP's `set_params`) cooks once for a whole list of rows. It
+  cooked after every value: 20 Edit Mesh steps cooked 441 times.
 - Rest On Surface sets a prim with PointInstancers (a Swedish House, with its windows and roof
   tiles) down on what is drawn: it counted the prototypes under an instancer, which sit where
   they were modelled and not where the instances are, and held the house about 1 m off the

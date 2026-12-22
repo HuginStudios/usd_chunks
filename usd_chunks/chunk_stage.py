@@ -2008,6 +2008,7 @@ class ChunkStageSync(metaclass=RegistrySingleton):
         # the gutted layer to the next open of the same path in the same process either way.
         reconcile_edit_targets(stage, self._scene, protect_root_layer=True)
 
+    @chunk_notice.first_hand_values
     def _on_attr_changed(self, notice, sender):
         if not self.initialized or not self._stage:
             return
@@ -2023,11 +2024,7 @@ class ChunkStageSync(metaclass=RegistrySingleton):
                     chunk = owner.get_chunk()
                     if chunk and id(chunk) in self._chunk_prim_paths:
                         self._sync_param_input(chunk, owner)
-                        # Once per chunk per batch or solve: a Wedge change writes hundreds of params,
-                        # and each refresh reads every param the chunk has.
-                        refresh = functools.partial(self._refresh_gizmo_anchors, chunk)
-                        if not chunk_cook.defer_to_batch_end(("gizmo_anchors", id(chunk)), refresh):
-                            refresh()
+                        self._refresh_gizmo_anchors_soon(chunk)
                         self._follow_composed(chunk, owner)
                 elif isinstance(owner, core.ChunkVectorBase):
                     chunk = owner.get_chunk()
@@ -2046,7 +2043,7 @@ class ChunkStageSync(metaclass=RegistrySingleton):
                     # Not while a file loads: its arrays are what the rows are read from.
                     if not _loading and self._records_param_writes(owner):
                         self._sync_list_rows(chunk, owner)
-                    self._refresh_gizmo_anchors(chunk)
+                    self._refresh_gizmo_anchors_soon(chunk)
             return
 
         if attr_sender.name != "name":
@@ -2654,6 +2651,17 @@ class ChunkStageSync(metaclass=RegistrySingleton):
                         # above; clear it now so this vector's own future storage-attr writes
                         # don't misfire into a stale variant scope.
                         vector._var_selections = ()
+
+    def _refresh_gizmo_anchors_soon(self, chunk: core.ChunkBase) -> None:
+        """Refresh a chunk's gizmo anchors now, or once when the batch or solve has settled.
+
+        Once per chunk: a Wedge change writes hundreds of params, and each refresh reads every
+        param the chunk has. In a batch it waits for the chunk's cook, which a handle's
+        position may be worked out from.
+        """
+        refresh = functools.partial(self._refresh_gizmo_anchors, chunk)
+        if not chunk_cook.defer_to_batch_end(("gizmo_anchors", id(chunk)), refresh, after_cook_of=chunk):
+            refresh()
 
     def _refresh_gizmo_anchors(self, chunk: core.ChunkBase) -> bool:
         """Keep every gizmo's anchor rel pointing at the prim the chunk currently targets.
@@ -7346,17 +7354,79 @@ def recook_focus(
     recook_for_view(stage, scene, context, view_chunk)
 
 
-def _exec_consumers(stage: Usd.Stage) -> dict[str, set[str]]:
+class _ConsumerCache:
+    """_exec_consumers' map for one stage, dropped when a change could alter the wiring.
+
+    Every Edit Mesh, Subdivide or Scatter reads its upstream stage on each cook, and each
+    read worked the map out again by reading every attribute of every chunk prim: 746 times
+    in one 177-chunk build, half a minute, while cooking never changes the wiring. A USD
+    change notice drops the map when an exec input changes (a connection, or the attribute
+    made or removed) or any prim is added, removed or resynced.
+    """
+
+    def __init__(self, stage: Usd.Stage) -> None:
+        self.consumers: dict[str, set[str]] | None = None
+        self.listener = Tf.Notice.Register(Usd.Notice.ObjectsChanged, self._changed, stage)
+
+    def _changed(self, notice, sender) -> None:
+        if self.consumers is None:
+            return
+        for path in notice.GetResyncedPaths():
+            if path.IsPropertyPath():
+                if is_exec_input_name(path.name):
+                    self.consumers = None
+                    return
+            elif path.HasPrefix(_CHUNKS_ROOT_PATH) or _CHUNKS_ROOT_PATH.HasPrefix(path):
+                # Chunk prims live under /chunks: a cook making the meshes it writes (a
+                # resync of /hh/body) changes no wiring, and dropping the map for it
+                # dropped it on every cook.
+                self.consumers = None
+                return
+        for path in notice.GetChangedInfoOnlyPaths():
+            if path.IsPropertyPath() and is_exec_input_name(path.name):
+                self.consumers = None
+                return
+
+
+_CHUNKS_ROOT_PATH = Sdf.Path(_CHUNKS_ROOT)
+
+
+def _consumer_cache(stage: Usd.Stage, scene) -> _ConsumerCache:
+    """The scene's cache for `stage`. Kept on the scene, which holds its stage anyway: a cache
+    of its own holding stages would keep every stage it ever saw alive."""
+    key = (stage.GetRootLayer().identifier, stage.GetSessionLayer().identifier)
+    cache = getattr(scene, "_exec_consumer_cache", None)
+    if cache is None or cache.key != key or cache.stage != stage:
+        cache = _ConsumerCache(stage)
+        cache.key, cache.stage = key, stage
+        try:
+            scene._exec_consumer_cache = cache
+        except AttributeError:   # a scene that takes no attributes: no cache, as before
+            pass
+    return cache
+
+
+def _exec_consumers(stage: Usd.Stage, scene=None) -> dict[str, set[str]]:
     """Source prim path -> the prim paths whose exec inputs take it, over the whole stage.
 
     Every slot: a chunk feeding a merge's slot 2 is as consumed as one feeding slot 0, and
     calling it a tail would wire a view to the middle of a live branch. One traversal,
-    shared by exec_downstream and exec_tails.
+    shared by exec_downstream and exec_tails, kept until the wiring changes
+    (_ConsumerCache): callers read it, never change it.
 
     Only Chunk prims carry exec inputs, so everything else is skipped on its type name:
     reading the attributes of every scene prim (a landscape's thousands) on each call was
     seconds of a scatter-heavy cook, as every Scatter asks for its upstream stage.
     """
+    if scene is None:
+        return _read_exec_consumers(stage)
+    cache = _consumer_cache(stage, scene)
+    if cache.consumers is None:
+        cache.consumers = _read_exec_consumers(stage)
+    return cache.consumers
+
+
+def _read_exec_consumers(stage: Usd.Stage) -> dict[str, set[str]]:
     consumers: dict[str, set[str]] = {}
     for prim in stage.Traverse():
         if prim.GetTypeName() != _CHUNK_PRIM_TYPENAME:
@@ -7385,7 +7455,7 @@ def exec_tails(
     Returns:
         The tail chunks.
     """
-    consumed = _exec_consumers(stage)
+    consumed = _exec_consumers(stage, scene)
 
     def taken_here(c) -> bool:
         # Only a taker in this graph (a sibling prim) makes c a middle link. One outside it, a
@@ -7686,7 +7756,7 @@ def exec_downstream(
     Returns:
         The downstream chunks. start itself is excluded, even when a cycle leads back to it.
     """
-    consumers = _exec_consumers(stage)
+    consumers = _exec_consumers(stage, scene)
     prim_to_chunk = {get_chunk_prim_path(c): c for c in scene.get_chunks()}
     start_path = get_chunk_prim_path(start)
     seen = {start_path}

@@ -74,7 +74,8 @@ needs in its `requirements`, and usdview asks before installing it (see
 | Delete | Removes a group of faces, keeps only it, or hides it as holes | |
 | Move Points | Moves, rotates, scales or pushes a group along its normals, about a pivot you pick, with a soft falloff measured to its points, its surface or along one axis; one handle | |
 | Nudge | Sculpt brush: push, pull, smooth; strokes kept by position | |
-| Edit Mesh | Hand edits on one mesh as a stack of steps (move, extrude, delete, loop cut), each picked in the viewport | `extruded`, `extrude_sides` |
+| Edit Mesh | Box modelling as in Blender's edit mode (move, extrude, delete, loop cut) on the latest mesh, which the node keeps, with Blender's E, S, G, R, X keys in the viewport, 1, 2, 3 for points, edges, faces, and L for a loop cut. Each step picks points, edges or faces; Extrude goes along the normals or X, Y, Z with a scale (E, E Z, then S), or freely with a transform handle, and edges extrude as a strip of quads. Scripts and agents write the steps as rows: see [Edit Mesh](#edit-mesh) | `extruded`, `extrude_sides`, `loop_cut` |
+| SDF Sculpt | Fuses meshes (cubes, spheres, any closed mesh, placed with Transform) into one: each a signed distance field, joined in a list that fills itself from the meshes under Shapes, each row Add, Subtract or Intersect with a Blend that rounds the join; meshed once, at a preview resolution or finer with Detail on Final. Remove Shapes (on) deactivates the meshes fused | the fused mesh |
 | Extrude | Pushes faces out along their normals, with inset, end scale (an even taper) and divisions, spaced evenly or at the rows of the mesh round them (a lining inside planking) | `extruded`, `extrude_sides` |
 | Inset | Shrinks faces inward with a border ring | `inset`, `inset_border` |
 | Knife Cut | Slices the faces under a line drawn in the viewport | `cut_edges` |
@@ -84,7 +85,7 @@ needs in its `requirements`, and usdview asks before installing it (see
 | Deform | Bends, twists or tapers along an axis, within a range, from either end or from the middle; a taper can narrow one way only (a V) | |
 | Displace | Pushes points by noise or a wave, along their normals or an axis: a boulder's lumps, bark, fabric creases (the mesh needs points across its faces) | |
 | UV Project | Box, planar, cylinder or sphere UVs on a group, projected at rest (so a bend below keeps them straight) or on the current shape | `st` |
-| Subdivide | Splits faces into quads at their centres and edge middles; keeps the shape, or Smooth rounds it | |
+| Subdivide | Method Renderer (new chunks): marks the mesh catmullClark (bilinear without Smooth) and leaves the cage, so the renderer subdivides it with OpenSubdiv as it draws, at its complexity. Method Bake (saved networks, and any Group): splits faces into quads at their centres and edge middles; keeps the shape, or Smooth rounds it, keeping creased edges sharp | |
 | Mirror | Cuts the mesh at a plane, keeps one side and mirrors it across, welded down the middle | `mirrored` |
 | Bridge | Joins two patches of faces with a tube of quads, straight or curved: a handle, a strut, a tunnel; ends with different numbers of edges are lofted (a square to a circle) | `bridge` |
 | Solidify | Gives a surface thickness: a sheet becomes a closed plate, a closed mesh a hollow shell | `solidify_back`, `solidify_rim` |
@@ -107,6 +108,113 @@ point is on an edge, so an Edge Field marks everything. Smooth rounds the mesh o
 (Catmull-Clark) as real points, so a scatter or a field below sees the smooth surface;
 setting the mesh's `subdivisionScheme` to `catmullClark` only smooths it when USD draws
 it, and the chunks below still see the coarse mesh.
+
+**Creases** make a hard edge without support loops. Edit Mesh's Crease step writes them as the
+mesh's `creaseIndices`, `creaseLengths` and `creaseSharpnesses`; the mesh chunks carry them
+through their edits (a loop cut across a creased edge leaves both halves creased), and Smooth
+Subdivide keeps them sharp by OpenSubdiv's semi-sharp rules, writing out what is left of each
+sharpness. The renderer reads the same attributes on a `catmullClark` mesh.
+
+## Edit Mesh
+
+Edit Mesh is box modelling: start from a Cube (or any mesh), pick faces, extrude them, scale
+them, move them, cut loops across them. It is the chunk for a shape no other chunk makes and
+no file has: a stool, a bottle, a banana.
+
+**The node holds the latest mesh.** **Steps** has the edit in work, whose values you can still
+change. The next edit puts it into the mesh, which saves with the scene, and Ctrl+Z takes edits
+back one at a time. For a way back further than undo, save versions of the scene. So one Edit Mesh
+holds a whole model: a hand made of 130 edits opens in 0.3 s, where a node or a row for each took
+10 s.
+
+- **Apply** puts the steps into the mesh now. **Remove Last** drops the last step.
+- **Start Over** drops every edit and begins again from the mesh above. A change to that mesh
+  after the first edit does not come through; the readout says when there is one. What does not
+  hang off the points and faces (the transform, the material) still comes from above.
+- **Keep Steps** (off) keeps every edit as a row, done again in order on each cook. Use it when the
+  first mesh or an early step will change, and pick by group name: points, edges and faces picked
+  by number are other ones once a step above changes the mesh.
+- A scene saved before this opens as it was, with all its steps. The next edit puts them into the
+  mesh.
+- An animated mesh keeps its steps.
+
+**In usdview**, select the chunk and its mesh shows by the step's Mode: a dot on each point,
+or the edges or faces themselves, lit under the mouse and white when picked. Click one to pick
+it, Shift adds, Ctrl toggles, C brushes, a click on nothing lets go.
+
+**Points, edges or faces:** press 1, 2 or 3 over the mesh, as Blender's select modes. What is
+picked comes along as the new kind: faces picked, then 2, picks their edges (points to edges
+or faces keeps only those whose points are all picked). The step's Mode column does the same
+by hand. Then, over the mesh:
+
+| Key | Does |
+| --- | --- |
+| E | Extrude the pick; the mouse sets how far |
+| S | Scale the pick (after E: the extrude's end scale) |
+| G | Move the pick |
+| R | Rotate the pick |
+| X | Delete the pick: faces, or the faces a picked edge or point is on |
+| V | Rip the pick: tear the mesh open along picked edges (or the edges between picked points); picked faces tear off along their border |
+| F | Fill the pick: picked open edges, or the open edges between picked points, get faces (two edges a quad, a hole quads across it, the borders of two separate pieces a ring joining them) |
+| M | Merge the pick into one point; the step's Merge menu has Collapse (each run of picked edges to a point) and By Distance (points nearer than Distance) |
+| 1, 2, 3 | Pick points, edges or faces from now on |
+| L | Loop Cut: hover an edge to see the loop, click to cut, move the mouse to slide it along the edges, click to settle (Esc: back to the middle); its new edges stay picked, so S scales them |
+| X, Y, Z | Lock a running E, S, G or R to an axis |
+| click, Enter / Esc | Keep / drop |
+
+Each key adds a step. After the last step its dots show its result, with an extrude's new top
+still picked, so E, S, E runs as in Blender. Picking alone never changes the mesh. The `+
+Extrude`, `+ Delete` (and the other) buttons add a step on the current pick; a Loop Cut shows
+the loop under the mouse before the click. The dots and edges hide behind the step's own mesh,
+not a smoothed one further down, unless the viewport is in wireframe.
+
+**From a script or an agent**, write the rows. Each row is a dict by column name:
+
+| Column | For |
+| --- | --- |
+| `op` | `Move`, `Extrude`, `Delete`, `Loop Cut`, `Rip`, `Rip Fill` (Blender's Alt+V: the picked edges open by `distance` and the gap is filled round a new line, the points `rip_line`; new edges right there with no loop cut through the rest), `Fill` (Blender's F: faces over the picked open edges, the group `filled`), `Merge` (Blender's M, by `merge`: `At Center`, `Collapse`, or `By Distance` with `distance`; the group `merged`), `Circle` (the picked points round onto a circle in their plane, as LoopTools' Circle: a 3 x 3 patch becomes round), `Crease` (Blender's Shift+E: the picked edges, or picked faces' border, stay sharp when subdivided) |
+| `pick` | What it works on: a group name (`top`, `extruded`), `faces 0-3 8`, `points 3 7`, `edges 3/7`; `*` is all, `^name` takes away. Bare numbers are faces |
+| `mode` | `Auto` (faces for Extrude and Delete, points for the rest), `Points`, `Edges`, `Faces` |
+| `tx` `ty` `tz`, `rx` `ry` `rz`, `sx` `sy` `sz`, `soft` | Move: by how much, about the pick's middle; Soft Radius pulls the points round it along |
+| `direction`, `distance`, `inset`, `end_scale` | Extrude: `Normal`, `X`, `Y`, `Z` or `Free` (placed by tx..sz), how far, the top's inset, the top's scale |
+| `cuts`, `position` | Loop Cut: how many loops across the picked edge, where one goes |
+| `sharpness` | Crease: 0 (takes a crease off) to 10 (a hard edge); each level of subdivision uses up 1 |
+
+A Rip on a closed loop parts the mesh in two pieces whose borders lie on each other: a parting
+line for a two-shell product. Name the loop's points on the cage with Select (Points, a thin
+Box), shape on (extrudes and the mirror carry the group to the copies), Rip by that name, then
+Separate with Group `*` and Each Piece makes each shell its own prim to subdivide and solidify.
+
+Name faces with Select first and pick them by name: picking by number breaks when the mesh
+before it changes, a group follows it. Each Extrude names what it made `extruded` (the new
+top) and `extrude_sides`, so the next step picks `extruded` to keep going:
+
+```python
+from usd_chunks import Scene, chunk
+
+with Scene.new() as scene:
+    c = scene.create
+    with chunk.change_block():
+        box = c.cube(prim_path="/World/stool")
+        top = c.select_elements(box, prim_path="/World/stool", group="top",
+                                method="Facing", dx=0.0, dy=1.0, dz=0.0)   # the faces facing +Y
+        stool = c.edit_mesh(top, prim_path="/World/stool", steps=[
+            {"op": "Extrude", "pick": "top", "distance": 0.3, "end_scale": 0.6},   # a neck
+            {"op": "Extrude", "pick": "extruded", "distance": 0.5, "end_scale": 1.6},  # the seat
+            {"op": "Move", "pick": "extruded", "ty": 0.1},
+        ])
+        smooth = c.subdivide(stool, prim_path="/World/stool", levels=2, smooth=True)
+    scene.set_output(smooth)
+```
+
+Through MCP the same rows go to `set_params(chunk="EditMesh", params={"steps": [...]})`. The
+list replaces the rows there, so a batch that came out wrong is sent again, corrected. When it is
+right, `press_button("EditMesh", "apply")` puts it into the mesh, and the next batch goes to the
+same node. In Python: `node.get_param("apply").click()`, then `scene.set(node, steps=[...])`, outside a
+`change_block`. A model whose steps you want to change later keeps them: don't press Apply. Then read the chunk's `readout`: it counts the
+steps and names any that were skipped (`2 Move: skipped: there is no group called 'tpo'`) or
+picked nothing, and `inspect_prims` or a viewport image shows the shape. Build in a few steps
+at a time and look, as you would by hand.
 
 ## Melt
 
@@ -172,6 +280,11 @@ tools in usdview:
 - **Which end Loop Cut measures from** is the picked edge's lower-numbered point, which a
   click doesn't show; Flip turns it round. (Offset places loops by distance, and Mirrored
   puts the same loops in from the far end, so a support loop near both ends is one chunk.)
+- **A second Loop Cut along the same axis cuts every stretch.** On a box with two loops across
+  Y, Offset 0.05 put a loop in each of the three stretches, not one; the box bot's body grew to
+  40,000 faces that way. At puts a loop at each coordinate given ('0.292 0.305', in the mesh's own
+  units) whatever loops are there. The readout gives the faces before and after; Edit Mesh calls
+  out a step that made four times the faces, and names a picked group that is empty.
 - **Picking four corner faces by params** took two Box selects and two Group Edits. In the
   viewport it is four clicks.
 - **Several brush chunks on one mesh:** B uses the one nearest the view unless you select the
