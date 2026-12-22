@@ -2008,6 +2008,7 @@ class ChunkStageSync(metaclass=RegistrySingleton):
         # the gutted layer to the next open of the same path in the same process either way.
         reconcile_edit_targets(stage, self._scene, protect_root_layer=True)
 
+    @chunk_notice.first_hand_values
     def _on_attr_changed(self, notice, sender):
         if not self.initialized or not self._stage:
             return
@@ -2023,11 +2024,7 @@ class ChunkStageSync(metaclass=RegistrySingleton):
                     chunk = owner.get_chunk()
                     if chunk and id(chunk) in self._chunk_prim_paths:
                         self._sync_param_input(chunk, owner)
-                        # Once per chunk per batch or solve: a Wedge change writes hundreds of params,
-                        # and each refresh reads every param the chunk has.
-                        refresh = functools.partial(self._refresh_gizmo_anchors, chunk)
-                        if not chunk_cook.defer_to_batch_end(("gizmo_anchors", id(chunk)), refresh):
-                            refresh()
+                        self._refresh_gizmo_anchors_soon(chunk)
                         self._follow_composed(chunk, owner)
                 elif isinstance(owner, core.ChunkVectorBase):
                     chunk = owner.get_chunk()
@@ -2046,7 +2043,7 @@ class ChunkStageSync(metaclass=RegistrySingleton):
                     # Not while a file loads: its arrays are what the rows are read from.
                     if not _loading and self._records_param_writes(owner):
                         self._sync_list_rows(chunk, owner)
-                    self._refresh_gizmo_anchors(chunk)
+                    self._refresh_gizmo_anchors_soon(chunk)
             return
 
         if attr_sender.name != "name":
@@ -2654,6 +2651,17 @@ class ChunkStageSync(metaclass=RegistrySingleton):
                         # above; clear it now so this vector's own future storage-attr writes
                         # don't misfire into a stale variant scope.
                         vector._var_selections = ()
+
+    def _refresh_gizmo_anchors_soon(self, chunk: core.ChunkBase) -> None:
+        """Refresh a chunk's gizmo anchors now, or once when the batch or solve has settled.
+
+        Once per chunk: a Wedge change writes hundreds of params, and each refresh reads every
+        param the chunk has. In a batch it waits for the chunk's cook, which a handle's
+        position may be worked out from.
+        """
+        refresh = functools.partial(self._refresh_gizmo_anchors, chunk)
+        if not chunk_cook.defer_to_batch_end(("gizmo_anchors", id(chunk)), refresh, after_cook_of=chunk):
+            refresh()
 
     def _refresh_gizmo_anchors(self, chunk: core.ChunkBase) -> bool:
         """Keep every gizmo's anchor rel pointing at the prim the chunk currently targets.

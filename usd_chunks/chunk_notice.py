@@ -1811,9 +1811,37 @@ def _dispatch_global(alias: ChunkNoticeAlias, notice, sender):
     dispatch = _global_dispatches.get(alias)
     if not dispatch:
         return
+    connections = list(dispatch.subscribers)
+    if alias is ChunkNoticeAlias.ATTRIBUTE_CHANGED and _is_relayed_value(notice, sender):
+        connections = [c for c in connections if not getattr(c.get_method(), "_first_hand_values", False)]
+    if not connections:
+        return
     origin = _NoticeOrigin(notice)
-    for connection in list(dispatch.subscribers):
+    for connection in connections:
         connection.handle_callback(notice, sender, origin=origin)
+
+
+def _is_relayed_value(notice, sender) -> bool:
+    """Whether a value change is being passed on by something above the param it was made on.
+
+    A solve announces a change at every level that owns it: the param, its row, the list, the
+    chunk, the scene. Only the first two, the attribute sender and the object holding the
+    value, are the change itself.
+    """
+    source = notice.data
+    return (getattr(source, "name", None) == "value" and sender is not source
+            and hasattr(source, "get_owner") and sender is not source.get_owner())
+
+
+def first_hand_values(meth):
+    """Mark a global ATTRIBUTE_CHANGED callback to hear a value change from its param only.
+
+    For a callback that works on the param in the notice whoever sent it, so each relay up
+    the owners would only repeat it: an Edit Mesh step's 21 fields, relayed through the row,
+    the list, the chunk and the scene, were most of what building a network cost.
+    """
+    meth._first_hand_values = True
+    return meth
 
 
 @functools.lru_cache(maxsize=4096)

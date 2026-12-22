@@ -85,7 +85,7 @@ import numpy as np
 from pxr import Gf, UsdGeom
 from scipy.spatial import cKDTree
 
-from usd_chunks import chunk
+from usd_chunks import chunk, chunk_cook
 from usd_chunks.gizmo import runtime as chunk_gizmo
 
 
@@ -690,6 +690,7 @@ def execute(node: chunk.Chunk) -> None:
     readout = node.get_param("readout")
     mesh = _first_mesh(node)
     if mesh is None:
+        _REPLAYS.pop(id(node), None)
         readout.value = "pick a mesh"
         return
     result = replay(node, mesh)
@@ -735,8 +736,20 @@ def gizmos(node):
     return out
 
 
-def _before(node, i):
-    result = replay(node)
+def _cooked_replay(node):
+    """The last cook's replay while it still holds: nothing waits to cook and no row differs.
+
+    Spares composing the stage above the chunk again only to find the mesh it just read.
+    """
+    cached = _REPLAYS.get(id(node))
+    if cached is None or not chunk_cook.settled(node):
+        return None
+    rows = _rows(node)
+    return cached[2] if cached[1] == [repr(_row(node, i)) for i in range(rows.size)] else None
+
+
+def _before(node, i, result=None):
+    result = result or replay(node)
     return (result, result.states[i]) if result is not None and i < len(result.states) else (None, None)
 
 
@@ -882,9 +895,9 @@ def gizmo_picked(node, gizmo):
     return np.flatnonzero(_picked_mask(node, i, state))
 
 
-def _pivot(node, i):
+def _pivot(node, i, result=None):
     """A Move's or free Extrude's pivot (the middle of its pick, before the move) and its state, or (None, None)."""
-    _result, state = _before(node, i)
+    _result, state = _before(node, i, result)
     if state is None:
         return None, None
     mask = mesh_edit.convert(state.topo, _picked_mask(node, i, state), _element(_row(node, i)), mesh_edit.POINT)
@@ -896,7 +909,7 @@ def gizmo_offset(node, gizmo):
     kind, i = _handle_row(gizmo)
     if kind != "move" or i is None:
         return None
-    pivot, _state_ = _pivot(node, i)
+    pivot, _state_ = _pivot(node, i, _cooked_replay(node))
     if pivot is None:
         return None
     return tuple(_matrix(_row(node, i), pivot).Transform(Gf.Vec3d(*pivot)))
