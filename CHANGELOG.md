@@ -46,6 +46,9 @@ This file starts with the first release; development before that is in the commi
 - `scene.create.<name>` for a name it doesn't have names the chunks close to it, or says the
   USD has no MaterialX node definitions when a MaterialX shader is asked for in one without
   them (pip's usd-core), instead of always asking "is USD_CHUNK_DIRS set?".
+- `scene.create.light(intensity=...)` works on a branch the network's output doesn't show. The
+  Light was blocked there and never cooked, so the params its cook builds weren't there yet and
+  the call raised "has no param 'intensity'".
 - Rest On Surface sets a prim with PointInstancers (a Swedish House, with its windows and roof
   tiles) down on what is drawn: it counted the prototypes under an instancer, which sit where
   they were modelled and not where the instances are, and held the house about 1 m off the
