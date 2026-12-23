@@ -62,6 +62,10 @@ This file starts with the first release; development before that is in the commi
   its button in `main()` even with no Qt app to make it in.
 - `scene.set(chunk, target=...)` sets the param named `target` (Emit, Attach, Frame Camera, Snap
   To Surface and four more) instead of raising "got multiple values for argument 'target'".
+- A network with a chunk that loads as a placeholder (its module missing, renamed or off
+  `USD_CHUNK_DIRS`) shows the chain wired above it again: the view stopped at the
+  placeholder and left everything above it muted, so a terrain with its flatten chunk
+  missing drew an empty viewport.
 - Rest On Surface sets a prim with PointInstancers (a Swedish House, with its windows and roof
   tiles) down on what is drawn: it counted the prototypes under an instancer, which sit where
   they were modelled and not where the instances are, and held the house about 1 m off the
