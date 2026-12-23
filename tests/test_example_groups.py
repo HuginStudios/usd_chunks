@@ -7,6 +7,7 @@ committed .usda files are what agents use, so the example runs against those.
 from __future__ import annotations
 
 import runpy
+import shutil
 import sys
 from pathlib import Path
 
@@ -81,3 +82,16 @@ def test_group_params_override_on_the_saved_network(used) -> None:
         after = list(UsdGeom.PointInstancer(stage.GetPrimAtPath("/World/rocks")).GetPositionsAttr().Get())
         assert len(after) == 200 and after != before
         assert len([p for p in stage.GetPrimAtPath("/World/stairs").GetChildren() if p.IsActive()]) == 5
+
+
+def test_the_saved_network_opens_from_another_folder(used, tmp_path) -> None:
+    # The network named the groups by their absolute path in this checkout, so it opened
+    # only on this machine: the browser editor, given the folder, found 3 files missing.
+    moved = tmp_path / "moved"
+    shutil.copytree(used, moved)
+    with Scene.open(str(moved / "groups_network.usda")) as scene:
+        for name in ("Rocks", "Stairs"):
+            path = scene.get_chunk(name).get_param("file_path").value
+            assert not Path(path).is_absolute(), f"{name} reads {path}"
+        rocks = UsdGeom.PointInstancer(scene.get_stage().GetPrimAtPath("/World/rocks"))
+        assert len(rocks.GetPositionsAttr().Get()) == 200
