@@ -1283,10 +1283,17 @@ class SceneSender(chunk_notice.ChunkNoticePropagator):
         """Set params by name, as `set` does, without the hidden-param warning."""
         for name, value in params.items():
             param = _scripted_param(target, name, grow=True)
-            if param is None:
-                if chunk_cook.is_deferring() and chunk_cook.is_cook_stale(target):
+            if param is None and chunk_cook.is_cook_stale(target):
+                if chunk_cook.is_deferring():
                     _await_param(target, name, value)
                     continue
+                # Not cooked yet: a chunk made outside the active view's chain is blocked, so
+                # a param its cook builds (a Light's intensity) was not there to set, though
+                # it is for the same chunk made on the view's chain. Cooked once here, as
+                # scene.cook(target) does, it builds them.
+                self.cook(target)
+                param = _scripted_param(target, name, grow=True)
+            if param is None:
                 raise KeyError(_no_param(target, repr(name)))
             if _is_rows(param) and not isinstance(value, ChunkParamBase):
                 _set_rows(target, name, param, value)
