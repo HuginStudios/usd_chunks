@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 from pxr import Gf, Sdf, Usd, UsdGeom
 
-from usd_chunks import Scene
+from usd_chunks import Scene, chunk_registry
 
 
 @pytest.fixture
@@ -115,6 +115,15 @@ def writer():
     pytest.importorskip("OpenEXR")
     pytest.importorskip("PIL")
     return importlib.import_module("chunks.datasets.kitti_writer")
+
+
+def test_writer_takes_the_pillow_pip_installs_now(scene):
+    # The writer asked for Pillow<13, so where Pillow 13 was installed the dependency check
+    # counted it as missing, and a load that failed for another reason (pip's usd-core has
+    # no pxr.CameraUtil) was reported as "it needs Pillow". It runs on Pillow 13.
+    requirements = chunk_registry.ChunkRegistry().get_chunk_module("kitti_writer").config.requirements
+    pillow = next(r for r in requirements if chunk_registry.split_requirement(r)[0].lower() == "pillow")
+    assert chunk_registry._satisfies("13.0.0", chunk_registry.split_requirement(pillow)[1]), pillow
 
 
 def test_writer_roots_keep_their_defaults_when_nothing_is_selected(scene, writer):
