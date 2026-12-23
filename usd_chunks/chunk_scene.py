@@ -17,6 +17,7 @@ gone, because chunk_core cannot import this module without a cycle.
 from __future__ import annotations
 
 import contextlib
+import difflib
 import threading
 import logging
 import weakref
@@ -1959,6 +1960,30 @@ def _vector_parts(param) -> list:
     return list(getter()) if getter is not None and getattr(param, "value", None) is None else []
 
 
+def _unknown_chunk(name: str, variants: Mapping[str, Any]) -> str:
+    """Why scene.create has no `name`: no chunks found at all, or none by that name.
+
+    "Is USD_CHUNK_DIRS set?" was the whole answer even with every chunk found, so a script
+    asking for a MaterialX shader in a USD built without MaterialX (pip's usd-core) was sent
+    to check a setting that was fine.
+    """
+    modules = [m.module_name.split(".")[-1] for m in chunk_registry.ChunkRegistry().get_chunk_modules()]
+    if not modules:
+        return f"No chunk module or variant called {name!r}: no chunks were found -- is USD_CHUNK_DIRS set?"
+    text = f"No chunk module or variant called {name!r}."
+    if near := difflib.get_close_matches(name, [*modules, *variants], n=3, cutoff=0.75):
+        text += f" Close: {', '.join(near)}."
+    # Nothing like it: a menu entry made from a shader registry exists only where the
+    # registry has it. MaterialX Shader offers one per MaterialX node definition, and pip's
+    # usd-core has none.
+    elif "mtlx_shader" in modules and not any(
+            v is not None and v.module.module_name.split(".")[-1] == "mtlx_shader" for v in variants.values()):
+        text += (" If it is a MaterialX shader (standard_surface, ...): this USD has no MaterialX"
+                 " node definitions, so there are none to make; use a USD built with MaterialX,"
+                 " as usdview's is.")
+    return text
+
+
 def _warn_hidden(target: ChunkBase, names: Iterable[str]) -> None:
     """Warn about the params in `names` that target hides, as its other settings leave
     them unused: a Mesh set to sphere hides the tube's `radius`."""
@@ -2083,7 +2108,7 @@ class Creator:
             )
         variants = self._variant_entries()
         if name not in variants:
-            raise AttributeError(f"No chunk module or variant called {name!r} -- is USD_CHUNK_DIRS set?")
+            raise AttributeError(_unknown_chunk(name, variants))
         if variants[name] is None:
             raise AttributeError(
                 f"{name!r} names more than one variant; create its module and set the "
