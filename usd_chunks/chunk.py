@@ -241,6 +241,13 @@ class Vector(ChunkVectorBase):
     @override
     def __attrs_post_init__(self):
         super().__attrs_post_init__()
+        if not self.name:
+            # Its values are the attribute inputs:<name>: with none, a value set on it can't be
+            # written (USD refuses "inputs:"), and a Checkbox one is dropped on save.
+            logger.warning(
+                "A Vector (%s) was made with no name, so its values can't be saved or wired: "
+                "give it one, chunk.Vector(\"name\", ...).", "/".join(map(str, self.suffixes or ())) or "no suffixes",
+            )
         if self.gizmo is not None:
             _check_gizmo_sugar(self.name, self.gizmo, scalar=False)
 

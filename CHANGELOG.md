@@ -52,6 +52,9 @@ This file starts with the first release; development before that is in the commi
 - Property Editor no longer adds an edit for a float or color it only showed. Its float32
   value (0.18 read as 0.18000000715) and the widget's 0.18 counted as different, so a
   frontend refreshing the widgets added `inputs:diffuseColor = ...` lines nobody set.
+- A Vector made with no name no longer logs "Ill-formed SdfPath" on every cook or draws ports
+  nothing can be wired to; making one warns instead, since its values can't be saved: give
+  it a name, `chunk.Vector("name", ...)`.
 - Rest On Surface sets a prim with PointInstancers (a Swedish House, with its windows and roof
   tiles) down on what is drawn: it counted the prototypes under an instancer, which sit where
   they were modelled and not where the instances are, and held the house about 1 m off the
