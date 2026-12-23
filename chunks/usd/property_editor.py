@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 
 from pxr import Sdf, Tf, Usd
@@ -66,6 +67,21 @@ _SINGLE_ELEMENT_ARRAYS = {
 # ---------------------------------------------------------------------------
 # The edit list
 # ---------------------------------------------------------------------------
+
+
+def _same(a, b) -> bool:
+    """Whether two _jsonable values are the same edit, to float precision.
+
+    A float or color attribute is float32: 0.18 reads back as 0.18000000715255737, while its
+    widget holds 0.18. Compared exactly, a frontend writing a widget's own value back (a
+    param panel refreshing) recorded every such property as an edit.
+    """
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
+    numbers = all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (a, b))
+    if numbers and (isinstance(a, float) or isinstance(b, float)):
+        return math.isclose(a, b, rel_tol=1e-6, abs_tol=1e-7)
+    return a == b
 
 
 def _jsonable(value):
@@ -257,7 +273,7 @@ def _sync_widgets(node) -> None:
             prop = widget.user_data[_PROP]
             shown = edits.get(prop, values.get(prop))
             widget.user_data[_SHOWN] = shown
-            if shown is None or _jsonable(widget.value) == shown:
+            if shown is None or _same(_jsonable(widget.value), shown):
                 continue
             try:
                 widget.value = tuple(shown) if isinstance(shown, list) else shown
@@ -440,7 +456,7 @@ def _on_widget_changed(owner, notice, sender):
     prop = owner.user_data.get(_PROP)
     value = _jsonable(owner.value)
     edits = read_edits(node)
-    if prop is None or edits.get(prop, owner.user_data.get(_SHOWN)) == value:
+    if prop is None or _same(edits.get(prop, owner.user_data.get(_SHOWN)), value):
         return
     edits[prop] = value
     owner.user_data[_SHOWN] = value
