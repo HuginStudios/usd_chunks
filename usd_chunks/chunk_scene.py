@@ -2090,7 +2090,13 @@ class Creator:
         def create(*inputs: ChunkBase, name: str | None = None, **params):
             # A module's main() may return helpers alongside its chunk; the first is the one
             # the params are for, the rest go into the scene beside it.
-            primary, *extra = entry.create()
+            made = entry.create()
+            if not made:
+                # The module didn't load (a package this Python lacks): say so, as the Tab menu
+                # does, not "not enough values to unpack".
+                why = getattr(getattr(entry, "module", None), "load_error", None) or "see the log"
+                raise RuntimeError(f"{getattr(entry, 'label', name)} could not load: {why}")
+            primary, *extra = made
             placed = self._scene.place(primary, inputs, name, **params)
             for c in extra:
                 self._scene._add_scripted(c)
