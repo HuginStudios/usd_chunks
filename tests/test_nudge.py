@@ -136,3 +136,44 @@ def test_no_mesh_and_no_strokes_are_not_errors(scene):
     grid = _grid(scene)
     other = scene.add("nudge", grid, prim_path="/grid")
     assert "paint on the mesh" in other.get_param("readout").value
+
+
+def _big_grid(scene, width=100.0):
+    """A 100-unit grid with its points 2 units apart: far bigger than Nudge's first Size."""
+    return scene.add("mesh", mesh_type="grid", prim_path="/grid", dimx1=51, dimy1=51, width1=width, height2=width)
+
+
+def test_a_new_nudge_sizes_its_brush_to_the_mesh_so_a_stroke_shows(scene):
+    """Size is in scene units, so a fixed first Size was lost between the points of a big
+    mesh: on a 100-unit grid a stroke recorded dabs and moved nothing."""
+    grid = _big_grid(scene)
+    nudge = scene.add("nudge", grid, prim_path="/grid")
+    stage = scene.get_stage()
+    size = nudge.get_param("radius")
+    assert size.value == pytest.approx(10.0)
+    assert size.max_value >= size.value
+
+    before = _points(stage, "/grid")
+    _stroke(nudge, (0, 0, 0), (1, 0, 0), (2, 0, 0))
+    assert (_points(stage, "/grid")[:, 1] - before[:, 1]).max() > 0.5
+
+
+def test_the_size_follows_the_mesh_until_it_is_set_by_hand(scene):
+    grid = _big_grid(scene, width=4.0)
+    nudge = scene.add("nudge", grid, prim_path="/grid")
+    assert nudge.get_param("radius").value == pytest.approx(0.4)
+
+    grid.get_param("width1").value = 100.0
+    grid.get_param("height2").value = 100.0
+    assert nudge.get_param("radius").value == pytest.approx(10.0)
+
+    nudge.get_param("radius").value = 3.0
+    grid.get_param("width1").value = 50.0
+    assert nudge.get_param("radius").value == pytest.approx(3.0)
+
+
+def test_a_brush_smaller_than_the_gap_between_points_says_so(scene):
+    grid = _big_grid(scene)
+    nudge = scene.add("nudge", grid, prim_path="/grid", radius=0.25)
+    readout = nudge.get_param("readout").value
+    assert "smaller than the 2 between points" in readout, readout
