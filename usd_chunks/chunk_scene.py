@@ -1247,7 +1247,7 @@ class SceneSender(chunk_notice.ChunkNoticePropagator):
         _warn_hidden(new, params)
         return new
 
-    def set(self, target: ChunkBase, **params) -> None:
+    def set(self, target: ChunkBase, /, **params) -> None:
         """Set a chunk's params by name.
 
         A plain value is assigned. A param (`other.get_param("prim_path")`) connects this
@@ -1272,6 +1272,9 @@ class SceneSender(chunk_notice.ChunkNoticePropagator):
 
         Several params cook once, together, not once each: `set(birches, max_count=90,
         scale_max=1.6)` cooked a scatter twice, the first time with only half of the edit.
+
+        The chunk is positional only, so a param named `target` (Emit's, Attach's) is set
+        like any other.
         """
         # A batch only when it saves something; one param solves as it always did.
         batch = chunk_cook.batched_solve() if len(params) > 1 else contextlib.nullcontext()
