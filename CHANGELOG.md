@@ -21,6 +21,9 @@ This file starts with the first release; development before that is in the commi
 
 ### Fixed
 
+- KITTI Writer takes Pillow 13. It asked for Pillow below 13, so where 13 was installed the
+  dependency check counted Pillow as missing, and a load that failed for another reason
+  said "it needs Pillow>=10,<13, which is not installed" instead of the real cause.
 - Rest On Surface sets a prim with PointInstancers (a Swedish House, with its windows and roof
   tiles) down on what is drawn: it counted the prototypes under an instancer, which sit where
   they were modelled and not where the instances are, and held the house about 1 m off the
