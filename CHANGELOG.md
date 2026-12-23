@@ -41,6 +41,8 @@ This file starts with the first release; development before that is in the commi
   nothing. A new Nudge now sizes its brush to a tenth of the mesh, follows the mesh's
   size until you set Size yourself, and its status line says when Size is smaller than
   the gap between points.
+- Scatter Points shows Proxy Share once Proxy is Bounds or Full. It stayed hidden, and a
+  script that set it was warned the value had no effect, though the proxy used it.
 - Rest On Surface sets a prim with PointInstancers (a Swedish House, with its windows and roof
   tiles) down on what is drawn: it counted the prototypes under an instancer, which sit where
   they were modelled and not where the instances are, and held the house about 1 m off the
