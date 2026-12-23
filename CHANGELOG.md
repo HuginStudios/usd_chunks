@@ -66,6 +66,11 @@ This file starts with the first release; development before that is in the commi
   `USD_CHUNK_DIRS`) shows the chain wired above it again: the view stopped at the
   placeholder and left everything above it muted, so a terrain with its flatten chunk
   missing drew an empty viewport.
+- Reload Chunks reads again the helper modules beside the chunks too (`mesh_edit`,
+  `solid_field`, `groom_core`), which the modelling and groom chunks keep in `sys.modules`:
+  an edit to a helper now runs after Reload Chunks, and in the browser Rock no longer stays
+  failed, until the page is reloaded, when it first loaded before SciPy had.
+
 - Rest On Surface sets a prim with PointInstancers (a Swedish House, with its windows and roof
   tiles) down on what is drawn: it counted the prototypes under an instancer, which sit where
   they were modelled and not where the instances are, and held the house about 1 m off the
