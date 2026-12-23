@@ -36,6 +36,11 @@ This file starts with the first release; development before that is in the commi
 - A Reference chunk pointed at a saved network by a relative path (`groups/stairs.usda`)
   hosts it, as an absolute path does. It looked for the file from the working directory,
   found none, and put the network under /<file name>, where its chunks made nothing.
+- Nudge works on a mesh of any size. Its Size was 0.25 scene units with a slider that
+  stopped at 5, so on a 100-unit grid a stroke landed between the points and moved
+  nothing. A new Nudge now sizes its brush to a tenth of the mesh, follows the mesh's
+  size until you set Size yourself, and its status line says when Size is smaller than
+  the gap between points.
 - Rest On Surface sets a prim with PointInstancers (a Swedish House, with its windows and roof
   tiles) down on what is drawn: it counted the prototypes under an instancer, which sit where
   they were modelled and not where the instances are, and held the house about 1 m off the
