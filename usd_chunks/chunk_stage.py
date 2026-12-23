@@ -2791,6 +2791,8 @@ class ChunkStageSync(metaclass=RegistrySingleton):
             if not prim_path or param_path is None:
                 return None
             path = f"{prim_path}.{_INPUTS_PREFIX}{param_path.replace('.', ':')}"
+        if not Sdf.Path.IsValidPathString(path):
+            return None  # a param with no attribute name (a Vector made with no name) has no keys
         attr = self._stage.GetAttributeAtPath(Sdf.Path(path))
         return attr if attr and attr.IsValid() else None
 
