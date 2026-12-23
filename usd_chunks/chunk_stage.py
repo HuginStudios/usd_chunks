@@ -6557,9 +6557,14 @@ def _sources_of(stage: Usd.Stage, prim_to_chunk: dict, path: str) -> list[str]:
     if not prim.IsValid():
         return []
     # A wire into a placeholder (a chunk whose module is missing) leads on to what feeds it:
-    # stopping there left the chain above it out of the cook, muted, and the view empty.
+    # stopping there left the chain above it out of the cook, muted, and the view empty. A wire
+    # from a chunk is taken as it is, not asked about: the walk looks the type up in the
+    # registry, which can load a module, and the cook list is built on every recook.
     def through(paths: list[str]) -> list[str]:
-        return _through_placeholders(stage, paths, prim_to_chunk.__contains__)
+        return [
+            q for p in paths
+            for q in ([p] if p in prim_to_chunk else _through_placeholders(stage, [p], prim_to_chunk.__contains__))
+        ]
 
     srcs: list[str] = []
     for attr in prim.GetAttributes():
