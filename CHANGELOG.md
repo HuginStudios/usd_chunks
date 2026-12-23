@@ -49,6 +49,9 @@ This file starts with the first release; development before that is in the commi
 - `scene.create.light(intensity=...)` works on a branch the network's output doesn't show. The
   Light was blocked there and never cooked, so the params its cook builds weren't there yet and
   the call raised "has no param 'intensity'".
+- Property Editor no longer adds an edit for a float or color it only showed. Its float32
+  value (0.18 read as 0.18000000715) and the widget's 0.18 counted as different, so a
+  frontend refreshing the widgets added `inputs:diffuseColor = ...` lines nobody set.
 - Rest On Surface sets a prim with PointInstancers (a Swedish House, with its windows and roof
   tiles) down on what is drawn: it counted the prototypes under an instancer, which sit where
   they were modelled and not where the instances are, and held the house about 1 m off the
