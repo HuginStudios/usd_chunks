@@ -57,6 +57,9 @@ This file starts with the first release; development before that is in the commi
   it a name, `chunk.Vector("name", ...)`.
 - `scene.create.<chunk>()` on a chunk whose module can't load (a package missing) says so and
   names the error, instead of failing with "not enough values to unpack".
+- `usdchunks show custom_widget`, and anything else that runs the Custom Widget example with
+  no Qt app, describes it instead of ending the process with no message: the example made
+  its button in `main()` even with no Qt app to make it in.
 - Rest On Surface sets a prim with PointInstancers (a Swedish House, with its windows and roof
   tiles) down on what is drawn: it counted the prototypes under an instancer, which sit where
   they were modelled and not where the instances are, and held the house about 1 m off the
