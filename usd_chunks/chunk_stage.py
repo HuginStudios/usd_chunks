@@ -6556,12 +6556,21 @@ def _sources_of(stage: Usd.Stage, prim_to_chunk: dict, path: str) -> list[str]:
     prim = stage.GetPrimAtPath(Sdf.Path(path))
     if not prim.IsValid():
         return []
+    # A wire into a placeholder (a chunk whose module is missing) leads on to what feeds it:
+    # stopping there left the chain above it out of the cook, muted, and the view empty. A wire
+    # from a chunk is taken as it is, not asked about: the walk looks the type up in the
+    # registry, which can load a module, and the cook list is built on every recook.
+    def through(paths: list[str]) -> list[str]:
+        return [
+            q for p in paths
+            for q in ([p] if p in prim_to_chunk else _through_placeholders(stage, [p], prim_to_chunk.__contains__))
+        ]
+
     srcs: list[str] = []
     for attr in prim.GetAttributes():
         if not attr.GetName().startswith(_INPUTS_PREFIX):
             continue
-        for conn in attr.GetConnections():
-            src = str(conn.GetPrimPath())
+        for src in through([str(conn.GetPrimPath()) for conn in attr.GetConnections()]):
             if src in prim_to_chunk:
                 srcs.append(src)
     # A weaker department's chain feeds this one's first chunk through the stack.
@@ -6582,8 +6591,8 @@ def _sources_of(stage: Usd.Stage, prim_to_chunk: dict, path: str) -> list[str]:
     exec_srcs = [
         src
         for attr in reversed(iter_exec_inputs(prim))
-        for conn in attr.GetConnections()
-        if (src := str(conn.GetPrimPath())) in prim_to_chunk
+        for src in through([str(conn.GetPrimPath()) for conn in attr.GetConnections()])
+        if src in prim_to_chunk
     ]
     exec_set = set(exec_srcs)
     return [s for s in srcs if s not in exec_set] + exec_srcs
