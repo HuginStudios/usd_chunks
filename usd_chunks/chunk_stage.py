@@ -4105,9 +4105,13 @@ def suggest_location_from_file(param) -> None:
         return
 
     import_param = chunk.get_param("import_primpath")
+    # Where the network finds it: a relative path is from the network's folder, not the
+    # working directory. Asked as written, it found no file there, so a network file named
+    # relatively was taken for scene content and namespaced under /<file name>.
+    found = asset_paths.resolve(path, chunk.get_stage()) or path
     # The chunk holds the file from here: its cook, straight after, reads the same one.
-    hold_asset_layers(chunk, [path])
-    if network_target(path, import_param.value if import_param else ""):
+    hold_asset_layers(chunk, [found])
+    if network_target(found, import_param.value if import_param else ""):
         if location.raw_value:
             location.value = ""
         return
