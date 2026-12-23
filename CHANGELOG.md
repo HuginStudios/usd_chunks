@@ -19,6 +19,13 @@ This file starts with the first release; development before that is in the commi
   get the same through `sim_bake.add_disk_params`, `sim_bake.landed` and `sim_bake.load`.
   See `docs/breakage.md`.
 
+### Changed
+
+- A new Scatter Brush starts at Radius 1 and Strength 1, not 10 and 0.5, so a first dab
+  paints a small spot fully instead of a wide, faint one. Scenes already saved keep the
+  paint they have; an unchanged Radius or Strength in them now paints new strokes at the
+  new values.
+
 ### Fixed
 
 - Rest On Surface sets a prim with PointInstancers (a Swedish House, with its windows and roof

@@ -1428,13 +1428,13 @@ def main():
 
     grp = chunk.Group("brush_grp", "Brush", icon="brush", flags=_GF)
     radius = chunk.Slider(
-        "radius", "Radius", min_value=0.0, max_value=100.0, default_value=10.0,
+        "radius", "Radius", min_value=0.0, max_value=100.0, default_value=1.0,
         flags=chunk.ChunkFlags.ParamFlags.LABELED,
         tooltip="Brush size in scene units. The viewport draws its ring from this, and in "
                 "Points mode it is also the spacing between placed points.",
     )
     strength = chunk.Slider(
-        "strength", "Strength", min_value=0.0, max_value=1.0, default_value=0.5,
+        "strength", "Strength", min_value=0.0, max_value=1.0, default_value=1.0,
         flags=chunk.ChunkFlags.ParamFlags.LABELED,
         tooltip="How much one stroke adds or removes. In Spray, how much of the brush one "
                 "dab fills -- hold it over a spot to fill it up to Spacing.",
