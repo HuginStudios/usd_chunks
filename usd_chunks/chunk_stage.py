@@ -9103,7 +9103,7 @@ def flatten_without_chunks(stage):
     The prims a Prune Prim pruned are left out (pruned_paths).
     """
     flat = UsdUtils.FlattenLayerStack(stage)
-    strip_chunks(flat)
+    strip_chunks(flat, context=stage.GetPathResolverContext())
     remove_prim_specs(flat, pruned_paths(stage, layer_stack_ids(stage)))
     stamp_stage_metadata(flat, stage)
     return flat
@@ -9115,7 +9115,7 @@ def layer_stack_ids(stage) -> set[str]:
     return {layer.identifier for layer in stage.GetLayerStack(includeSessionLayers=True)}
 
 
-def strip_chunks(layer, only_paths=None) -> None:
+def strip_chunks(layer, only_paths=None, context=None) -> None:
     """Remove the Chunk prims from `layer`, in place, and everything that pointed at them.
 
     Shared by scene.export() and the Export USD chunk, so both write the same plain USD.
@@ -9124,9 +9124,13 @@ def strip_chunks(layer, only_paths=None) -> None:
         layer: The layer to clean.
         only_paths: Strip just these chunk prim paths and leave every other chunk in
             place. None strips every Chunk prim in the layer.
+        context: The resolver context the layer's paths resolve in. A flattened scene's
+            layer is anonymous, so without the scene's context a network hosted by a
+            relative path could not be opened to find its chunks: USD warned "Could not
+            open asset" for each, though they were stripped all the same.
     """
     if only_paths is None:
-        tmp = Usd.Stage.Open(layer)
+        tmp = Usd.Stage.Open(layer, context) if context is not None else Usd.Stage.Open(layer)
         candidates = (p.GetPath() for p in tmp.TraverseAll() if p.GetTypeName() == chunk_naming.CHUNK_PRIM_TYPENAME)
     else:
         candidates = (Sdf.Path(p) for p in only_paths)
