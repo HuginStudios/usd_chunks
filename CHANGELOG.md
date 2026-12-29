@@ -18,6 +18,10 @@ This file starts with the first release; development before that is in the commi
   still plays until the next Run. Saving the scene writes the bake beside it. Chunk authors
   get the same through `sim_bake.add_disk_params`, `sim_bake.landed` and `sim_bake.load`.
   See `docs/breakage.md`.
+- Pose Articulation throws switches. When the part a joint moves has the relationship
+  `usdchunks:switch:prim` (a lamp) and the string `usdchunks:switch:variantSet` (one of the
+  lamp's variant sets, with Off and On), posing the joint past half way selects On, and back
+  Off. For two other variants, set the token[] `usdchunks:switch:variants`, off first.
 
 ### Changed
 
