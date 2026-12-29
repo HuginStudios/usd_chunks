@@ -452,6 +452,57 @@ def _write_max_force(roots, force):
             UsdPhysics.DriveAPI.Apply(prim, axis).CreateMaxForceAttr(force)
 
 
+#: On a part a joint moves: the prim it switches (a relationship), which of its variant sets,
+#: and that set's two variants, off then on (tokens; without them, Off and On).
+SWITCH_PRIM = "usdchunks:switch:prim"
+SWITCH_SET = "usdchunks:switch:variantSet"
+SWITCH_VARIANTS = "usdchunks:switch:variants"
+
+
+def switch_of(prim):
+    """What a moving part switches: (target path, variant set, off, on), or None.
+
+    A light switch is a joint like a drawer's: a rocker on a hinge, a button on a slide. A
+    joint only moves its part, so the part says what it switches, and what that does is a
+    variant set of the target (a lamp's Off and On).
+    """
+    rel = prim.GetRelationship(SWITCH_PRIM)
+    targets = rel.GetTargets() if rel else []
+    name = prim.GetAttribute(SWITCH_SET)
+    name = name.Get() if name else None
+    if not targets or not name:
+        return None
+    pair = prim.GetAttribute(SWITCH_VARIANTS)
+    pair = list((pair.Get() if pair else None) or [])
+    off, on = pair if len(pair) == 2 else ("Off", "On")
+    return targets[0], str(name), str(off), str(on)
+
+
+def _throw_switches(node, stage, roots, values):
+    """Select the off or on variant for each posed switch: on from half way along its travel.
+
+    The end of the travel nearer the rest pose (0) is off. The selection is written on the
+    layer, not through the composed stage: this layer joins the composition after its first
+    cook.
+    """
+    edit = stage.GetEditTarget()
+    travel = {p.name: (p.min_value, p.max_value) for p in _lofted(node)}
+    for link in _posable(roots):
+        switch = switch_of(link.prim)
+        if switch is None:
+            continue
+        target, name, off, on = switch
+        prim = stage.GetPrimAtPath(target)
+        if not prim or not {off, on} <= set(prim.GetVariantSet(name).GetVariantNames()):
+            logger.warning("%s switches %s, which has no variant set %s with %s and %s",
+                           link.prim.GetPath(), target, name, off, on)
+            continue
+        rest, thrown = sorted(travel.get(link.name, (0.0, 0.0)), key=abs)
+        value = values.get(link.name) or 0.0
+        spec = Sdf.CreatePrimInLayer(edit.GetLayer(), edit.MapToSpecPath(target))
+        spec.variantSelections[name] = on if abs(value - thrown) < abs(value - rest) else off
+
+
 def _joint_prim(link):
     """A link's own joint prim -- the import authors it as a child of the child body."""
     for child in link.prim.GetChildren():
@@ -642,6 +693,7 @@ def _execute(node):
             _write_max_force(roots, float(force.value))
         if write:
             _write_joint_states(roots)
+        _throw_switches(node, stage, roots, values)
     # Only when the shape of the work changes, not once per cook. A slider drag cooks this
     # chunk several times a second, and even at debug level each log call is free in a
     # terminal but not in a panel that captures stdout into a widget -- there it is a
@@ -748,6 +800,11 @@ def config():
 
         Links are authored flat rather than nested, so a rotation cannot propagate down a
         hierarchy: every descendant of a posed joint is moved explicitly.
+
+        A joint can also be a switch. When the part it moves has the relationship
+        usdchunks:switch:prim (a lamp) and the string usdchunks:switch:variantSet (one of the
+        lamp's variant sets, with Off and On), posing it past half way selects On, and back
+        Off. Two other variants: the token[] usdchunks:switch:variants, off first.
 
         Wire it DOWNSTREAM of whatever authored the rest pose. Posing is an override, and an
         override only wins if its layer does: chunk layers are ranked by exec position, so
