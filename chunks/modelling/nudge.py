@@ -41,6 +41,11 @@ MODES = ["Push", "Pull", "Smooth"]
 #: How far one dab at full strength moves a point, as a fraction of the brush size.
 _DAB_DEPTH = 0.08
 
+#: Size before the chunk has met a mesh, and the share of the mesh's largest side it then
+#: fits itself to. Size is in scene units, so no one fixed value suits a pebble and a hill.
+_FIRST_SIZE = 0.25
+_FIT = 0.1
+
 # The sculpt so far, {layer id: (input key, strokes text, displacement)}, so adding a stroke
 # replays only the new one.
 _REPLAYED: dict = {}
@@ -202,7 +207,53 @@ def execute(node: chunk.Chunk) -> None:
         if not n:
             continue
         mesh_edit.author_points(stage, mesh, sculpted_points(mesh, displacement(node, mesh, text)))
-    readout.value = f"{n} stroke{'' if n == 1 else 's'}" if n else "paint on the mesh with the brush (B)"
+    _fit_size(node, meshes[0])
+    readout.value = (f"{n} stroke{'' if n == 1 else 's'}" if n else "paint on the mesh with the brush (B)") \
+        + _gap_warning(node, meshes[0])
+
+
+def _nice(value):
+    """`value` to two significant figures, so a fitted Size reads as one a person would type."""
+    return float(f"{value:.2g}")
+
+
+def _fit_size(node, mesh):
+    """Fit Size to the mesh, and the slider's range with it, until Size is set by hand.
+
+    `fitted_size` holds the Size this last set. While Size still equals it (or the first
+    Size, before any fit) nobody has moved the slider, so a mesh made bigger or smaller
+    above refits it; once they have, their Size stays. Strokes keep the size they were
+    painted at, so a refit never changes the sculpt.
+    """
+    rest = mesh.rest
+    if not len(rest):
+        return
+    span = float((rest.max(axis=0) - rest.min(axis=0)).max())
+    if span <= 0:
+        return
+    size, fitted = node.get_param("radius"), node.get_param("fitted_size")
+    if size.value == (fitted.value or _FIRST_SIZE):
+        want = _nice(span * _FIT)
+        if size.value != want:
+            size.value = want
+        if fitted.value != want:
+            fitted.value = want
+    top = max(_nice(span), float(size.value or 0.0))
+    if size.max_value != top:  # only on a change: every assignment sends notices
+        size.max_value = top
+
+
+def _gap_warning(node, mesh):
+    """A note when Size is smaller than the usual gap between points: dabs then land
+    between them and move nothing, which otherwise looks like a brush that is broken."""
+    rows, cols = mesh.topo.point_neighbours()
+    if not len(rows):
+        return ""
+    gap = float(np.median(np.linalg.norm(mesh.rest[rows] - mesh.rest[cols], axis=1)))
+    radius = float(node.get_param("radius").value or 0.0)
+    if radius >= gap:
+        return ""
+    return f" · Size {radius:g} is smaller than the {_nice(gap):g} between points: raise Size or add divisions"
 
 
 # -- painting in the viewport ------------------------------------------------------
@@ -316,16 +367,21 @@ def main():
                        | chunk.ChunkFlags.GroupFlags.COLLAPSABLE)
     kept.add_params([remove_last, clear, strokes])
     kept.set_state(chunk.ChunkFlags.State.COLLAPSED)
+    # The Size the chunk last fitted to the mesh (0: none yet); see _fit_size. Not shown.
+    fitted = chunk.Slider("fitted_size", "Fitted Size", default_value=0.0)
+    fitted.set_state(chunk.ChunkFlags.State.HIDDEN)
     chunk_api.add_params([
         chunk.LineEdit("prim_path", "Mesh", flags=_LABELED | chunk.ChunkFlags.ParamFlags.PRIM_SELECTION),
         chunk.Menu("mode", "Mode", menu_items=MODES, default_value="Pull",
                    tooltip="Pull: out along the surface. Push: in. Smooth: evens out bumps."),
-        chunk.Slider("radius", "Size", default_value=0.25, min_value=0.0, max_value=5.0, flags=_LABELED,
-                     tooltip="The brush's radius, in scene units."),
+        chunk.Slider("radius", "Size", default_value=_FIRST_SIZE, min_value=0.0, max_value=5.0, flags=_LABELED,
+                     tooltip="The brush's radius, in scene units. It starts at a tenth of the mesh,\n"
+                             "and follows the mesh's size until you set it."),
         chunk.Slider("strength", "Strength", default_value=0.5, min_value=0.0, max_value=1.0, flags=_LABELED,
                      tooltip="How much each dab moves the surface."),
         chunk.Label("readout", "", default_value=""),
         kept,
+        fitted,
     ])
     chunk_api.add_callback(_undo_last, sender=remove_last)
     chunk_api.add_callback(_clear, sender=clear)

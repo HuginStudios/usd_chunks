@@ -17,6 +17,7 @@ gone, because chunk_core cannot import this module without a cycle.
 from __future__ import annotations
 
 import contextlib
+import difflib
 import threading
 import logging
 import weakref
@@ -1247,7 +1248,7 @@ class SceneSender(chunk_notice.ChunkNoticePropagator):
         _warn_hidden(new, params)
         return new
 
-    def set(self, target: ChunkBase, **params) -> None:
+    def set(self, target: ChunkBase, /, **params) -> None:
         """Set a chunk's params by name.
 
         A plain value is assigned. A param (`other.get_param("prim_path")`) connects this
@@ -1272,6 +1273,9 @@ class SceneSender(chunk_notice.ChunkNoticePropagator):
 
         Several params cook once, together, not once each: `set(birches, max_count=90,
         scale_max=1.6)` cooked a scatter twice, the first time with only half of the edit.
+
+        The chunk is positional only, so a param named `target` (Emit's, Attach's) is set
+        like any other.
         """
         # A batch only when it saves something; one param solves as it always did. A list's rows
         # are many: set one value at a time, each cooked the half-written list (90 Edit Mesh steps
@@ -1286,10 +1290,17 @@ class SceneSender(chunk_notice.ChunkNoticePropagator):
         """Set params by name, as `set` does, without the hidden-param warning."""
         for name, value in params.items():
             param = _scripted_param(target, name, grow=True)
-            if param is None:
-                if chunk_cook.is_deferring() and chunk_cook.is_cook_stale(target):
+            if param is None and chunk_cook.is_cook_stale(target):
+                if chunk_cook.is_deferring():
                     _await_param(target, name, value)
                     continue
+                # Not cooked yet: a chunk made outside the active view's chain is blocked, so
+                # a param its cook builds (a Light's intensity) was not there to set, though
+                # it is for the same chunk made on the view's chain. Cooked once here, as
+                # scene.cook(target) does, it builds them.
+                self.cook(target)
+                param = _scripted_param(target, name, grow=True)
+            if param is None:
                 raise KeyError(_no_param(target, repr(name)))
             if _is_rows(param) and not isinstance(value, ChunkParamBase):
                 _set_rows(target, name, param, value)
@@ -1970,6 +1981,28 @@ def _waits_for_wiring(new: ChunkBase) -> bool:
     except Exception:
         return False
     return bool(getattr(config, "waits_for_wiring", False))
+def _unknown_chunk(name: str, variants: Mapping[str, Any]) -> str:
+    """Why scene.create has no `name`: no chunks found at all, or none by that name.
+
+    "Is USD_CHUNK_DIRS set?" was the whole answer even with every chunk found, so a script
+    asking for a MaterialX shader in a USD built without MaterialX (pip's usd-core) was sent
+    to check a setting that was fine.
+    """
+    modules = [m.module_name.split(".")[-1] for m in chunk_registry.ChunkRegistry().get_chunk_modules()]
+    if not modules:
+        return f"No chunk module or variant called {name!r}: no chunks were found -- is USD_CHUNK_DIRS set?"
+    text = f"No chunk module or variant called {name!r}."
+    if near := difflib.get_close_matches(name, [*modules, *variants], n=3, cutoff=0.75):
+        text += f" Close: {', '.join(near)}."
+    # Nothing like it: a menu entry made from a shader registry exists only where the
+    # registry has it. MaterialX Shader offers one per MaterialX node definition, and pip's
+    # usd-core has none.
+    elif "mtlx_shader" in modules and not any(
+            v is not None and v.module.module_name.split(".")[-1] == "mtlx_shader" for v in variants.values()):
+        text += (" If it is a MaterialX shader (standard_surface, ...): this USD has no MaterialX"
+                 " node definitions, so there are none to make; use a USD built with MaterialX,"
+                 " as usdview's is.")
+    return text
 
 
 def _warn_hidden(target: ChunkBase, names: Iterable[str]) -> None:
@@ -2071,7 +2104,13 @@ class Creator:
         def create(*inputs: ChunkBase, name: str | None = None, **params):
             # A module's main() may return helpers alongside its chunk; the first is the one
             # the params are for, the rest go into the scene beside it.
-            primary, *extra = entry.create()
+            made = entry.create()
+            if not made:
+                # The module didn't load (a package this Python lacks): say so, as the Tab menu
+                # does, not "not enough values to unpack".
+                why = getattr(getattr(entry, "module", None), "load_error", None) or "see the log"
+                raise RuntimeError(f"{getattr(entry, 'label', name)} could not load: {why}")
+            primary, *extra = made
             placed = self._scene.place(primary, inputs, name, **params)
             for c in extra:
                 self._scene._add_scripted(c)
@@ -2096,7 +2135,7 @@ class Creator:
             )
         variants = self._variant_entries()
         if name not in variants:
-            raise AttributeError(f"No chunk module or variant called {name!r} -- is USD_CHUNK_DIRS set?")
+            raise AttributeError(_unknown_chunk(name, variants))
         if variants[name] is None:
             raise AttributeError(
                 f"{name!r} names more than one variant; create its module and set the "

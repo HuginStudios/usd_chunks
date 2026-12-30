@@ -102,7 +102,9 @@ def iter_connectable_params(obj: core.ChunkCommon):
     """
     for param in obj.get_my_params():
         if isinstance(param, (core.ChunkParamBase, core.ChunkVectorBase)):
-            if param_port_type(param) is not None:
+            # A port is the attribute inputs:<name>, so a param whose name can't be one (a
+            # Vector made with no name: "", then "1") has none; its path was ill-formed.
+            if param_port_type(param) is not None and Sdf.Path.IsValidNamespacedIdentifier(f"inputs:{param.name}"):
                 yield param
         else:
             yield from iter_connectable_params(param)

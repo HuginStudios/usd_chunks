@@ -1045,7 +1045,7 @@ def config():
     return chunk.DefaultConfig(
         category="Datasets",
         icon="database",
-        requirements=["numpy>=1.24,<3", "OpenEXR>=3.3,<4", "Pillow>=10,<13"],
+        requirements=["numpy>=1.24,<3", "OpenEXR>=3.3,<4", "Pillow>=10,<14"],
         description="""
         Turns rendered frames into a KITTI (and YOLO) training dataset: labels, masks, depth.
 

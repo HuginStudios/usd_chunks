@@ -115,3 +115,60 @@ def test_reloading_leaves_no_layers_behind(probe, scene):
 
     assert len(stage.GetUsedLayers()) == layers
 
+
+
+_WITH_HELPER = '''
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+
+from pxr import Sdf
+
+from usd_chunks import chunk
+
+if "HELPER" not in sys.modules:  # the shared helper beside this file, as the modelling chunks load theirs
+    _spec = importlib.util.spec_from_file_location("HELPER", Path(__file__).with_name("HELPER.py"))
+    sys.modules["HELPER"] = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(sys.modules["HELPER"])
+helper = sys.modules["HELPER"]
+
+
+def main():
+    return chunk.Chunk("Helper Probe")
+
+
+def execute(node):
+    prim = node.get_stage().DefinePrim("/probe_" + node.name)
+    prim.CreateAttribute("tag", Sdf.ValueTypeNames.String).Set(helper.TAG)
+
+
+def config():
+    return chunk.DefaultConfig(category="Test", description="Writes its helper's tag, for the reload tests.")
+'''
+
+
+def test_a_helper_beside_the_chunk_is_read_again_on_reload(tmp_path, scene):
+    """Rock, Melt, the mesh edits and the groom chunks keep a helper module beside them in
+    sys.modules. Kept across Reload Chunks, an edit to the helper never ran, and in the
+    browser a helper imported before scipy had loaded kept scipy as None: Rock failed until
+    the page was reloaded."""
+    tag = uuid.uuid4().hex[:8]
+    name, helper = f"helper_probe_{tag}", f"probe_helper_{tag}"
+    (tmp_path / f"{name}.py").write_text(_WITH_HELPER.replace("HELPER", helper), encoding="utf-8")
+    (tmp_path / f"{helper}.py").write_text('TAG = "before"\n', encoding="utf-8")
+    registry = chunk_registry.ChunkRegistry()
+    registry.import_chunk(tmp_path / f"{name}.py")
+    try:
+        scene.add(name)
+        assert {t for t, _ in _probe_prims(scene.get_stage()).values()} == {"before"}
+
+        (tmp_path / f"{helper}.py").write_text('TAG = "after the edit"\n', encoding="utf-8")
+        chunk_stage.ChunkStageSync().reload_chunks()
+
+        assert {t for t, _ in _probe_prims(scene.get_stage()).values()} == {"after the edit"}
+    finally:
+        registry.registered_modules.pop(name, None)
+        sys.modules.pop(name, None)
+        sys.modules.pop(helper, None)

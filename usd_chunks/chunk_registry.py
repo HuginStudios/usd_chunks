@@ -2386,10 +2386,40 @@ class ChunkRegistry(metaclass=RegistrySingleton):
 
         The chunks already made stay as they are. Reload Chunks
         (chunk_stage.ChunkStageSync.reload_chunks) calls this, then builds them again.
+        The helper modules beside them are forgotten too (_forget_helpers).
         """
+        folders = set()
         for mod in self.get_chunk_modules():
             if mod.loaded:
+                folders.add(os.path.normcase(str(mod.module_file.resolve().parent)))
                 mod.unload()
+        _forget_helpers(folders, {mod.module_name for mod in self.get_chunk_modules()})
+
+
+def _forget_helpers(folders: set[str], chunk_modules: set[str]) -> None:
+    """Drop from sys.modules the modules loaded from a chunk module's folder that aren't
+    chunk modules themselves, so the next load of the chunks imports them again.
+
+    Rock, Melt, the mesh edits and the groom chunks keep a shared helper beside them in
+    sys.modules (solid_field, mesh_edit, groom_core) and load it only if it isn't there yet.
+    Kept across Reload Chunks, an edited helper never ran, and a helper imported while a
+    package was missing kept it missing after the package came: in the browser, Rock read
+    scipy as None until the page was reloaded.
+
+    Args:
+        folders: The folders of the chunk modules just unloaded, normcased.
+        chunk_modules: The registry's module names, left to the registry.
+    """
+    for name, module in list(sys.modules.items()):
+        if name in chunk_modules:
+            continue
+        # Past the class's __getattribute__: a lazily imported module loads on any getattr.
+        try:
+            file = object.__getattribute__(module, "__dict__").get("__file__")
+        except (AttributeError, TypeError):  # not a module: sys.modules holds what it is given
+            continue
+        if isinstance(file, str) and os.path.normcase(os.path.dirname(os.path.abspath(file))) in folders:
+            sys.modules.pop(name, None)
 
 
 def is_chunk_internal_layer(layer: Sdf.Layer) -> bool:

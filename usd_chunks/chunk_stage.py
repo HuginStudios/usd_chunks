@@ -2861,6 +2861,8 @@ class ChunkStageSync(metaclass=RegistrySingleton):
             if not prim_path:
                 return None
             path = f"{prim_path}.{_INPUTS_PREFIX}{param_path.replace('.', ':')}"
+        if not Sdf.Path.IsValidPathString(path):
+            return None  # a param with no attribute name (a Vector made with no name) has no keys
         attr = self._stage.GetAttributeAtPath(Sdf.Path(path))
         return attr if attr and attr.IsValid() else None
 
@@ -4175,9 +4177,13 @@ def suggest_location_from_file(param) -> None:
         return
 
     import_param = chunk.get_param("import_primpath")
+    # Where the network finds it: a relative path is from the network's folder, not the
+    # working directory. Asked as written, it found no file there, so a network file named
+    # relatively was taken for scene content and namespaced under /<file name>.
+    found = asset_paths.resolve(path, chunk.get_stage()) or path
     # The chunk holds the file from here: its cook, straight after, reads the same one.
-    hold_asset_layers(chunk, [path])
-    if network_target(path, import_param.value if import_param else ""):
+    hold_asset_layers(chunk, [found])
+    if network_target(found, import_param.value if import_param else ""):
         if location.raw_value:
             location.value = ""
         return
@@ -6620,12 +6626,21 @@ def _sources_of(stage: Usd.Stage, prim_to_chunk: dict, path: str) -> list[str]:
     prim = stage.GetPrimAtPath(Sdf.Path(path))
     if not prim.IsValid():
         return []
+    # A wire into a placeholder (a chunk whose module is missing) leads on to what feeds it:
+    # stopping there left the chain above it out of the cook, muted, and the view empty. A wire
+    # from a chunk is taken as it is, not asked about: the walk looks the type up in the
+    # registry, which can load a module, and the cook list is built on every recook.
+    def through(paths: list[str]) -> list[str]:
+        return [
+            q for p in paths
+            for q in ([p] if p in prim_to_chunk else _through_placeholders(stage, [p], prim_to_chunk.__contains__))
+        ]
+
     srcs: list[str] = []
     for attr in prim.GetAttributes():
         if not attr.GetName().startswith(_INPUTS_PREFIX):
             continue
-        for conn in attr.GetConnections():
-            src = str(conn.GetPrimPath())
+        for src in through([str(conn.GetPrimPath()) for conn in attr.GetConnections()]):
             if src in prim_to_chunk:
                 srcs.append(src)
     # A weaker department's chain feeds this one's first chunk through the stack.
@@ -6646,8 +6661,8 @@ def _sources_of(stage: Usd.Stage, prim_to_chunk: dict, path: str) -> list[str]:
     exec_srcs = [
         src
         for attr in reversed(iter_exec_inputs(prim))
-        for conn in attr.GetConnections()
-        if (src := str(conn.GetPrimPath())) in prim_to_chunk
+        for src in through([str(conn.GetPrimPath()) for conn in attr.GetConnections()])
+        if src in prim_to_chunk
     ]
     exec_set = set(exec_srcs)
     return [s for s in srcs if s not in exec_set] + exec_srcs
@@ -9236,7 +9251,7 @@ def flatten_without_chunks(stage):
     The prims a Prune Prim pruned are left out (pruned_paths).
     """
     flat = UsdUtils.FlattenLayerStack(stage)
-    strip_chunks(flat)
+    strip_chunks(flat, context=stage.GetPathResolverContext())
     remove_prim_specs(flat, pruned_paths(stage, layer_stack_ids(stage)))
     stamp_stage_metadata(flat, stage)
     return flat
@@ -9248,7 +9263,7 @@ def layer_stack_ids(stage) -> set[str]:
     return {layer.identifier for layer in stage.GetLayerStack(includeSessionLayers=True)}
 
 
-def strip_chunks(layer, only_paths=None) -> None:
+def strip_chunks(layer, only_paths=None, context=None) -> None:
     """Remove the Chunk prims from `layer`, in place, and everything that pointed at them.
 
     Shared by scene.export() and the Export USD chunk, so both write the same plain USD.
@@ -9257,9 +9272,13 @@ def strip_chunks(layer, only_paths=None) -> None:
         layer: The layer to clean.
         only_paths: Strip just these chunk prim paths and leave every other chunk in
             place. None strips every Chunk prim in the layer.
+        context: The resolver context the layer's paths resolve in. A flattened scene's
+            layer is anonymous, so without the scene's context a network hosted by a
+            relative path could not be opened to find its chunks: USD warned "Could not
+            open asset" for each, though they were stripped all the same.
     """
     if only_paths is None:
-        tmp = Usd.Stage.Open(layer)
+        tmp = Usd.Stage.Open(layer, context) if context is not None else Usd.Stage.Open(layer)
         candidates = (p.GetPath() for p in tmp.TraverseAll() if p.GetTypeName() == chunk_naming.CHUNK_PRIM_TYPENAME)
     else:
         candidates = (Sdf.Path(p) for p in only_paths)

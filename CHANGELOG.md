@@ -26,11 +26,65 @@ This file starts with the first release; development before that is in the commi
   still plays until the next Run. Saving the scene writes the bake beside it. Chunk authors
   get the same through `sim_bake.add_disk_params`, `sim_bake.landed` and `sim_bake.load`.
   See `docs/breakage.md`.
+- Pose Articulation throws switches. When the part a joint moves has the relationship
+  `usdchunks:switch:prim` (a lamp) and the string `usdchunks:switch:variantSet` (one of the
+  lamp's variant sets, with Off and On), posing the joint past half way selects On, and back
+  Off. For two other variants, set the token[] `usdchunks:switch:variants`, off first.
+
+### Changed
+
+- A new Scatter Brush starts at Radius 1 and Strength 1, not 10 and 0.5, so a first dab
+  paints a small spot fully instead of a wide, faint one. Scenes already saved keep the
+  paint they have; an unchanged Radius or Strength in them now paints new strokes at the
+  new values.
 
 ### Fixed
 
 - `scene.set(node, steps=[...])` (and MCP's `set_params`) cooks once for a whole list of rows. It
   cooked after every value: 20 Edit Mesh steps cooked 441 times.
+- KITTI Writer takes Pillow 13. It asked for Pillow below 13, so where 13 was installed the
+  dependency check counted Pillow as missing, and a load that failed for another reason
+  said "it needs Pillow>=10,<13, which is not installed" instead of the real cause.
+- `scene.export()` of a network that hosts another by a relative path no longer warns
+  "Could not open asset" for it. The result was already right.
+- A Reference chunk pointed at a saved network by a relative path (`groups/stairs.usda`)
+  hosts it, as an absolute path does. It looked for the file from the working directory,
+  found none, and put the network under /<file name>, where its chunks made nothing.
+- Nudge works on a mesh of any size. Its Size was 0.25 scene units with a slider that
+  stopped at 5, so on a 100-unit grid a stroke landed between the points and moved
+  nothing. A new Nudge now sizes its brush to a tenth of the mesh, follows the mesh's
+  size until you set Size yourself, and its status line says when Size is smaller than
+  the gap between points.
+- Scatter Points shows Proxy Share once Proxy is Bounds or Full. It stayed hidden, and a
+  script that set it was warned the value had no effect, though the proxy used it.
+- `scene.create.<name>` for a name it doesn't have names the chunks close to it, or says the
+  USD has no MaterialX node definitions when a MaterialX shader is asked for in one without
+  them (pip's usd-core), instead of always asking "is USD_CHUNK_DIRS set?".
+- `scene.create.light(intensity=...)` works on a branch the network's output doesn't show. The
+  Light was blocked there and never cooked, so the params its cook builds weren't there yet and
+  the call raised "has no param 'intensity'".
+- Property Editor no longer adds an edit for a float or color it only showed. Its float32
+  value (0.18 read as 0.18000000715) and the widget's 0.18 counted as different, so a
+  frontend refreshing the widgets added `inputs:diffuseColor = ...` lines nobody set.
+- A Vector made with no name no longer logs "Ill-formed SdfPath" on every cook or draws ports
+  nothing can be wired to; making one warns instead, since its values can't be saved: give
+  it a name, `chunk.Vector("name", ...)`.
+- `scene.create.<chunk>()` on a chunk whose module can't load (a package missing) says so and
+  names the error, instead of failing with "not enough values to unpack".
+- `usdchunks show custom_widget`, and anything else that runs the Custom Widget example with
+  no Qt app, describes it instead of ending the process with no message: the example made
+  its button in `main()` even with no Qt app to make it in.
+- `scene.set(chunk, target=...)` sets the param named `target` (Emit, Attach, Frame Camera, Snap
+  To Surface and four more) instead of raising "got multiple values for argument 'target'".
+- A network with a chunk that loads as a placeholder (its module missing, renamed or off
+  `USD_CHUNK_DIRS`) shows the chain wired above it again: the view stopped at the
+  placeholder and left everything above it muted, so a terrain with its flatten chunk
+  missing drew an empty viewport.
+- Reload Chunks reads again the helper modules beside the chunks too (`mesh_edit`,
+  `solid_field`, `groom_core`), which the modelling and groom chunks keep in `sys.modules`:
+  an edit to a helper now runs after Reload Chunks, and in the browser Rock no longer stays
+  failed, until the page is reloaded, when it first loaded before SciPy had.
+
 - Rest On Surface sets a prim with PointInstancers (a Swedish House, with its windows and roof
   tiles) down on what is drawn: it counted the prototypes under an instancer, which sit where
   they were modelled and not where the instances are, and held the house about 1 m off the

@@ -42,8 +42,10 @@ class MyWidget(chunk_widget_api.ChunkParamWidgetBase, QtWidgets.QPushButton):
 def main():
     # An example of using a custom widget
     custom = chunk.Custom("Custom", user_data={"customValue": "Hello from Custom Widget!"})
-    # Set the custom_widget member to the custom Qt widget
-    custom.custom_widget = MyWidget(custom)
+    # Set the custom_widget member to the custom Qt widget. Only with a Qt app running: with none
+    # (the usdchunks CLI, a headless cook) making a QWidget aborts the whole process.
+    if QtWidgets.QApplication.instance() is not None:
+        custom.custom_widget = MyWidget(custom)
 
     # When custom.send_self() is called, a notice of type custom.get_notice_alias() is sent. Here we
     # decide to subscribe to that notice, and call customButtonClicked when sent

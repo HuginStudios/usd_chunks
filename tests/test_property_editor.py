@@ -330,3 +330,24 @@ def test_a_lofted_field_stays_when_the_prim_changes():
 
         assert [p.name for p in _promoted(editor)] == ["weight"]
         assert _get(scene.get_stage(), "/b", "weight") == pytest.approx(7.0)
+
+
+def test_a_widget_set_to_the_value_it_shows_is_not_an_edit():
+    """A float attribute reads back as float32 (0.18 -> 0.18000000715255737) while its widget
+    holds 0.18. A frontend writing a widget's own value back, as a param panel does when it
+    refreshes, was taken for an edit, so the list gained a line for every such property."""
+    with Scene() as scene:
+        stage = scene.get_stage()
+        _spheres(stage, "/a")
+        stage.GetPrimAtPath("/a").GetAttribute("weight").Set(0.18)
+        color = UsdGeom.Sphere(stage.GetPrimAtPath("/a")).CreateDisplayColorAttr()
+        color.Set([(0.18, 0.18, 0.18)])
+        editor = scene.create.property_editor()
+        editor.get_param("prim").value = "/a"
+        editor.get_param("edits").value = "radius = 2.0"
+
+        for name in ("weight", "displayColor"):
+            widget = _widget(editor, name)
+            widget.value = widget.value
+
+        assert editor.get_param("edits").value == "radius = 2.0"

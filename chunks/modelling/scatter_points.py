@@ -3538,7 +3538,7 @@ def _on_proxy_mode_changed(owner, notice, sender):
     chunk_obj = owner.get_chunk()
     if not chunk_obj:
         return
-    grp = chunk_obj.get_param("Viewport Proxy")
+    grp = chunk_obj.get_param("ViewportProxy")  # the group "Viewport Proxy", by its name
     _set_hidden(grp.get_param("proxy_share") if grp else None, owner.value == "Off")
 
 

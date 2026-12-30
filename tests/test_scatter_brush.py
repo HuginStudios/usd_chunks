@@ -122,6 +122,14 @@ def test_the_handle_names_the_radius_so_a_host_can_draw_the_ring() -> None:
     assert "brush_grp.radius" in driver
 
 
+def test_a_new_brush_is_one_unit_wide_at_full_strength() -> None:
+    """A new brush paints a small spot at full strength: radius 1, strength 1."""
+    c = brush_mod.main()
+
+    assert c.get_param("radius").value == 1.0
+    assert c.get_param("strength").value == 1.0
+
+
 # ---------------------------------------------------------------------------
 # a stroke becomes a field
 # ---------------------------------------------------------------------------
