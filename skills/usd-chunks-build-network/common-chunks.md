@@ -2,7 +2,7 @@
 
 The chunks most networks use, one line each: what it is for, then the params that matter most.
 Read this before `usdchunks show`; show a chunk only when it isn't here or you need a param that
-isn't listed. Recipes that combine them are in SKILL.md ("Common jobs").
+isn't listed. Recipes that combine them are in common-jobs.md.
 `tests/test_skill_common_chunks.py` checks every chunk and param named here exists.
 
 - shape: USD Cube, Sphere, Cylinder, Cone, Capsule or Plane prims (menu: usd_cube, usd_sphere, usd_cylinder ...), centred on their origin. Params: prim_path, shape_type, cube_size, sphere_radius, round_radius, round_height, axis.
