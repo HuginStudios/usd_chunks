@@ -30,7 +30,7 @@ from collections.abc import Iterable
 from typing import Any
 
 import attrs
-from pxr import Gf, Sdf, Usd, UsdGeom, UsdUI
+from pxr import Gf, Sdf, Usd, UsdGeom, UsdUI, Vt
 
 from usd_chunks import chunk_cook, key_bake
 from usd_chunks import chunk_core as core
@@ -540,20 +540,37 @@ def _record_matches(prim: Usd.Prim, chunk: core.ChunkBase, gizmo) -> bool:
 
 
 def _sync_runtime_records(stage: Usd.Stage, prim: Usd.Prim, chunk: core.ChunkBase, gizmos: list) -> bool:
-    """Bring the prim's records in line with a chunk whose handles change (GIZMOS_HOOK).
+    """Bring the prim's records in line with what the chunk declares now.
 
-    A row's handle that is new gets authored; one whose row has gone loses its record, or a
-    host would keep drawing a handle that drives nothing. A handle whose record no longer says
-    what the chunk declares -- a network saved by an older version of the chunk, whose handle
-    has since moved to another anchor or become flat -- is authored again. Only for a chunk with
-    the hook: a plain chunk's set never changes. True if anything was written.
+    A handle that is new gets authored: a row's, or one a newer version of the chunk has gained
+    since the network was saved. A handle whose record no longer says what the chunk declares --
+    a network saved by an older version of the chunk, whose handle has since moved to another
+    anchor or become flat -- is authored again. A record whose handle has gone is removed only
+    for a chunk with GIZMOS_HOOK, whose rows come and go; a plain chunk's records are left be.
+    True if anything was written.
     """
-    if getattr(chunk, "_module_hook", lambda _name: None)(GIZMOS_HOOK) is None:
+    hooked = getattr(chunk, "_module_hook", lambda _name: None)(GIZMOS_HOOK) is not None
+    if not hooked and not gizmos:
         return False
     wanted = {g.name for g in gizmos}
     have = set(_gizmo_names(prim))
+    if not hooked:
+        # A plain chunk: only handles with no record at all. Its existing records are left
+        # be -- in a referenced network they read differently through the arc, and writing
+        # them again would put the network's bookkeeping into the file that references it.
+        missing = [g for g in gizmos if g.name not in have]
+        if not missing:
+            return False
+        with Sdf.ChangeBlock():
+            for gizmo in missing:
+                try:
+                    _author_one(stage, prim, chunk, gizmo)
+                except Exception:
+                    logger.exception("Failed to author gizmo %r on chunk %r", gizmo.name, chunk.name)
+        return True
     stale = {g.name for g in gizmos if g.name in have and not _record_matches(prim, chunk, g)}
-    gone, new = (have - wanted) | stale, [g for g in gizmos if g.name not in have or g.name in stale]
+    gone = (have - wanted) | stale
+    new = [g for g in gizmos if g.name not in have or g.name in stale]
     if not gone and not new:
         return False
     with Sdf.ChangeBlock():
@@ -1060,6 +1077,20 @@ def decompose(matrix: Gf.Matrix4d, pivot: tuple | None = None) -> dict:
     }
 
 
+def rotate_euler(start, axis, degrees: float) -> tuple[float, float, float]:
+    """Euler XYZ angles `start` turned a further `degrees` about `axis`, as Euler XYZ again.
+
+    In the convention `decompose` inverts (``Rx * Ry * Rz``): the turn comes after the start's
+    rotation, about `axis` in the space the angles rotate in. What a rotate key drag writes
+    (Blender's R): the angles at the key, turned as far as the mouse has gone round.
+    """
+    x, y, z = (float(v) for v in start)
+    rotation = (Gf.Rotation(Gf.Vec3d(1, 0, 0), x) * Gf.Rotation(Gf.Vec3d(0, 1, 0), y)
+                * Gf.Rotation(Gf.Vec3d(0, 0, 1), z) * Gf.Rotation(Gf.Vec3d(*axis), float(degrees)))
+    turned = decompose(Gf.Matrix4d().SetRotate(rotation))["rotate"]
+    return (float(turned[0]), float(turned[1]), float(turned[2]))
+
+
 def _translation_about(matrix: Gf.Matrix4d, translation, pivot: tuple | None) -> Gf.Vec3d:
     """The translate a pivoted composition needs to land on the same matrix.
 
@@ -1392,6 +1423,488 @@ def apply_offset(chunk: core.ChunkBase, name: str, world_point: Any) -> bool:
     return handled
 
 
+# ---------------------------------------------------------------------------
+# points handles: a dot on each point, clicked to pick
+# ---------------------------------------------------------------------------
+
+GIZMO_POINTS_HOOK = "gizmo_points"
+GIZMO_PICKED_HOOK = "gizmo_picked"
+
+#: The word selection text starts with to name points by number: "points 3 7-9".
+_POINTS_WORD = "points"
+_POINT_WORDS = frozenset({"point", "points", "p", "vertex", "vertices"})
+
+
+def _live_gizmo(chunk, name: str):
+    """(chunk, gizmo) for a chunk or its prim path, raising as the other write-backs do."""
+    if not isinstance(chunk, core.ChunkBase):
+        resolved = chunk_at_prim_path(chunk)
+        if resolved is None:
+            raise ValueError(f"No chunk at {chunk!r} for {name!r}")
+        chunk = resolved
+    gizmo = find_gizmo(chunk, name)
+    if gizmo is None:
+        raise ValueError(f"Chunk {chunk.name!r} declares no gizmo named {name!r}")
+    return chunk, gizmo
+
+
+def _ask(chunk, hook_name: str, name: str):
+    """A points hook's answer, or None when there is no hook, it says None, or it fails."""
+    hook = chunk._module_hook(hook_name)
+    if hook is None:
+        return None
+    try:
+        return hook(chunk, name)
+    except Exception:
+        # Falls back to the default answer: dots slightly off beat no way to pick at all.
+        logger.exception("%s hook failed for gizmo %r on chunk %r", hook_name, name, chunk.name)
+        return None
+
+
+def _is_array(value) -> bool:
+    """A numpy array, told apart without importing numpy (usd_chunks does not need it)."""
+    return hasattr(value, "__array_interface__") and hasattr(value, "astype")
+
+
+def handle_points(chunk: core.ChunkBase, name: str) -> Vt.Vec3fArray | None:
+    """Where a `points` handle's dots go: one per point, in the anchor's own space.
+
+    The chunk answers with a module function::
+
+        def gizmo_points(node, gizmo):
+            return points    # N x 3 (a numpy array is fastest), in the anchor's space;
+                             # None for "no opinion"
+
+    Chunk-side, because only the chunk knows which points its numbers mean. A chunk partway
+    down a network works on the mesh as it is there; the prim on the stage has been changed
+    by every chunk after it (cut, extruded, subdivided), so its points are not the ones a
+    pick names. Without the hook, or when it says None, the anchor prim's own points.
+
+    A Vt array rather than a list: a mesh of a million points is a million dots, and a host
+    turns this into its own array (numpy.asarray) without touching each one.
+
+    Args:
+        chunk: The chunk, or its chunk prim path.
+        name: The gizmo's name.
+
+    Returns:
+        A Vt.Vec3fArray, or None when there is nothing to draw (no anchor, not a mesh).
+
+    Raises:
+        ValueError: No chunk at the path, or no gizmo of that name on it.
+    """
+    chunk, gizmo = _live_gizmo(chunk, name)
+    value = _ask(chunk, GIZMO_POINTS_HOOK, name)
+    if value is not None:
+        if isinstance(value, Vt.Vec3fArray):
+            return value
+        if _is_array(value):
+            return Vt.Vec3fArray.FromNumpy(value.astype("float32").reshape(-1, 3))
+        return Vt.Vec3fArray([Gf.Vec3f(*(float(c) for c in p)) for p in value])
+    prim = _anchor_prim(chunk, gizmo)
+    if prim is None or not prim.IsA(UsdGeom.PointBased):
+        return None
+    return UsdGeom.PointBased(prim).GetPointsAttr().Get(Usd.TimeCode.Default())
+
+
+GIZMO_EDGES_HOOK = "gizmo_edges"
+
+
+def handle_edges(chunk: core.ChunkBase, name: str):
+    """The mesh's edges to draw with a `points` handle, so the dots are seen as a mesh: ``(points,
+    pairs)`` -- a Vt.Vec3fArray in the anchor's space and a Vt.IntArray of point-number pairs,
+    flattened -- or None when the chunk shows none.
+
+    The chunk answers with a module function::
+
+        def gizmo_edges(node, gizmo):
+            return points, pairs    # N x 3 and E x 2 (numpy is fastest); None for none
+
+    Its own points, not the dots: a handle whose dots are faces' middles still shows the edges.
+
+    Raises:
+        ValueError: No chunk at the path, or no gizmo of that name on it.
+    """
+    chunk, _gizmo = _live_gizmo(chunk, name)
+    value = _ask(chunk, GIZMO_EDGES_HOOK, name)
+    if value is None:
+        return None
+    points, pairs = value
+    if _is_array(points):
+        points = Vt.Vec3fArray.FromNumpy(points.astype("float32").reshape(-1, 3))
+    elif not isinstance(points, Vt.Vec3fArray):
+        points = Vt.Vec3fArray([Gf.Vec3f(*(float(c) for c in p)) for p in points])
+    if _is_array(pairs):
+        pairs = Vt.IntArray.FromNumpy(pairs.astype("int32").reshape(-1))
+    elif not isinstance(pairs, Vt.IntArray):
+        pairs = Vt.IntArray([int(i) for pair in pairs for i in pair])
+    return points, pairs
+
+
+GIZMO_FACES_HOOK = "gizmo_faces"
+
+
+def handle_faces(chunk: core.ChunkBase, name: str):
+    """The mesh's faces under a `points` handle, as triangles: ``(points, corners)`` -- a
+    Vt.Vec3fArray in the anchor's space and a Vt.IntArray of point numbers, three a triangle --
+    or None when the chunk shows none.
+
+    What the handle's dots and edges are seen against. The mesh on screen may not be this one:
+    a chunk below can smooth it (a Subdivide), and the edited cage then sits inside the surface
+    in places and just above it in others. A host hides the dots and edges behind these faces,
+    not behind what it draws, as Blender's edit mode does.
+
+    The chunk answers with a module function, its faces as a USD mesh holds them::
+
+        def gizmo_faces(node, gizmo):
+            return points, counts, indices   # None for none
+
+    Raises:
+        ValueError: No chunk at the path, or no gizmo of that name on it.
+    """
+    chunk, _gizmo = _live_gizmo(chunk, name)
+    value = _ask(chunk, GIZMO_FACES_HOOK, name)
+    if value is None:
+        return None
+    points, counts, indices = value
+    if _is_array(points):
+        points = Vt.Vec3fArray.FromNumpy(points.astype("float32").reshape(-1, 3))
+    elif not isinstance(points, Vt.Vec3fArray):
+        points = Vt.Vec3fArray([Gf.Vec3f(*(float(c) for c in p)) for p in points])
+    counts = counts.tolist() if _is_array(counts) else [int(n) for n in counts]
+    indices = indices.tolist() if _is_array(indices) else [int(i) for i in indices]
+    return points, Vt.IntArray(fan_triangles(counts, indices))
+
+
+def fan_triangles(counts, indices) -> list:
+    """Faces (counts, indices, as a USD mesh holds them) as triangles fanned from each face's
+    first corner: point numbers, three a triangle. A face of fewer than three corners has none."""
+    out = []
+    at = 0
+    for n in counts:
+        first = indices[at]
+        for k in range(1, n - 1):
+            out += (first, indices[at + k], indices[at + k + 1])
+        at += n
+    return out
+
+
+def falloff_radius(chunk: core.ChunkBase, name: str) -> float | None:
+    """The falloff radius a `points` handle drives, in the anchor's space; None when it drives none.
+
+    A points handle may drive a second param, a number: how far around the pick the move fades
+    out. A host draws it as a ring around the picked points, and dragging the ring sets it
+    (`apply_falloff`).
+
+    Raises:
+        ValueError: No chunk at the path, or no gizmo of that name on it.
+    """
+    chunk, gizmo = _live_gizmo(chunk, name)
+    if len(gizmo.driver) < 2:
+        return None
+    value = getattr(_param_for_entry(chunk, gizmo.driver[1]), "value", None)
+    return float(value) if value is not None else None
+
+
+def parse_points(text: str) -> list[int]:
+    """The point numbers in selection text: "points 3 7-9" -> [3, 7, 8, 9].
+
+    Only numbers after a points word count. A group name, or numbers after `faces` or
+    `edges`, name points only the chunk can work out -- its `gizmo_picked` hook answers for
+    those (see `picked_points`).
+    """
+    picked, in_points = set(), False
+    for word in (text or "").split():
+        low = word.lower()
+        if low in _POINT_WORDS:
+            in_points = True
+            continue
+        lo, sep, hi = word.partition("-")
+        if in_points and lo.isdigit() and (not sep or hi.isdigit()):
+            picked.update(range(int(lo), int(hi or lo) + 1))
+        else:
+            in_points = False
+    return sorted(picked)
+
+
+def points_text(indices) -> str:
+    """Selection text naming these points, runs written as ranges: [0, 1, 2, 7] -> "points 0-2 7".
+
+    No points gives the bare word "points": selection text that picks nothing, where an empty
+    string often means "everything".
+    """
+    numbers = sorted({int(i) for i in indices})
+    words, start = [], None
+    for k, n in enumerate(numbers):
+        if start is None:
+            start = n
+        if k + 1 == len(numbers) or numbers[k + 1] != n + 1:
+            words.append(str(start) if start == n else f"{start}-{n}")
+            start = None
+    return " ".join([_POINTS_WORD, *words])
+
+
+def picked_points(chunk: core.ChunkBase, name: str) -> Vt.IntArray:
+    """The points a `points` handle has picked now, sorted, to draw them lit.
+
+    The chunk can answer with a module function, for selection text only it can read (a group
+    name, faces)::
+
+        def gizmo_picked(node, gizmo):
+            return indices   # the picked point numbers, sorted; None for "no opinion"
+
+    Otherwise the numbers in the driven param's text (`parse_points`).
+
+    Raises:
+        ValueError: No chunk at the path, or no gizmo of that name on it.
+    """
+    chunk, gizmo = _live_gizmo(chunk, name)
+    value = _ask(chunk, GIZMO_PICKED_HOOK, name)
+    if value is not None:
+        if _is_array(value):
+            return Vt.IntArray.FromNumpy(value.astype("int32").reshape(-1))
+        return Vt.IntArray(sorted({int(i) for i in value}))
+    param = _param_for_entry(chunk, gizmo.driver[0])
+    return Vt.IntArray(parse_points(str(getattr(param, "value", "") or "")))
+
+
+GIZMO_HOVER_HOOK = "gizmo_hover"
+
+
+def hover_lines(chunk: core.ChunkBase, name: str, index: int) -> Vt.Vec3fArray | None:
+    """Lines to light while the mouse is over dot `index`: what a click there would do.
+
+    Blender's loop cut shows the loop before the click; a chunk does the same with::
+
+        def gizmo_hover(node, gizmo, index):
+            return segments   # (M, 2, 3): each a line's two ends, in the anchor's space;
+                              # None for nothing to show
+
+    Returned flat, two points a segment, as a Vt array; None when there is nothing to show
+    (no hook, no answer, or the hook failed -- a preview must never cost the pick).
+
+    Raises:
+        ValueError: No chunk at the path, or no gizmo of that name on it.
+    """
+    chunk, _gizmo = _live_gizmo(chunk, name)
+    hook = chunk._module_hook(GIZMO_HOVER_HOOK)
+    if hook is None:
+        return None
+    try:
+        lines = hook(chunk, name, int(index))
+    except Exception:
+        logger.exception("%s hook failed for gizmo %r on chunk %r", GIZMO_HOVER_HOOK, name, chunk.name)
+        return None
+    if lines is None:
+        return None
+    if _is_array(lines):
+        flat = lines.astype("float32").reshape(-1, 3)
+        return Vt.Vec3fArray.FromNumpy(flat) if len(flat) >= 2 else None
+    flat = [Gf.Vec3f(*(float(v) for v in p)) for segment in lines for p in segment]
+    return Vt.Vec3fArray(flat) if len(flat) >= 2 else None
+
+
+def _write_points(chunk, gizmo, text: str, radius: float | None) -> None:
+    """Both of a points handle's params in one write: its pick, and its falloff if it has one."""
+    if len(gizmo.driver) < 2:
+        apply_bindings(chunk, gizmo.name, text)
+        return
+    if radius is None:
+        radius = falloff_radius(chunk, gizmo.name) or 0.0
+    apply_bindings(chunk, gizmo.name, [text, float(radius)])
+
+
+def apply_points(chunk: core.ChunkBase, name: str, indices) -> None:
+    """Pick these points: write them to the handle's param as selection text.
+
+    The host works out the pick (a click replaces, shift adds, ctrl toggles, or however it
+    likes) and sends the whole set; this side only writes it, through `apply_bindings`, so a
+    pick dirties and recooks the chunk like any other handle.
+
+    Raises:
+        ValueError: No chunk at the path, or no gizmo of that name on it.
+    """
+    chunk, gizmo = _live_gizmo(chunk, name)
+    _write_points(chunk, gizmo, points_text(indices), None)
+
+
+def apply_falloff(chunk: core.ChunkBase, name: str, radius: float) -> bool:
+    """Set the falloff radius a `points` handle drives. False when it drives none.
+
+    Through `apply_bindings`, so inside a drag (`chunk.start_gizmo()` .. `stop_gizmo()`) it
+    cooks at most every DRAG_INTERVAL, like any other handle being dragged.
+
+    Raises:
+        ValueError: No chunk at the path, or no gizmo of that name on it.
+    """
+    chunk, gizmo = _live_gizmo(chunk, name)
+    if len(gizmo.driver) < 2:
+        return False
+    text = str(getattr(_param_for_entry(chunk, gizmo.driver[0]), "value", "") or "")
+    _write_points(chunk, gizmo, text, max(0.0, float(radius)))
+    return True
+
+
+GIZMO_KEYS_HOOK = "gizmo_keys"
+GIZMO_KEY_HOOK = "gizmo_key"
+GIZMO_KEY_DONE_HOOK = "gizmo_key_done"
+
+#: What a key drag changes as the mouse moves, and how the host turns the mouse into it:
+#: distance: a number, how far the mouse has gone along `axis` through `origin`;
+#: scale: a number, `start` times how much further from `origin` the mouse is than at the key;
+#: move: a vector, `start` plus how far the mouse has gone across the screen, at `origin`;
+#: rotate: Euler XYZ angles, `start` turned about `axis` (or, with no axis, about the line of
+#: sight) as far as the mouse has gone round `origin` on screen (`rotate_euler`);
+#: line: text, the points clicked on the surface ('x y z; x y z'), Enter ends it.
+KEY_DRAG_KINDS = ("distance", "scale", "move", "rotate", "line")
+
+
+def handle_keys(chunk: core.ChunkBase, name: str) -> list[str]:
+    """The keys a `points` handle answers in the viewport, as Blender's E, S, K: upper case.
+
+    From the chunk's ``gizmo_keys`` hook::
+
+        def gizmo_keys(node, gizmo):
+            return ["E", "S", "G", "K"]
+
+    A host takes these keys from the viewport while the handle is shown, and only these:
+    every other key stays the host's. While a key drag runs it also offers the drag's own
+    keys (``"keys"`` in what `press_key` returns), X, Y and Z to lock an axis, say.
+    """
+    try:
+        chunk = _key_chunk(chunk)
+    except ValueError:
+        return []
+    keys = _ask(chunk, GIZMO_KEYS_HOOK, name)
+    return [str(k).upper() for k in keys] if keys else []
+
+
+def _vec3(value, what: str) -> tuple[float, float, float]:
+    try:
+        x, y, z = (float(v) for v in value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"a key drag's {what} is three numbers, got {value!r}") from exc
+    return (x, y, z)
+
+
+def _key_drag(chunk: core.ChunkBase, answer) -> dict | None:
+    """A gizmo_key answer checked and made plain: tuples, floats, its params resolved."""
+    if not answer:
+        return None
+    if not isinstance(answer, dict):
+        raise ValueError(f"gizmo_key answers a dict or None, got {answer!r}")
+    kind = answer.get("kind")
+    if kind not in KEY_DRAG_KINDS:
+        raise ValueError(f"a key drag's kind is one of {KEY_DRAG_KINDS}, got {kind!r}")
+    params = answer.get("params") or ()
+    params = (params,) if isinstance(params, str) else tuple(str(p) for p in params)
+    if not params:
+        raise ValueError("a key drag names the params it drives")
+    for entry in params:
+        _param_for_entry(chunk, entry)  # a typo shows at the key, not on the first move
+    drag = {"kind": kind, "params": params, "label": str(answer.get("label") or ""),
+            "keys": [str(k).upper() for k in answer.get("keys") or ()],
+            "origin": _vec3(answer.get("origin", (0, 0, 0)), "origin")}
+    if kind == "distance":
+        drag["axis"] = _vec3(answer.get("axis", (0, 1, 0)), "axis")
+    elif kind == "rotate":
+        axis = answer.get("axis")
+        drag["axis"] = None if axis is None else _vec3(axis, "axis")
+        if len(params) != 3:
+            raise ValueError(f"a rotate key drag drives three params (X, Y, Z angles), got {params!r}")
+    if kind in ("move", "rotate"):
+        drag["start"] = _vec3(answer.get("start", (0, 0, 0)), "start")
+    elif kind == "line":
+        drag["start"] = str(answer.get("start") or "")
+    else:
+        drag["start"] = float(answer.get("start", 1.0 if kind == "scale" else 0.0))
+    return drag
+
+
+def _key_chunk(chunk) -> core.ChunkBase:
+    """The chunk a key drag is on, from it or its prim path.
+
+    Not its gizmo: the key's own change can take the handle away (a new step moves the dots
+    to the new row, under a new name), and the drag goes on all the same.
+    """
+    if not isinstance(chunk, core.ChunkBase):
+        resolved = chunk_at_prim_path(chunk)
+        if resolved is None:
+            raise ValueError(f"No chunk at {chunk!r} for a key drag")
+        chunk = resolved
+    return chunk
+
+
+def press_key(chunk: core.ChunkBase, name: str, key: str) -> dict | None:
+    """A key pressed over a `points` handle: what the chunk does, and what the mouse drags now.
+
+    The chunk's ``gizmo_key`` hook makes the change the key asks for (a new step, say) and
+    answers what the mouse then drives, or None for nothing::
+
+        def gizmo_key(node, gizmo, key):
+            ...  # add an Extrude step on the pick
+            return {"kind": "distance", "params": ["steps.distance[3]"], "start": 0.0,
+                    "origin": centre, "axis": normal, "label": "Extrude", "keys": ["X", "Y", "Z"]}
+
+    Points and axes are in the handle's anchor space, as its dots are. While the drag runs,
+    one of its ``keys`` comes here too, with the drag still open: answering a new drag
+    swaps to it (X locks the extrude to X), None leaves the drag as it is. Call it inside
+    the drag bracket (`chunk.start_gizmo()`), so the change and the drag are one undo step.
+
+    `name` is the handle the key was pressed over; it need not still be there when one of the
+    drag's own keys comes.
+
+    Raises:
+        ValueError: No chunk there, or an answer that is not a key drag.
+    """
+    chunk = _key_chunk(chunk)
+    hook = chunk._module_hook(GIZMO_KEY_HOOK)
+    if hook is None:
+        return None
+    return _key_drag(chunk, hook(chunk, name, str(key).upper()))
+
+
+def _write_entries(chunk: core.ChunkBase, entries: tuple, value: Any) -> None:
+    """A key drag's value into its params: one value each for a vector, the same one for all else."""
+    params = [_param_for_entry(chunk, entry) for entry in entries]
+    if isinstance(value, (tuple, list)) and len(value) == len(params) and len(params) > 1:
+        items = list(value)
+    else:
+        items = [value] * len(params)
+    keyed = _keyed_params(chunk)
+    with chunk_cook.batched_solve():
+        for param, item in zip(params, items):
+            param.value = item
+        if keyed:
+            _key_what_moved(keyed, _current_frame(chunk))
+
+
+def apply_key(chunk: core.ChunkBase, name: str, params, value: Any) -> None:
+    """One mouse move of a key drag: write `value` into the drag's params.
+
+    A number or text goes into each param; a vector (a move) one part per param. Throttled
+    inside the drag bracket as `apply_bindings` is.
+
+    Raises:
+        ValueError: No chunk there.
+    """
+    chunk = _key_chunk(chunk)
+    entries = tuple(params)
+    _throttled(chunk, ("key", entries), value, lambda: _write_entries(chunk, entries, value))
+
+
+def end_key(chunk: core.ChunkBase, name: str, key: str, accepted: bool) -> None:
+    """The key drag is over: kept (a click, Enter) or not (Esc, a right click).
+
+    The chunk's ``gizmo_key_done(node, gizmo, key, accepted)`` hook undoes what the key did
+    when it is not kept: the step it added goes again. Call it before closing the bracket.
+    """
+    chunk = _key_chunk(chunk)
+    hook = chunk._module_hook(GIZMO_KEY_DONE_HOOK)
+    if hook is not None:
+        hook(chunk, name, str(key).upper(), bool(accepted))
+
+
 GIZMO_STROKE_HOOK = "gizmo_stroke"
 
 
@@ -1579,13 +2092,22 @@ def apply_bindings(chunk: core.ChunkBase, name: str, value: Any) -> None:
     if gizmo is None:
         raise ValueError(f"Chunk {chunk.name!r} declares no gizmo named {name!r}")
 
+    _throttled(chunk, gizmo.name, value, lambda: _write(chunk, gizmo, value))
+
+
+def _throttled(chunk: core.ChunkBase, slot, value: Any, write_now) -> None:
+    """Write now outside a drag; inside one, at most every DRAG_INTERVAL, newest value per slot.
+
+    `slot` is what a later write replaces: a gizmo's name, or ("key", entries) for a key drag
+    (apply_key). `write_now` writes straight away, when no drag is open.
+    """
     drag = _drags.get(id(chunk))
     if drag is None or drag.chunk is not chunk:
-        _write(chunk, gizmo, value)  # no drag open: a script, a test, a one-off set
+        write_now()  # no drag open: a script, a test, a one-off set
         return
     # A drag: cook at most every DRAG_INTERVAL, the newest value only. A write sooner
     # than that waits for a timer, and a later write replaces it before it fires.
-    drag.waiting[gizmo.name] = value
+    drag.waiting[slot] = value
     if drag.slow:
         if drag.cook <= FOLLOW_COOK and time.monotonic() - drag.last >= drag.cook:
             # Slow, but not too slow to follow: cook again once as long has passed as the
@@ -1691,6 +2213,9 @@ def _write_waiting(drag: _Drag) -> None:
     began = drag.began = time.monotonic()
     try:
         for name, value in waiting.items():
+            if isinstance(name, tuple):  # a key drag's params (apply_key)
+                _write_entries(drag.chunk, name[1], value)
+                continue
             gizmo = find_gizmo(drag.chunk, name)
             if gizmo is not None:
                 _write(drag.chunk, gizmo, value)

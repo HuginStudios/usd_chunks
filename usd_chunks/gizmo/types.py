@@ -46,8 +46,19 @@ GIZMO_BRUSH_TYPE = "brush"
 GIZMO_BOX_TYPE = "box"
 GIZMO_BOX_ARITY = 6
 
+# Point handles: a dot on each point of a mesh, clicked to pick points. Like a box, the
+# handles are drawn from what the chunk says, not from a value: which points there are and
+# where comes from the chunk (gizmo/runtime.py handle_points), the host draws a dot on each,
+# picks the one under the mouse and says which points are now picked. It drives a text param,
+# and what lands there is selection text, "points 3 7 12", so a pick saves with the scene,
+# reads like a typed one, and can be typed instead. It may drive a second param, a number: the
+# falloff radius around the pick, which the host draws as a ring to drag.
+GIZMO_POINTS_TYPE = "points"
+GIZMO_POINTS_ARITIES = (1, 2)
+
 GIZMO_TYPES = (
-    GIZMO_MANIPULATOR_TYPES | GIZMO_SHAPE_TYPES | {GIZMO_TRANSFORM_TYPE, GIZMO_BRUSH_TYPE, GIZMO_BOX_TYPE}
+    GIZMO_MANIPULATOR_TYPES | GIZMO_SHAPE_TYPES
+    | {GIZMO_TRANSFORM_TYPE, GIZMO_BRUSH_TYPE, GIZMO_BOX_TYPE, GIZMO_POINTS_TYPE}
 )
 # Signed, because direction is half the meaning. Focus distance runs along the camera's
 # *-Z*: an unsigned token would put the handle out the back of the camera, and nothing else
@@ -168,6 +179,11 @@ class GizmoBase:
             raise ValueError(
                 f"Gizmo {self.name!r}: a box handle drives {GIZMO_BOX_ARITY} params "
                 f"(the +X, -X, +Y, -Y, +Z, -Z faces, in that order), got {len(driver)}"
+            )
+        if self.type == GIZMO_POINTS_TYPE and len(driver) not in GIZMO_POINTS_ARITIES:
+            raise ValueError(
+                f"Gizmo {self.name!r}: a points handle drives 1 text param (the picked points, "
+                f"as selection text) and optionally a falloff radius, got {len(driver)}"
             )
         self.driver = driver
 

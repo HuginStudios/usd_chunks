@@ -822,6 +822,32 @@ class ChunkHash(Protocol):
     def __eq__(self, value: object, /) -> bool: ...
 
 
+_ROUTE_REF = object()      # look on the param mirrored first
+_ROUTE_VALUE = object()    # the proxy's own value, resolved
+_MISSING_ATTR = object()
+_PROXY_ROUTES: dict = {}   # attribute name -> its route, or the proxy's own name to read
+_PROXY_OWN = {"raw_value": "_value", "iter_hierarchy": "_iter_hierarchy", "get_my_params": "_get_my_params",
+              "get_params": "_get_params", "get_param": "_get_param",
+              "get_attribute_sender": "_get_attribute_sender", "_param_died": "_param_died",
+              "request_delete": "request_delete", "_dag_node": "_dag_node", "_callbacks": "_callbacks",
+              "_blocked": "_blocked", "_expression_connections": "_expression_connections"}
+
+
+def _proxy_route(name: str):
+    """Where ProxyParam reads name: the proxy's own attribute (its name), or a route."""
+    if name == "value":
+        return _ROUTE_VALUE
+    if name in _PROXY_OWN:
+        return _PROXY_OWN[name]
+    if name != "__class__" and hasattr(chunk_notice.ChunkNoticePropagator, name):
+        return name   # the propagator's machinery is the proxy's own
+    if name in ("children", "_children"):
+        return "_children"
+    if name.endswith("_param_ref"):
+        return name
+    return _ROUTE_REF
+
+
 class ProxyParam(chunk_notice.ChunkNoticePropagator):
     """A param that stands in for a concrete one, holding only its own value and children.
 
@@ -999,43 +1025,25 @@ class ProxyParam(chunk_notice.ChunkNoticePropagator):
 
     @override
     def __getattribute__(self, name: str) -> Any:
-        if name == "raw_value":
-            return super().__getattribute__("_value")
-        if name == "value":
+        # Where name is looked up depends only on name: _proxy_route finds that once, then
+        # it is a dict hit (rows read through here on every cook, millions of times a drag).
+        route = _PROXY_ROUTES.get(name)
+        if route is None:
+            route = _PROXY_ROUTES[name] = _proxy_route(name)
+        if route is _ROUTE_REF:
+            # The param mirrored, for what it has; else the proxy's own.
+            try:
+                found = getattr(super().__getattribute__("_param_ref"), name, _MISSING_ATTR)
+            except ReferenceError:
+                found = _MISSING_ATTR
+            if found is not _MISSING_ATTR:
+                return found
+            return super().__getattribute__(name)
+        if route is _ROUTE_VALUE:
             # The proxy's own value, not the template's default -- with an expression
             # (a wire from another chunk) resolved, as the template's own value is.
             return super().__getattribute__("_resolved_value")()
-        if name == "iter_hierarchy":
-            return super().__getattribute__("_iter_hierarchy")
-        if name == "get_my_params":
-            return super().__getattribute__("_get_my_params")
-        if name == "get_params":
-            return super().__getattribute__("_get_params")
-        if name == "get_param":
-            return super().__getattribute__("_get_param")
-        if name == "get_attribute_sender":
-            return super().__getattribute__("_get_attribute_sender")
-        if name == "_param_died":
-            return super().__getattribute__("_param_died")
-        if name == "request_delete":
-            return super().__getattribute__("request_delete")
-
-        if name in ["_dag_node", "_callbacks", "_blocked", "_expression_connections"]:
-            return super().__getattribute__(name)
-
-        if name != "__class__" and hasattr(chunk_notice.ChunkNoticePropagator, name):
-            return super().__getattribute__(name)
-
-        if name in ["children", "_children"]:
-            return super().__getattribute__("_children")
-
-        try:
-            if not name.endswith("_param_ref") and hasattr(self._param_ref, name):
-                return getattr(self._param_ref, name)
-        except (ReferenceError, AttributeError):
-            pass
-
-        return super().__getattribute__(name)
+        return super().__getattribute__(route)
 
     @override
     def __setattr__(self, name: str, value: Any) -> None:
@@ -1106,6 +1114,10 @@ class NameSyncedContainer(Generic[ChunkT], chunk_notice.ChunkNoticePropagator):
     #: hierarchy (SceneSender.get_chunks) can be reused until one moves. Not for params: a
     #: chunk being built adds dozens, and none of them changes which chunks there are.
     generation: int = 0
+    #: Bumped whenever any container anywhere gains or loses a param (a chunk, a group, a
+    #: list's row and its fields too), so a walk of a chunk's params can be kept until one
+    #: does (skip_cook.input_paths, key_bake.keyed_params, a list's row fields).
+    params_generation: int = 0
 
     def __init__(self):
         super().__init__()
@@ -1204,6 +1216,7 @@ class NameSyncedContainer(Generic[ChunkT], chunk_notice.ChunkNoticePropagator):
         del self._names.maps[1:]
         del self._params.maps[1:]
         NameSyncedContainer.generation += 1
+        NameSyncedContainer.params_generation += 1
 
     def add(self, obj: ChunkT | ProxyParam, send=True):
         """Add a chunk object to this container, which becomes its owner.
@@ -1223,6 +1236,7 @@ class NameSyncedContainer(Generic[ChunkT], chunk_notice.ChunkNoticePropagator):
         # Append child the object + name to the first layer of the ChainMaps
         self._params.maps[0][obj.get_hash()] = obj  # type: ignore
         self._names.maps[0][obj.name] = obj.get_hash()
+        NameSyncedContainer.params_generation += 1
         if isinstance(obj, ChunkBase):
             NameSyncedContainer.generation += 1
 
@@ -1302,6 +1316,7 @@ class NameSyncedContainer(Generic[ChunkT], chunk_notice.ChunkNoticePropagator):
         Raises:
             ValueError: The old_name was not found
         """
+        NameSyncedContainer.params_generation += 1
         # Only look for names on the first layer. Groups are responsible for their respective layers
         mapping = self._names.maps[0]
 
@@ -1488,6 +1503,7 @@ class NameSyncedContainer(Generic[ChunkT], chunk_notice.ChunkNoticePropagator):
             nested = getattr(obj, "children", None)
             if isinstance(nested, NameSyncedContainer):  # a group or a chunk: its params go too
                 self.remove_nested(nested)
+            NameSyncedContainer.params_generation += 1
             if isinstance(obj, ChunkBase):
                 NameSyncedContainer.generation += 1
 
@@ -3693,7 +3709,13 @@ class ChunkListGroupBase(ChunkGroupBase):
                 # already identify it (e.g. a name/label field, per-row). Inherit the
                 # list's own layout (e.g. HORIZONTAL) so a list author can lay each row's
                 # fields out side by side instead of always stacked.
-                group = ChunkGroupBase(str(i), flags=ChunkFlags.GroupFlags.NONE, layout=self.layout)
+                folds = ChunkFlags.GroupFlags.FOLD_ROWS in self.flags
+                # FOLD_ROWS: a header per row (its label) that folds it, folded to start with.
+                row_flags = (ChunkFlags.GroupFlags.LABELED | ChunkFlags.GroupFlags.COLLAPSABLE
+                             if folds else ChunkFlags.GroupFlags.NONE)
+                group = ChunkGroupBase(str(i), flags=row_flags, layout=self.layout)
+                if folds:
+                    group.set_state(ChunkFlags.State.COLLAPSED)
                 group.set_owner(self)
                 self.proxy_params.append(group)
 
@@ -3711,6 +3733,7 @@ class ChunkListGroupBase(ChunkGroupBase):
             self._renumber_row_refs(removed)
 
         if value != old_value:
+            NameSyncedContainer.params_generation += 1
             for i, grp in enumerate(self.proxy_params):
                 grp.name = str(i)
 
