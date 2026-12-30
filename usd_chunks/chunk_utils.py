@@ -1559,6 +1559,24 @@ def missing_for_good(stage: Usd.Stage, path: str | Sdf.Path) -> bool:
 _WARNED_MISSING = "_warned_missing"
 
 
+def bind_material(prim, material, strength=None) -> None:
+    """Bind `material` to `prim`. A face group (GeomSubset) with no family joins the
+    'materialBind' family first: renderers read a subset's binding only in that family, so
+    a material bound to a group made by Select Elements or Edit Mesh would not show."""
+    from pxr import UsdGeom, UsdShade
+
+    if prim.IsA(UsdGeom.Subset):
+        subset = UsdGeom.Subset(prim)
+        family = subset.GetFamilyNameAttr()
+        if not family.Get():
+            family.Set(UsdShade.Tokens.materialBind)
+    api = UsdShade.MaterialBindingAPI.Apply(prim)
+    if strength is None:
+        api.Bind(material)
+    else:
+        api.Bind(material, strength)
+
+
 def warn_if_missing(node, path: str | Sdf.Path, what: str, param=None) -> bool:
     """Log that node has nothing to author on, when path is missing for good.
 

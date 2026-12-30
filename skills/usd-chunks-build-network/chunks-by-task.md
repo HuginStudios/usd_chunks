@@ -3,7 +3,7 @@
 Every chunk, grouped by the job it does, with when to pick it over its neighbours. Use it to
 choose; `common-chunks.md` has the key params of the ones most networks use, and
 `usdchunks show <name>` has every param. A chunk that builds the object you need beats
-modelling it from boxes: look here before you model anything.
+modelling it from boxes: look here before you model anything. When nothing here or in the asset libraries builds it, model it: `edit_mesh` box-models from a cube, `sdf_sculpt` fuses soft shapes, and the modelling chunks below extrude, bevel, loft and sweep.
 The same goes for changing what chunks made: a material's colour, a label, an attribute. Use a chunk for it
 (`colorcorrect`, `semantics`, `property_editor`), not USD written by hand or edits to the exported file, which
 the network can't show, change or rebuild.
@@ -80,6 +80,7 @@ stack boxes.
 - `knife_cut`: new edges along a line drawn in the viewport.
 - `subdivide`: splits faces into smaller quads, keeping the shape or smoothing it (Catmull-Clark), so a field or a scatter has points across each face.
 - `boolean`: union, difference (a hole) or intersect with one cutter or several, as one closed solid.
+- `sdf_sculpt`: fuses shapes (cubes, spheres, capsules, any closed mesh) into one smooth mesh, each added, subtracted or intersected with a Blend that rounds the join: organic forms, a character blockout, a soft boolean. Pick it over `boolean` when the joins should be rounded.
 - `bridge`: a tube of quads between two patches of faces: a handle, a strut, a tunnel.
 - `mirror`: model one half and the other follows, welded down the middle.
 - `solidify`: gives a surface thickness: a sheet becomes a plate, a closed mesh a hollow shell.
@@ -91,7 +92,7 @@ stack boxes.
 - `displace`: pushes points by noise or a wave: boulder lumps, bark, fabric creases, folds.
 - `move_points`: moves, turns, scales or pushes a group of points along their normals, with a soft falloff.
 - `nudge`: a sculpting brush: push, pull and smooth points.
-- `edit_mesh`: hand edits as a stack of steps (move, extrude, delete, loop cut), for what no group describes.
+- `edit_mesh`: box modelling, as in Blender's edit mode: model a shape no chunk makes (a stool, a bottle, a banana) from a cube by steps (extrude, move/scale/rotate, delete, loop cut, knife). You can model with it: write the steps as rows, picking faces by a `select_elements` group and then `extruded`; SKILL.md, "Box model a shape", has the recipe. Also for hand edits no group describes.
 - `lattice_cage` / `lattice`: a cage of control points round a mesh, then the mesh deformed smoothly as the cage's points move.
 - `snap_to_surface`: snaps a mesh's points onto another mesh, nearest point or along a ray.
 - `copy_to_points`: copies a prim onto every face or point of a group, turned to face out (bolts, studs, handles).

@@ -1576,6 +1576,54 @@ def handle_faces(chunk: core.ChunkBase, name: str):
     return points, Vt.IntArray(fan_triangles(counts, indices))
 
 
+GIZMO_ELEMENTS_HOOK = "gizmo_elements"
+EDGES, FACES = "edges", "faces"
+
+
+def handle_elements(chunk: core.ChunkBase, name: str):
+    """What each of a `points` handle's dots stands for, when it is not a point: an edge or a face.
+
+    A host then lights the edge or the face itself -- picked, hovered -- in place of a dot in its
+    middle, and picks it by the edge or the face under the mouse, as Blender's edge and face
+    select modes do.
+
+    The chunk answers with a module function::
+
+        def gizmo_elements(node, gizmo):
+            return "edges", points, pairs             # dot i is the edge pairs[i]
+            return "faces", points, counts, indices   # dot i is face i, as a USD mesh holds it
+            return None                               # the dots are points
+
+    Returns ``(kind, points, corners, owner)``: EDGES or FACES; a Vt.Vec3fArray in the anchor's
+    space; a Vt.IntArray of point numbers, two an edge or three a triangle (faces fanned); and a
+    Vt.IntArray of the dot each edge or triangle belongs to. None when the dots are points.
+
+    Raises:
+        ValueError: No chunk at the path, or no gizmo of that name on it.
+    """
+    chunk, _gizmo = _live_gizmo(chunk, name)
+    value = _ask(chunk, GIZMO_ELEMENTS_HOOK, name)
+    if value is None:
+        return None
+    kind, points = value[0], value[1]
+    if _is_array(points):
+        points = Vt.Vec3fArray.FromNumpy(points.astype("float32").reshape(-1, 3))
+    elif not isinstance(points, Vt.Vec3fArray):
+        points = Vt.Vec3fArray([Gf.Vec3f(*(float(c) for c in p)) for p in points])
+    if kind == EDGES:
+        pairs = value[2]
+        flat = pairs.astype("int32").reshape(-1).tolist() if _is_array(pairs) else [int(i) for p in pairs for i in p]
+        return EDGES, points, Vt.IntArray(flat), Vt.IntArray(list(range(len(flat) // 2)))
+    if kind == FACES:
+        counts, indices = value[2], value[3]
+        counts = counts.tolist() if _is_array(counts) else [int(n) for n in counts]
+        indices = indices.tolist() if _is_array(indices) else [int(i) for i in indices]
+        corners = fan_triangles(counts, indices)
+        owner = [face for face, n in enumerate(counts) for _k in range(max(n - 2, 0))]
+        return FACES, points, Vt.IntArray(corners), Vt.IntArray(owner)
+    return None
+
+
 def fan_triangles(counts, indices) -> list:
     """Faces (counts, indices, as a USD mesh holds them) as triangles fanned from each face's
     first corner: point numbers, three a triangle. A face of fewer than three corners has none."""
@@ -1748,6 +1796,7 @@ def apply_falloff(chunk: core.ChunkBase, name: str, radius: float) -> bool:
 GIZMO_KEYS_HOOK = "gizmo_keys"
 GIZMO_KEY_HOOK = "gizmo_key"
 GIZMO_KEY_DONE_HOOK = "gizmo_key_done"
+GIZMO_KEY_AFTER_PICK_HOOK = "gizmo_key_after_pick"
 
 #: What a key drag changes as the mouse moves, and how the host turns the mouse into it:
 #: distance: a number, how far the mouse has gone along `axis` through `origin`;
@@ -1760,7 +1809,7 @@ KEY_DRAG_KINDS = ("distance", "scale", "move", "rotate", "line")
 
 
 def handle_keys(chunk: core.ChunkBase, name: str) -> list[str]:
-    """The keys a `points` handle answers in the viewport, as Blender's E, S, K: upper case.
+    """The keys a `points` handle answers in the viewport, as Blender's E, S, 1: letters upper case, or digits.
 
     From the chunk's ``gizmo_keys`` hook::
 
@@ -1862,6 +1911,33 @@ def press_key(chunk: core.ChunkBase, name: str, key: str) -> dict | None:
     if hook is None:
         return None
     return _key_drag(chunk, hook(chunk, name, str(key).upper()))
+
+
+def key_after_pick(chunk: core.ChunkBase, name: str) -> str | None:
+    """The key drag a click on a `points` handle starts by itself, or None.
+
+    Asked by the host after a click it sent with `apply_points`; a key it answers goes to
+    `press_key` as a pressed key would (open the drag bracket first). From the chunk's
+    ``gizmo_key_after_pick`` hook, Blender's loop cut sliding after the click that cuts::
+
+        def gizmo_key_after_pick(node, gizmo):
+            return "SLIDE" if just_cut(node) else None
+
+    The key need not be one `handle_keys` lists: it never comes from the keyboard.
+    """
+    try:
+        chunk = _key_chunk(chunk)
+    except ValueError:
+        return None
+    hook = chunk._module_hook(GIZMO_KEY_AFTER_PICK_HOOK)
+    if hook is None:
+        return None
+    try:
+        key = hook(chunk, name)
+    except Exception:  # noqa: BLE001 - a click must not fail on what comes after it
+        logger.exception("%s hook failed on chunk %r", GIZMO_KEY_AFTER_PICK_HOOK, getattr(chunk, "name", chunk))
+        return None
+    return str(key).upper() if key else None
 
 
 def _write_entries(chunk: core.ChunkBase, entries: tuple, value: Any) -> None:
@@ -2185,6 +2261,8 @@ class _Drag:
     began: float = -math.inf
     #: How many writes `cook` averages; 0 takes the next one as it is.
     timed: int = 0
+    #: Whether a key drag's step went away under it (its writes then have nowhere to go).
+    gone: bool = False
 
 
 #: The open drags, by id() of their chunk (a chunk is not hashable).
@@ -2214,7 +2292,14 @@ def _write_waiting(drag: _Drag) -> None:
     try:
         for name, value in waiting.items():
             if isinstance(name, tuple):  # a key drag's params (apply_key)
-                _write_entries(drag.chunk, name[1], value)
+                try:
+                    _write_entries(drag.chunk, name[1], value)
+                except ValueError as exc:
+                    # Its step is gone (taken away under the drag): nothing left to write to.
+                    # Said once, not on every mouse move after.
+                    if not drag.gone:
+                        drag.gone = True
+                        logger.warning("key drag on %s: %s", drag.chunk.name, exc)
                 continue
             gizmo = find_gizmo(drag.chunk, name)
             if gizmo is not None:

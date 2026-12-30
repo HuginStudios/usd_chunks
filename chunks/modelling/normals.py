@@ -140,6 +140,7 @@ def main():
 
 def config():
     return chunk.DefaultConfig(
+        waits_for_wiring=True,
         category=chunk.StandardCategory.MODELLING,
         icon="sun",
         requirements=["numpy>=2,<3"],

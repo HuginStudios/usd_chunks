@@ -53,7 +53,7 @@ def execute(node):
         for target_path in chunk_utils.author_in_variant_contexts(stage, primpath_param):
             prim = stage.GetPrimAtPath(target_path)
             if prim and prim.IsValid():
-                UsdShade.MaterialBindingAPI.Apply(prim).Bind(material)
+                chunk_utils.bind_material(prim, material)
             else:
                 chunk_utils.warn_if_missing(
                     node, target_path, f"{mat_path} is not bound to it", primpath_param)

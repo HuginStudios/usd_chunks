@@ -158,7 +158,7 @@ def test_a_loop_cut_runs_all_round_a_cube(scene):
     assert len(points) == 12
     assert _no_cracks(counts, indices) == []
     assert len(_group(stage, "/cube/loop_edges")) == 4
-    assert loop.get_param("readout").value == "4 new edges"
+    assert loop.get_param("readout").value == "4 new edges, 6 -> 10 faces"
 
     loop.get_param("cuts").value = 3
     points, counts, indices = _read(stage, "/cube")
@@ -294,7 +294,7 @@ def test_along_z_cuts_round_a_box_with_no_edge_picked(scene):
     new = points[8:]
     assert len(new) == 8 and np.allclose(np.sort(np.abs(new[:, 2])), 0.4)
     assert len(_group(stage, "/cube/loop_edges")) == 8  # four edges round each loop
-    assert loop.get_param("readout").value == "8 new edges"
+    assert loop.get_param("readout").value == "8 new edges, 6 -> 14 faces"
 
 
 def test_along_measures_from_the_low_end_whatever_the_point_numbers(scene):

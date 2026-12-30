@@ -640,7 +640,7 @@ def _author_shader(node, stage, sdef, prim_path, shader_path) -> None:
         for target_path in chunk_utils.author_in_variant_contexts(stage, bind_param):
             prim = stage.GetPrimAtPath(target_path)
             if prim and prim.IsValid():
-                UsdShade.MaterialBindingAPI.Apply(prim).Bind(material)
+                chunk_utils.bind_material(prim, material)
 
 
 def main():

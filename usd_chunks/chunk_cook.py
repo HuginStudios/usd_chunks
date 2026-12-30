@@ -202,7 +202,7 @@ def solve_batched() -> None:
             prop._solve_downstream()
 
 
-def defer_to_batch_end(key, fn) -> bool:
+def defer_to_batch_end(key, fn, after_cook_of=None) -> bool:
     """Run fn once when the enclosing batch has drained -- or the solve has cooked -- instead of now.
 
     For bookkeeping that only has to be right once the dust settles and costs something each
@@ -218,17 +218,39 @@ def defer_to_batch_end(key, fn) -> bool:
     Args:
         key: Identifies the work, so asking twice runs it once.
         fn: What to run.
+        after_cook_of: A chunk whose cook fn's result follows. In a batch that is about to
+            cook it, fn waits for that cook instead of running before it and again after:
+            an Edit Mesh replayed its steps for a handle position the cook then replaced.
 
     Returns:
         False outside a batch, a solve and a flush -- the caller runs fn itself, straight away.
     """
     if _batch_deferred is not None:
-        _batch_deferred[key] = fn
+        _batch_deferred[key] = fn if after_cook_of is None else _AfterCook(fn, after_cook_of)
         return True
     if _solve_depth or _flushing:
         _solve_deferred[key] = fn
         return True
     return False
+
+
+class _AfterCook:
+    """Deferred work that waits once for a chunk's pending cook (defer_to_batch_end)."""
+
+    __slots__ = ("fn", "chunk", "waited")
+
+    def __init__(self, fn, chunk):
+        self.fn, self.chunk, self.waited = fn, chunk, False
+
+    def waits(self) -> bool:
+        """Whether to leave it for the next round: once only, so a cook that never runs cannot hold it."""
+        if self.waited or self.chunk not in _pending or not _cooks_now(self.chunk):
+            return False
+        self.waited = True
+        return True
+
+    def __call__(self):
+        self.fn()
 
 
 def is_deferred(key) -> bool:
@@ -747,8 +769,10 @@ def batched_solve():
                     prop._solve_downstream()
             # Deferred work runs once the solves have settled; anything it changes queues
             # another round rather than being lost.
-            pending = list(_batch_deferred.values())
+            waiting = {k: fn for k, fn in _batch_deferred.items() if isinstance(fn, _AfterCook) and fn.waits()}
+            pending = [fn for k, fn in _batch_deferred.items() if k not in waiting]
             _batch_deferred.clear()
+            _batch_deferred.update(waiting)
             for fn in pending:
                 fn()
             # Forced: the batch may end inside a cook (a Wedge), whose caller reads the

@@ -25,7 +25,9 @@ so that one could stand in for it where a native build ships.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
+import re
 import uuid
 from collections.abc import Callable, Iterable
 
@@ -38,6 +40,12 @@ logger = logging.getLogger(__name__)
 #: Steps kept. A slider drag records one step per tick, so this is many drags deep; older
 #: steps are dropped and undo stops there.
 MAX_STEPS = 5000
+
+#: A string value longer than this is kept once, and its hash in each snapshot's text: Edit Mesh
+#: holds its whole mesh as one, and each tick of a drag on its last step made a copy of it.
+LONG_VALUE = 2000
+_LONG = "usd_chunks-undo-value:"
+_LONG_RE = re.compile(re.escape(_LONG) + r"([0-9a-f]{40})")
 
 _RECORDED_TYPES = (chunk_naming.CHUNK_PRIM_TYPENAME, chunk_naming.BACKDROP_TYPENAME)
 
@@ -78,6 +86,8 @@ class ChunkSpecs:
         #: chunk prim path -> {layer identifier -> text of its own spec in that layer}
         self.specs: dict[Sdf.Path, dict[str, str]] = {}
         self.layers: dict[str, Sdf.Layer] = {}
+        #: hash -> the long string values the snapshots name.
+        self._long: dict[str, str] = {}
         self._refresh_layers()
 
     def reset(self) -> None:
@@ -136,6 +146,12 @@ class ChunkSpecs:
         for name in self.ignored:
             if name in spec.properties:
                 spec.RemoveProperty(spec.properties[name])
+        for attr in spec.attributes:
+            value = attr.default
+            if isinstance(value, str) and len(value) > LONG_VALUE:
+                tag = hashlib.sha1(value.encode(), usedforsecurity=False).hexdigest()
+                self._long[tag] = value
+                attr.default = _LONG + tag
         return scratch.ExportToString()
 
     def _remember(self, lid: str, path: Sdf.Path, text: str | None) -> None:
@@ -260,6 +276,10 @@ class History(ChunkSpecs):
             scratch = self._scratch
             scratch.Clear()
             scratch.ImportFromString(text)
+            for attr in scratch.GetPrimAtPath(path).attributes:
+                value = attr.default
+                if isinstance(value, str) and (found := _LONG_RE.fullmatch(value)):
+                    attr.default = self._long[found[1]]
             Sdf.CreatePrimInLayer(layer, path)
             Sdf.CopySpec(scratch, path, layer, path, _copy_value, _own_children)
         self._remember(lid, path, text)
@@ -309,6 +329,11 @@ class History(ChunkSpecs):
         oldest = self._next - MAX_STEPS
         for step in [s for s in self.parents if s < oldest]:
             del self.parents[step], self.changes[step]
+        if oldest > 0 and oldest % 500 == 0 and self._long:      # long values no step has any more
+            texts = [t for change in self.changes.values() for _lid, _path, *both in change for t in both]
+            texts += [t for by_layer in self.specs.values() for t in by_layer.values()]
+            used = {tag for t in texts if t for tag in _LONG_RE.findall(t)}
+            self._long = {tag: value for tag, value in self._long.items() if tag in used}
         for step, parent in self.parents.items():
             if parent is not None and parent not in self.parents:
                 self.parents[step] = None

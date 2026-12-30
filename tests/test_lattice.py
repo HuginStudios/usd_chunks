@@ -217,7 +217,7 @@ def test_a_cage_with_other_points_or_missing_the_mesh_says_so(scene):
     cage = scene.add("lattice_cage", moved, prim_path="/far")
     lattice = scene.add("lattice", cage, prim_path="/box", cage=cage.get_param("out_cage"))
     assert lattice.get_param("readout").value == "no points of box are inside the cage"
-    split = scene.add("subdivide", cage, prim_path="/far_lattice", group="")
+    split = scene.add("subdivide", cage, prim_path="/far_lattice", group="", method="Bake")
     lattice2 = scene.add("lattice", split, prim_path="/far", cage="/far_lattice")
     assert lattice2.get_param("readout").value.startswith("far_lattice has ")
     assert lattice2.get_param("readout").value.endswith(" points, not the 27 of a 3 x 3 x 3 lattice")
