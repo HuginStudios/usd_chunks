@@ -872,8 +872,10 @@ def config():
         icon="merge",
         requirements=["numpy>=2,<3", "scipy>=1.11,<2", "scikit-image>=0.22,<1"],
         description="""
-        Fuses shapes into one mesh: each a signed distance field, added, subtracted or
-        intersected in turn, with a Blend rounding each join, then meshed once.
+        Fuses shapes into one mesh: added, subtracted or intersected, with rounded joins.
+
+        Each shape is a signed distance field, joined in turn, with a Blend rounding each
+        join, then meshed once.
 
         Build the form from Shape's Cube, Sphere, Cylinder, Cone and Capsule (exact fields) or
         any closed mesh, placed with Transform chunks, and point Shapes at them. The list fills

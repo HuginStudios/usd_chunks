@@ -30,7 +30,7 @@ def test_a_preview_surface_on_a_face_group_puts_it_in_the_material_bind_family()
 def test_a_group_already_in_a_family_keeps_it() -> None:
     with Scene() as scene:
         stage = scene.get_stage()
-        mesh = UsdGeom.Mesh.Define(stage, "/m")
+        UsdGeom.Mesh.Define(stage, "/m")
         subset = UsdGeom.Subset.Define(stage, "/m/part")
         subset.CreateFamilyNameAttr("partition")
         scene.create.preview_surface(primpath_location="/m/part", diffuse_color=(1, 0, 0))
