@@ -4523,6 +4523,25 @@ def cache_key(node) -> str | None:
     return sim_bake.input_key(node)
 
 
+def open_key(node) -> str | None:
+    """What the result kept for the next open is keyed on besides the params and the chunks above.
+
+    Live Settle solves on every cook, so its layer is what its inputs give: a network opens
+    with everything at rest, and does not settle it again. Any other bake stays None: it is
+    made when Run asks, and what the layer holds can be older than the inputs.
+    """
+    live = node.get_param("live_settle", chunk.is_param_t(bool))
+    return "live settle" if live is not None and live.value else sim_bake.input_key(node)
+
+
+def read_back(node) -> None:
+    """Its settled result was read back on open: do what the cook does outside its layer."""
+    layer = node.get_edit_context()
+    if layer is not None:
+        _promote_bake_layer(layer, node)
+    node.unset_state(chunk.ChunkFlags.State.STALE)
+
+
 def _run_breakable(owner, _chunk, stage, layer, target_path, collision_path_value, forces) -> bool:
     """Bake a fractured PointInstancer with breakage. False when the target is not one.
 

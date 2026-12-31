@@ -362,6 +362,23 @@ Otherwise it cooks, as it always did. A chunk whose last cook also wrote outside
 layer (into the session layer, like a MaterialX Shader's input wires) or changed the layer
 stack always cooks. So does a module that sets `cook_on_open=True`.
 
+Files in the network's folder count by where they lie in it, so a project that is copied or
+moved as a whole still opens without cooking. The exception is a chunk whose result holds an
+absolute path into that folder, such as a Reference: it cooks again in the new place.
+
+A module whose `cache_key` answers `None` on a plain cook is never kept, nor are the chunks
+below it. Two hooks fix that when a cook gives the whole result:
+
+```python
+def open_key(node):
+    """Asked instead of cache_key when the network is saved and opened."""
+    return "live settle" if node.get_param("live_settle").value else None
+
+def read_back(node):
+    """The result was read back: redo what the cook does outside its own layer."""
+    sim_bake.promote(node.get_edit_context())
+```
+
 To switch it off, set [`USD_CHUNKS_OPEN_CACHE=0`](install.md#environment-variables).
 
 ### Baking keyed params

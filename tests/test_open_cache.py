@@ -6,6 +6,8 @@ depend on; opening reads it back while the key still matches, and cooks it other
 
 from __future__ import annotations
 
+import shutil
+
 import pytest
 from chunk_stubs import register_stub_module
 from pxr import Sdf, UsdGeom
@@ -282,6 +284,106 @@ def test_a_counter_left_under_a_reused_name_is_not_trusted():
     Sdf.CreatePrimInLayer(new, "/Edited")
 
     assert skip_cook.layer_edits(new) == before + 1
+
+
+def _project(folder):
+    """A network on a Reference to a file beside it."""
+    folder.mkdir()
+    part = Sdf.Layer.CreateNew(str(folder / "part.usda"))
+    Sdf.CreatePrimInLayer(part, "/part").specifier = Sdf.SpecifierDef
+    part.defaultPrim = "part"
+    part.Save()
+    with Scene.new() as scene:
+        with chunk.change_block():
+            ref = scene.create.reference(name="Ref", file_path=str(folder / "part.usda"),
+                                         primpath_location="/World/part")
+            last = scene.create.transform(ref, name="Up", primpath_location="/World/part", ty=1.0)
+            last = scene.create.transform(last, name="Higher", primpath_location="/World/part", ty=2.0)
+            scene.set_output(last)
+        _save(scene, folder / "net.usda")
+
+
+def _composed_files(scene) -> str:
+    return " ".join(str(layer.realPath) for layer in scene.get_stage().GetUsedLayers()).replace("\\", "/").lower()
+
+
+def test_a_copied_project_reads_its_results_back(tmp_path, restored):
+    _project(tmp_path / "a")
+    shutil.copytree(tmp_path / "a", tmp_path / "b")
+    with Scene.open(str(tmp_path / "b" / "net.usda")):
+        assert {"Up", "Higher"} <= set(restored)
+
+
+def test_a_result_that_names_its_folder_is_not_read_back_in_another(tmp_path, restored):
+    _project(tmp_path / "a")
+    shutil.copytree(tmp_path / "a", tmp_path / "b")
+    with Scene.open(str(tmp_path / "b" / "net.usda")) as scene:
+        assert "Ref" not in restored and "Up" in restored
+        files = _composed_files(scene)
+        assert (tmp_path / "b" / "part.usda").as_posix().lower() in files
+        assert (tmp_path / "a" / "part.usda").as_posix().lower() not in files
+
+
+def test_a_changed_file_in_a_copied_project_cooks(tmp_path, restored):
+    _project(tmp_path / "a")
+    shutil.copytree(tmp_path / "a", tmp_path / "b")
+    part = Sdf.Layer.FindOrOpen(str(tmp_path / "b" / "part.usda"))
+    Sdf.CreatePrimInLayer(part, "/part/more").specifier = Sdf.SpecifierDef
+    part.Save()
+    with Scene.open(str(tmp_path / "b" / "net.usda")):
+        assert restored == []
+
+
+def test_a_module_can_key_what_it_holds_for_the_next_open(tmp_path, restored):
+    """cache_key says None on a plain cook; open_key speaks for it, and read_back is told."""
+    told = []
+    module = register_stub_module(
+        execute=lambda node: node.get_stage().DefinePrim("/Thing", "Xform"), cache_key=lambda node: None,
+        open_key=lambda node: "mine", read_back=lambda node: told.append(node.name))
+    path = tmp_path / "keyed.usda"
+    with Scene.new() as scene:
+        (c,) = module.load()
+        scene.add_chunk(c)
+        scene.set_output(c)
+        _save(scene, path)
+    with Scene.open(str(path)) as scene:
+        assert len(restored) == 1 and told == restored
+        assert scene.get_stage().GetPrimAtPath("/Thing")
+
+
+def test_a_live_settle_is_read_back_and_not_simulated_again(tmp_path, restored, monkeypatch):
+    pytest.importorskip("mujoco")
+    path = tmp_path / "drop.usda"
+    with Scene.new() as scene:
+        with chunk.change_block():
+            last = scene.create.ground(name="Floor", prim_path="/World/floor")
+            last = scene.create.cube(last, name="Box", prim_path="/World/box")
+            last = scene.create.transform(last, name="Up", primpath_location="/World/box", ty=4.0, rz=20.0)
+            last = scene.create.rbd_solver(last, name="Drop", prim_path="/World/box",
+                                           collision_path="/World/floor", live_settle=True)
+            last = scene.create.transform(last, name="Below", primpath_location="/World/floor", ty=0.0)
+            scene.set_output(last)
+        rest = _height(scene)
+        _save(scene, path)
+    assert rest < 2.0, "it did not fall"
+    # Opened and saved again: a settle cooked on open moves the solver's layer in front of
+    # the others, which a settle cooked while building did not need to.
+    monkeypatch.setenv(open_cache.ENV, "0")
+    with Scene.open(str(path)) as scene:
+        monkeypatch.delenv(open_cache.ENV)
+        _save(scene, path)
+    assert not restored
+
+    with Scene.open(str(path)) as scene:
+        assert {"Drop", "Below"} <= set(restored)
+        assert _height(scene) == pytest.approx(rest)
+        (drop,) = [c for c in scene.get_chunks() if c.name == "Drop"]
+        assert not drop.has_state(chunk.ChunkFlags.State.STALE)
+        # And an edit above it still settles it anew.
+        (up,) = [c for c in scene.get_chunks() if c.name == "Up"]
+        up.get_param("ty").value = 6.0
+        scene.cook()
+        assert _height(scene) < 2.0, "it was left in the air"
 
 
 def test_building_a_network_looks_nothing_up(monkeypatch):

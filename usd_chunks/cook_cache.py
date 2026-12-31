@@ -484,7 +484,20 @@ def _stable_repr(value: Any) -> str:
     return repr(value)
 
 
-def input_key(chunk, module) -> str | None:
+def path_from(path: str, base: str | None) -> str:
+    """path as a key names it: from the folder base when it lies in there, else absolute.
+
+    So a network copied or moved together with its files keeps its keys (open_cache).
+    """
+    path = os.path.normcase(os.path.abspath(path))
+    if base:
+        folder = os.path.normcase(os.path.abspath(base)).rstrip(os.sep) + os.sep
+        if path.startswith(folder):
+            return "./" + path[len(folder):].replace(os.sep, "/")
+    return path
+
+
+def input_key(chunk, module, base: str | None = None) -> str | None:
     """A digest of what this chunk's cook reads but the chunks above it: see _key.
 
     For open_cache, which keys a network saved in one session and opened in another, so
@@ -496,14 +509,19 @@ def input_key(chunk, module) -> str | None:
     Args:
         chunk: The chunk.
         module: Its ChunkModule, or None for a chunk with none (a chunkgroup).
+        base: The folder of the network's file. Files in it are named from there.
+
+    A module whose cache_key answers only at times, such as a solver's while its Run button
+    asks, can have an open_key(node) hook as well, which is asked here instead: None when
+    a plain cook would not give the result the chunk holds.
 
     Returns:
-        The digest, or None if the module's cache_key hook could not say.
+        The digest, or None if the module's open_key or cache_key hook could not say.
     """
-    return _key(chunk, module, files_as_named=False)
+    return _key(chunk, module, files_as_named=False, base=base)
 
 
-def _key(chunk, module, files_as_named: bool = True) -> str | None:
+def _key(chunk, module, files_as_named: bool = True, base: str | None = None) -> str | None:
     h = hashlib.sha256()
 
     def add(*parts):
@@ -533,7 +551,7 @@ def _key(chunk, module, files_as_named: bool = True) -> str | None:
         stat = _file_stat(value, root) if isinstance(value, str) and value else None
         if stat is not None and not files_as_named:
             # The files a USD file brings in, and theirs, as well: they compose into it.
-            stat = file_tree_stat(stat[0])
+            stat = file_tree_stat(stat[0], base)
         if stat is not None and not files_as_named:
             add(param.name, stat)
             continue
@@ -541,7 +559,7 @@ def _key(chunk, module, files_as_named: bool = True) -> str | None:
         if isinstance(value, str) and value:
             add(stat)
 
-    hook = chunk._module_hook("cache_key")
+    hook = (None if files_as_named else chunk._module_hook("open_key")) or chunk._module_hook("cache_key")
     if hook is not None:
         extra = hook(chunk)
         if extra is None:
@@ -550,7 +568,7 @@ def _key(chunk, module, files_as_named: bool = True) -> str | None:
     return h.hexdigest()
 
 
-def file_tree_stat(path: str) -> tuple:
+def file_tree_stat(path: str, base: str | None = None) -> tuple:
     """(path, size, mtime) of a file and, for a USD layer, of every file it composes in.
 
     Sublayers, references and payloads, followed through each file they name, each file once
@@ -559,6 +577,7 @@ def file_tree_stat(path: str) -> tuple:
 
     Args:
         path: The file, absolute.
+        base: A folder to name the files in it from (path_from).
 
     Returns:
         The stats, sorted by path.
@@ -583,7 +602,7 @@ def file_tree_stat(path: str) -> tuple:
         for dep in layer.GetCompositionAssetDependencies():
             if dep and not Sdf.Layer.IsAnonymousLayerIdentifier(dep):
                 pending.append(os.path.normcase(os.path.abspath(layer.ComputeAbsolutePath(dep))))
-    return tuple(sorted(found.items()))
+    return tuple(sorted((path_from(p, base), stat) for p, stat in found.items()))
 
 
 def stored_value(param) -> Any:
