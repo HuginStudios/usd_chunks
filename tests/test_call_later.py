@@ -30,6 +30,37 @@ def test_from_another_thread_it_waits_for_the_main_thread():
     assert ran == [threading.main_thread()]
 
 
+def test_a_scene_made_on_a_worker_runs_its_calls_there():
+    """A server keeps its scene on one worker thread: nothing on the main thread ever ran
+    what it was handed, so the cook cache stored nothing."""
+    ran = []
+
+    def serve():
+        scene = SimpleNamespace(_home_thread=threading.current_thread())
+        SceneSender.call_later(scene, lambda: ran.append(threading.current_thread()))
+        pool = threading.Thread(target=lambda: SceneSender.call_later(scene, lambda: ran.append("handed over")))
+        pool.start()
+        pool.join()
+        assert len(ran) == 1, "it ran on the pool thread"
+        chunk_scene.run_pending()
+
+    worker = threading.Thread(target=serve)
+    worker.start()
+    worker.join()
+    assert ran == [worker, "handed over"]
+
+
+def test_what_waits_for_a_thread_that_ended_runs_on_the_main_one():
+    ran = []
+    gone = threading.Thread(target=lambda: None)
+    gone.start()
+    gone.join()
+    with chunk_scene._pending_lock:
+        chunk_scene._pending_calls.append((gone, lambda: ran.append(1)))
+    chunk_scene.run_pending()
+    assert ran == [1]
+
+
 def test_a_queued_call_can_be_cancelled():
     ran = []
     cancels = []

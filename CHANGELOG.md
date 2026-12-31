@@ -17,6 +17,14 @@ This file starts with the first release; development before that is in the commi
   Keep Steps keeps the rows as before, for a model whose first mesh will still change. Saved
   scenes open with their steps, which the next edit applies. See `docs/modelling.md`.
 
+### Fixed
+
+- Opening a saved scene no longer runs its simulations again. An RBD Solver with Live Settle
+  was never kept when the scene was saved, nor was any chunk below it; a project copied or
+  moved to another folder missed everything that was kept; and a server that keeps its scene
+  on a worker thread, such as the chunks MCP, stored no cook in the cook cache at all.
+  Chunk authors get the hooks `open_key` and `read_back`, see `docs/writing-a-chunk.md`.
+
 ### Added
 
 - Write To Disk on the RBD Solver and the Particle Solver: the bake is written to a file

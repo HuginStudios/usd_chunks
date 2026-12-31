@@ -56,28 +56,31 @@ graph_center_hook: Callable[[], tuple[float, float] | None] | None = None
 _SCRIPT_NODE_STEP = 260.0
 
 
-# call_later's hand-offs from other threads, waiting for the main thread (run_pending).
-_pending_calls: list[Callable[[], Any]] = []
+# call_later's hand-offs from other threads, each with the thread it waits for (run_pending).
+_pending_calls: list[tuple[threading.Thread, Callable[[], Any]]] = []
 _pending_lock = threading.Lock()
 
 
 def run_pending() -> None:
-    """Run what other threads handed to call_later, on this (the main) thread.
+    """Run what other threads handed to call_later for this thread, the scene's own.
 
-    For a scene with no event loop: call_later drains this on every main-thread call, and
-    `usdchunks run` before it writes anything. A host with a loop never queues here.
+    For a scene with no event loop: call_later drains this on every call from the scene's
+    thread, and `usdchunks run` before it writes anything. A host with a loop never queues
+    here. What waits for a thread that has ended runs on the main one.
     """
-    if threading.current_thread() is not threading.main_thread():
-        return
+    here = threading.current_thread()
+    main = here is threading.main_thread()
     while True:
         with _pending_lock:
-            if not _pending_calls:
+            at = next((i for i, (thread, _) in enumerate(_pending_calls)
+                       if thread is here or (main and not thread.is_alive())), None)
+            if at is None:
                 return
-            fn = _pending_calls.pop(0)
+            _, fn = _pending_calls.pop(at)
         try:
             fn()
         except Exception:  # noqa: BLE001 - one bad hand-off must not stop the rest
-            logger.exception("a call handed to the main thread failed")
+            logger.exception("a call handed to the scene's thread failed")
 
 
 def _no_op() -> None:
@@ -109,6 +112,9 @@ class SceneSender(chunk_notice.ChunkNoticePropagator):
 
         self.set_chunks(NameSyncedContainer())
 
+        # The thread that may touch this scene: the one that made it, the main one in every
+        # app, a worker in a server that keeps its scene off the main thread (call_later).
+        self._home_thread = threading.current_thread()
         self._modified = False
         self._scene_file = Path()
         self._current_context: weakref.ReferenceType[ChunkBase] | None = None
@@ -811,28 +817,33 @@ class SceneSender(chunk_notice.ChunkNoticePropagator):
         return None
 
     def call_later(self, fn: Callable[[], Any], delay: float = 0.0) -> Callable[[], None]:
-        """Run `fn` on the main thread after `delay` seconds; returns a function that cancels it.
+        """Run `fn` on the scene's thread after `delay` seconds; returns a function that cancels it.
 
-        The one way module code gets back to the main thread, which is the only thread that
+        The scene's thread is the one that made it: the main one, but for a server that keeps
+        its scene on a worker. The one way module code gets back to it, the only thread that
         may touch USD or the host's UI: a download finishing on a worker thread hands its
         result over with this, and a debounce cancels the last call and makes a new one.
         Safe to call from any thread.
 
         A host with an event loop overrides this (usdview with a QTimer, Blender with
         bpy.app.timers). Here, with no loop to wait in -- `usdchunks run`, a script -- `fn`
-        runs now on the main thread, and `delay` is ignored: nothing would ever wake up to
-        run it later. From any other thread it is queued for the main thread instead
+        runs now on the scene's thread, and `delay` is ignored: nothing would ever wake up to
+        run it later. From any other thread it is queued for the scene's thread instead
         (run_pending), never run where it was called: a download finishing on a pool thread
         that set a param from there cooked USD off the main thread and crashed.
         """
-        if threading.current_thread() is not threading.main_thread():
+        home = getattr(self, "_home_thread", None)
+        if home is None or not home.is_alive():
+            home = threading.main_thread()
+        if threading.current_thread() is not home:
+            waiting = (home, fn)
             with _pending_lock:
-                _pending_calls.append(fn)
+                _pending_calls.append(waiting)
 
             def cancel() -> None:
                 with _pending_lock:
-                    if fn in _pending_calls:
-                        _pending_calls.remove(fn)
+                    if waiting in _pending_calls:
+                        _pending_calls.remove(waiting)
             return cancel
         run_pending()
         fn()
