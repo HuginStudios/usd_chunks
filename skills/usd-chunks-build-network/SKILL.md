@@ -5,6 +5,9 @@ description: Build or edit a usd_chunks node network with the Python Scene API (
 
 # Build a network with the Scene API
 
+<!-- Lines between script-only markers are about running a Python script: the MCP server leaves
+them out of the build guide it gives an agent, which works through tools instead. -->
+
 A network is chunks wired into a chain and saved in a `.usda`. A script builds the same
 chunks the graph does, and what it saves opens as a graph. The full reference is
 `docs/scripting.md`, with runnable examples in `examples/scripts/`.
@@ -23,8 +26,10 @@ merge.
 Start from [common-chunks.md](common-chunks.md): the chunks most networks use, each with its
 key params, so most steps need no lookup. [chunks-by-task.md](chunks-by-task.md) lists every
 chunk by the job it does, with when to pick it over its neighbours: read it for any step
-common-chunks doesn't cover. For params, find the chunk with the CLI, before reading any
-chunk source:
+common-chunks doesn't cover.
+
+<!-- script-only -->
+For params, find the chunk with the CLI, before reading any chunk source:
 
 - `usdchunks list` lists every chunk you can make, one line each: its script name, its
   category and what it does. `usdchunks list scatter` lists only those mentioning a word.
@@ -35,6 +40,7 @@ chunk source:
   set a param by its own name; a list's rows as `prototypes.0.proto_path`.
 - Both take `--json`. From Python, `dir(scene.create)` and `help(scene.create.mesh)` give
   the same names and descriptions.
+<!-- /script-only -->
 
 No chunk named after the job doesn't mean no chunk can do it. Before you say a step can't
 be done, try the general ones: `property_editor` sets attributes on prims that exist, and
@@ -53,6 +59,7 @@ the user what you modelled and why no file was used.
 
 ## 2. Write the script
 
+<!-- script-only -->
 ```python
 from __future__ import annotations
 
@@ -74,6 +81,7 @@ with Scene.new() as scene:
     scene.save("set_network.usda")        # the network: opens as a graph
     scene.export("set.usda")              # the result: plain USD, no Chunk prims
 ```
+<!-- /script-only -->
 
 - **Chain what depends, merge what doesn't.** Pass the chunk a step builds on as its first
   argument. A chunk that doesn't read or edit anything upstream (a light, a ground, a
@@ -106,9 +114,11 @@ with Scene.new() as scene:
   `scene.create.stage_settings(...)` only for other units, an up axis or a default prim.
 - **End with `scene.set_output(last)`.** `usdchunks run` and a ChunkGroup deliver the
   Output. `scene.set_view(c)` only lets you look at something along the way.
+<!-- script-only -->
 - **Many chunks:** wrap the building in `chunk.change_block()` as above. To only write the
   file without cooking, use `Scene(stage, lazy=True)` or `Scene.open(path, lazy=True)`
   and `scene.cook(c)` before reading a result.
+<!-- /script-only -->
 - **Layers:** chunks inside `with scene.create.edit_target(layer_chunk, edit_target="shot"):`
   write into that layer. A second Layer wired after a chunk inside that Edit Target nests
   *inside* the first layer. For department layers side by side (layout, lighting, anim), end
@@ -140,8 +150,10 @@ cube, then extrudes, loop cuts and moves) or fuse soft forms with `sdf_sculpt`:
 
 ## 3. Edit an existing network
 
-Change the network, don't rebuild it from scratch:
+Change the network, don't rebuild it from scratch. Ask before overwriting the user's network
+file; otherwise save to a new path.
 
+<!-- script-only -->
 ```python
 from usd_chunks import Scene
 
@@ -154,15 +166,16 @@ with Scene.open("set_network.usda") as scene:
 ```
 
 `scene.chunks_in_order()` lists what's there. To find node names without Python, look at
-the prims under `/chunks` in the `.usda`. Ask before overwriting the user's network file;
-otherwise save to a new path.
+the prims under `/chunks` in the `.usda`.
 
 **In usdview's interpreter**, use `Scene.current()` instead of `new`/`open` (they raise
 there). New chunks go into the graph on screen and start switched off if the graph already
 has an Output, so finish with `scene.set_output(last)` or `scene.set_view(last)`.
+<!-- /script-only -->
 
 ## 4. Run and check it
 
+<!-- script-only -->
 The script needs a Python with `pxr` and usd_chunks installed (`pip install -e
 ".[standalone]"`, or the host's Python). Set `USD_CHUNK_DIRS` if it uses the user's own
 chunks. Then:
@@ -173,8 +186,10 @@ usdchunks validate set_network.usda -v      # every chunk type resolves
 usdchunks run set_network.usda -o check.usda
 ```
 
-Open `check.usda` (or read it) and confirm the prims the description asked for are there.
-Then check they do what was asked, as the user would look at it:
+Open `check.usda` (or read it).
+<!-- /script-only -->
+Confirm the prims the description asked for are there. Then check they do what was asked,
+as the user would look at it:
 
 - **Sizes and places:** world bounds (`UsdGeom.BBoxCache`). Standing on the ground means the
   bottom is at the ground's top.
@@ -184,5 +199,7 @@ Then check they do what was asked, as the user would look at it:
   the usual mistake.
 
 If a check fails, fix the param on the chunk that is off and check again.
+<!-- script-only -->
 A misspelled param name raises at `create`, or with `lazy=True` at that chunk's first cook.
+<!-- /script-only -->
 Tell the user which files you wrote and what's in them.
